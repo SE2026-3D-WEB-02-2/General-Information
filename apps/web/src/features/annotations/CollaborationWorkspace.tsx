@@ -17,7 +17,7 @@ import { SocketRealtimeAdapter, type SocketLike } from '../../adapters/socket-re
 import type { ViewportBridge } from '@spriter/shared';
 import { AnnotationThreadPanelController } from './AnnotationThreadController.ts';
 import type { WorkspaceApiPort } from './workspace-ports.ts';
-import { annotationTitle, displayName, formatDate, initials, matchesAnnotationQuery, statusLabels } from './annotation-view.ts';
+import { annotationTitle, countAnnotationsByStatus, displayName, formatDate, initials, matchesAnnotationQuery, nextVisibleAnnotationId, statusLabels } from './annotation-view.ts';
 import './collaboration.css';
 
 type Filter = 'ALL' | AnnotationStatus;
@@ -39,6 +39,7 @@ function policyMessage(reason?: string): string {
     case 'ANNOTATION_ARCHIVED_IMMUTABLE': return 'Pin đã lưu trữ, không thể sửa.';
     case 'SPATIAL_LOCKED_WHEN_RESOLVED': return 'Mở lại pin trước khi đổi vị trí 3D.';
     case 'INVALID_STATE_TRANSITION': return 'Không thể chuyển sang trạng thái này.';
+    case 'FORBIDDEN_OPERATION': return 'Bạn không có quyền lưu trữ pin này.';
     default: return 'Thao tác chưa hợp lệ.';
   }
 }
@@ -51,11 +52,11 @@ function StatusBadge({ status }: { status: AnnotationStatus }) {
   return <span className={`status-badge status-badge--${status.toLowerCase()}`}>{statusLabels[status]}</span>;
 }
 
-function Dialog({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
+function Dialog({ title, onClose, children, role = 'dialog' }: { title: string; onClose: () => void; children: React.ReactNode; role?: 'dialog' | 'alertdialog' }) {
   const closeRef = useRef<HTMLButtonElement>(null);
   useEffect(() => { closeRef.current?.focus(); }, []);
   function handleKeyDown(event: React.KeyboardEvent<HTMLElement>) {
-    if (event.key === 'Escape') { onClose(); return; }
+    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); onClose(); return; }
     if (event.key !== 'Tab') return;
     const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled),textarea:not(:disabled),select:not(:disabled),a[href]'));
     const first = controls[0];
@@ -65,7 +66,7 @@ function Dialog({ title, onClose, children }: { title: string; onClose: () => vo
   }
   return (
     <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <section className="modal" role="dialog" aria-modal="true" aria-label={title} onKeyDown={handleKeyDown}>
+      <section className="modal" role={role} aria-modal="true" aria-label={title} onKeyDown={handleKeyDown}>
         <div className="modal__header"><h2>{title}</h2><button type="button" ref={closeRef} className="icon-button" onClick={onClose} aria-label="Đóng hộp thoại">×</button></div>
         {children}
       </section>
@@ -116,9 +117,11 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
   const selected = store.getSelectedAnnotation();
   const commentDraft = selected ? commentDrafts[selected.id] ?? '' : '';
   const pendingPick = store.getPendingPick();
+  const statusCounts = countAnnotationsByStatus(annotations.filter((item) => matchesAnnotationQuery(item, query)));
   const visible = useMemo(() => annotations
     .filter((item) => (filter === 'ALL' || item.status === filter) && matchesAnnotationQuery(item, query))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)), [annotations, filter, query]);
+  const selectedIsVisible = visible.some((item) => item.id === selected?.id);
 
   useEffect(() => { api.setAccessToken(session?.accessToken ?? null); }, [api, session]);
 
@@ -312,6 +315,17 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
     setInitialComment('');
   }
 
+  function handleListKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    event.preventDefault();
+    const id = nextVisibleAnnotationId(visible, selected?.id ?? null, event.key === 'ArrowDown' ? 1 : -1);
+    if (!id) return;
+    store.selectAnnotation(id, true);
+    const option = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="option"]'))
+      .find((button) => button.dataset.annotationId === id);
+    option?.focus();
+  }
+
   useEffect(() => {
     function handleWorkspaceKeyDown(event: KeyboardEvent) {
       if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
@@ -319,10 +333,10 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
         cancelPlacement();
         return;
       }
-      if (event.key.toLowerCase() !== 'n' || !session || working || placementArmed || pendingPick) return;
+      if (event.key.toLowerCase() !== 'n' || !session || working || placementArmed || pendingPick || document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
       const target = event.target;
       if (target instanceof HTMLElement &&
-        (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.closest('[role="dialog"]'))) return;
+        (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))) return;
       armPlacement();
     }
     window.addEventListener('keydown', handleWorkspaceKeyDown);
@@ -378,13 +392,16 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
           <button type="button" className="primary-button" onClick={armPlacement} disabled={working || placementArmed || Boolean(pendingPick)} aria-label="Thêm annotation bằng cách chọn bề mặt 3D">+ Thêm annotation</button>
           <label className="search-field"><span className="sr-only">Tìm pin theo nội dung</span><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Tìm pin..." /></label>
           <label className="filter-field"><span>Lọc trạng thái</span><select value={filter} onChange={(event) => setFilter(event.target.value as Filter)} aria-label="Lọc pin theo trạng thái"><option value="ALL">Tất cả</option>{(Object.keys(statusLabels) as AnnotationStatus[]).map((status) => <option key={status} value={status}>{statusLabels[status]}</option>)}</select></label>
+          <div className="status-counts" role="group" aria-label="Số pin theo trạng thái">
+            {(Object.keys(statusLabels) as AnnotationStatus[]).map((status) => <button key={status} type="button" className="status-count" aria-label={`${statusLabels[status]}: ${statusCounts[status]} pin`} aria-pressed={filter === status} onClick={() => setFilter(filter === status ? 'ALL' : status)}><span>{statusLabels[status]}</span><strong>{statusCounts[status]}</strong></button>)}
+          </div>
         </div>
         {(notice || conflictController) && <div className="notice" role="status"><span>{notice || 'Có xung đột phiên bản chưa được giải quyết.'}{conflictController && <button type="button" className="notice-link" onClick={() => setShowConflict(true)}>Xem xung đột</button>}</span><button type="button" onClick={() => setNotice('')} aria-label="Đóng thông báo">×</button></div>}
         <div className="list-section"><div className="section-heading"><h3>Danh sách pin</h3><span>{visible.length} pin</span></div>
-          <div className="annotation-list" role="list">
-            {loading && <p className="list-message" role="status">Đang tải danh sách...</p>}
-            {!loading && visible.length === 0 && <p className="list-message">Không có pin phù hợp.</p>}
-            {visible.map((item, index) => <button type="button" role="listitem" key={item.id} className={`annotation-item${selected?.id === item.id ? ' annotation-item--selected' : ''}`} aria-pressed={selected?.id === item.id} onClick={() => store.selectAnnotation(item.id, true)}>
+          {loading && <p className="list-message" role="status">Đang tải danh sách...</p>}
+          {!loading && visible.length === 0 && <p className="list-message" role="status">Không có pin phù hợp.</p>}
+          <div className="annotation-list" role="listbox" aria-label="Danh sách pin" aria-busy={loading} onKeyDown={handleListKeyDown}>
+            {visible.map((item, index) => <button type="button" role="option" data-annotation-id={item.id} key={item.id} className={`annotation-item${selected?.id === item.id ? ' annotation-item--selected' : ''}`} aria-selected={selected?.id === item.id} tabIndex={selected?.id === item.id || (!selectedIsVisible && index === 0) ? 0 : -1} onClick={() => store.selectAnnotation(item.id, true)}>
               <span className="pin-marker">{String(index + 1).padStart(2, '0')}</span>
               <span className="annotation-item__body"><span className="annotation-item__title">{annotationTitle(item)}</span><span className="annotation-item__meta"><Avatar name={displayName(item.authorName, item.authorId)} />{displayName(item.authorName, item.authorId)}</span></span>
               <span className="annotation-item__right"><StatusBadge status={item.status} /><span className="comment-count">{item.comments.length} bình luận</span></span>
@@ -398,7 +415,8 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
                 const check = evaluateAnnotationMutation(selected, { status: target });
                 const canArchive = target !== 'ARCHIVED' || canActorModifyAnnotation(session.user, selected, 'ARCHIVE');
                 const reason = canArchive ? check.reasonCode : 'FORBIDDEN_OPERATION';
-                return <button key={target} type="button" className="secondary-button" disabled={working || Boolean(conflictController) || !check.allowed || !canArchive} title={reason ? policyMessage(reason) : undefined} aria-label={`Chuyển pin sang ${statusLabels[target]}`} onClick={() => void changeStatus(target)}>{statusLabels[target]}</button>;
+                const disabled = working || Boolean(conflictController) || !check.allowed || !canArchive;
+                return <button key={target} type="button" className="secondary-button" disabled={disabled} aria-disabled={disabled} title={reason ? policyMessage(reason) : undefined} aria-label={`Chuyển pin sang ${statusLabels[target]}`} onClick={() => void changeStatus(target)}>{statusLabels[target]}</button>;
               })}{selected.status === 'ARCHIVED' && <span className="muted-text">Pin đã lưu trữ.</span>}</div>
               {ALLOWED_TRANSITIONS[selected.status].includes('RESOLVED') && !evaluateAnnotationMutation(selected, { status: 'RESOLVED' }).allowed && <p className="policy-hint">{policyMessage(evaluateAnnotationMutation(selected, { status: 'RESOLVED' }).reasonCode)}</p>}
               </div>
@@ -412,7 +430,7 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
 
     {placementArmed && !pendingPick && <div className="placement-banner" role="status">Đang chờ chọn bề mặt trên viewer <button type="button" onClick={cancelPlacement}>Hủy</button></div>}
 
-    {showConflict && conflictSnapshot && <Dialog title="Có thay đổi mới từ người khác" onClose={() => setShowConflict(false)}><p className="modal__intro">Bản bạn đang sửa đã cũ. Thao tác <strong>{pendingStatus ? statusLabels[pendingStatus] : 'đổi trạng thái'}</strong> vẫn được giữ để bạn quyết định.</p><div className="conflict-summary"><div><span>Bản của bạn</span><strong>{selected ? statusLabels[selected.status] : '—'} · v{selected?.version}</strong></div><div><span>Bản trên server</span><strong>{statusLabels[conflictSnapshot.status]} · v{conflictSnapshot.version}</strong></div></div>{conflictError && <p className="form-error" role="alert">{conflictError}</p>}<div className="actions"><button type="button" className="secondary-button" onClick={acceptServer}>Chấp nhận bản server</button><button type="button" className="primary-button" onClick={() => void retryConflict()} disabled={working}>Thử lại trên bản mới</button></div></Dialog>}
+    {showConflict && conflictSnapshot && <Dialog title="Có thay đổi mới từ người khác" role="alertdialog" onClose={() => setShowConflict(false)}><p className="modal__intro">Bản bạn đang sửa đã cũ. Thao tác <strong>{pendingStatus ? statusLabels[pendingStatus] : 'đổi trạng thái'}</strong> vẫn được giữ để bạn quyết định.</p><div className="conflict-summary"><div><span>Bản của bạn</span><strong>{selected ? statusLabels[selected.status] : '—'} · v{selected?.version}</strong></div><div><span>Bản trên server</span><strong>{statusLabels[conflictSnapshot.status]} · v{conflictSnapshot.version}</strong></div></div>{conflictError && <p className="form-error" role="alert">{conflictError}</p>}<div className="actions"><button type="button" className="secondary-button" onClick={acceptServer}>Chấp nhận bản server</button><button type="button" className="primary-button" onClick={() => void retryConflict()} disabled={working}>Thử lại trên bản mới</button></div></Dialog>}
 
     {pendingImport && <Dialog title="Model trong file JSON không khớp" onClose={() => setPendingImport(null)}><p className="modal__intro">Mã băm file 3D khác model hiện tại. Chỉ tiếp tục nếu bạn chắc các pin vẫn thuộc đúng mô hình.</p><div className="hash-comparison"><span>Model hiện tại: {hashMismatch?.expected}</span><span>File JSON: {hashMismatch?.actual}</span></div><div className="actions"><button type="button" className="secondary-button" onClick={() => setPendingImport(null)}>Hủy import</button><button type="button" className="primary-button" disabled={working} onClick={() => void runImport(pendingImport, true)}>Nhập dù khác model</button></div></Dialog>}
 

@@ -7,7 +7,7 @@ import { ApiClientError, HttpAnnotationApi } from '../src/adapters/http-annotati
 import { ModelUploadService } from '../src/adapters/model-upload.ts';
 import { SocketRealtimeAdapter, type SocketLike } from '../src/adapters/socket-realtime-adapter.ts';
 import { AnnotationThreadPanelController } from '../src/features/annotations/AnnotationThreadController.ts';
-import { matchesAnnotationQuery } from '../src/features/annotations/annotation-view.ts';
+import { countAnnotationsByStatus, matchesAnnotationQuery, nextVisibleAnnotationId } from '../src/features/annotations/annotation-view.ts';
 import { FakeViewportBridge } from '../src/viewport/FakeViewportBridge.ts';
 
 const base: AnnotationDomainSnapshot = {
@@ -50,6 +50,37 @@ describe('Stream C — collaboration workflow', () => {
     assert.equal(matchesAnnotationQuery(item, 'phần cuối quan trọng'), true);
     assert.equal(matchesAnnotationQuery(item, 'khe hở phía bên phải'), true);
     assert.equal(matchesAnnotationQuery(item, 'không tồn tại'), false);
+  });
+
+  it('C1: status counts follow store snapshots and the search text', () => {
+    const store = new AnnotationWorkspaceStore(new FakeViewportBridge());
+    store.upsertSnapshot(base);
+    store.upsertSnapshot({ ...base, id: 'ann-open', status: 'OPEN', comments: [{ ...base.comments[0]!, content: 'Kiểm tra cửa trước.' }] });
+    store.upsertSnapshot({ ...base, id: 'ann-archived', status: 'ARCHIVED', comments: [{ ...base.comments[0]!, content: 'Khu vực khác.' }] });
+    assert.deepEqual(countAnnotationsByStatus(store.getAnnotations()), { OPEN: 1, IN_PROGRESS: 1, RESOLVED: 0, ARCHIVED: 1 });
+    const matches = store.getAnnotations().filter((item) => matchesAnnotationQuery(item, 'kiểm tra'));
+    assert.deepEqual(countAnnotationsByStatus(matches), { OPEN: 1, IN_PROGRESS: 1, RESOLVED: 0, ARCHIVED: 0 });
+    store.upsertSnapshot({ ...base, version: 5, status: 'RESOLVED' });
+    assert.deepEqual(countAnnotationsByStatus(store.getAnnotations()), { OPEN: 1, IN_PROGRESS: 0, RESOLVED: 1, ARCHIVED: 1 });
+  });
+
+  it('C9: arrow navigation stays inside visible pins and handles an off-filter selection', () => {
+    const bridge = new FakeViewportBridge();
+    const store = new AnnotationWorkspaceStore(bridge);
+    const open = { ...base, id: 'ann-open', status: 'OPEN' as const };
+    const resolved = { ...base, id: 'ann-resolved', status: 'RESOLVED' as const };
+    const hidden = { ...base, id: 'ann-hidden', status: 'ARCHIVED' as const };
+    for (const item of [open, resolved, hidden]) store.upsertSnapshot(item);
+    const visible = store.getAnnotations().filter((item) => item.status !== 'ARCHIVED');
+    assert.equal(nextVisibleAnnotationId([], null, 1), null);
+    assert.equal(nextVisibleAnnotationId(visible, hidden.id, 1), open.id);
+    assert.equal(nextVisibleAnnotationId(visible, hidden.id, -1), resolved.id);
+    const next = nextVisibleAnnotationId(visible, open.id, 1);
+    assert.equal(next, resolved.id);
+    store.selectAnnotation(next, true);
+    assert.equal(bridge.getLastFocusedCamera()?.annotationId, resolved.id);
+    assert.equal(nextVisibleAnnotationId(visible, resolved.id, 1), open.id);
+    assert.equal(nextVisibleAnnotationId(visible, open.id, -1), resolved.id);
   });
 
   it('C3/C8: preserves a status attempt on 409, can accept server, and refuses invalid retry', async () => {
