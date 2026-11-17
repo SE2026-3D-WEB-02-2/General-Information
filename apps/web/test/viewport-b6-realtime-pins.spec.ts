@@ -67,6 +67,17 @@ describe('[B6] Realtime pin updates without camera reset', () => {
     assert.equal(notifications, 2);
   });
 
+  it('B6-5 subscribe/getSnapshot work when passed unbound, as useSyncExternalStore does', () => {
+    const bridge = new ThreeViewportBridge();
+    const { subscribe, getSnapshot } = bridge;
+    let notified = 0;
+    const unsubscribe = subscribe(() => notified++);
+    bridge.setPins([pin('a')]);
+    assert.equal(notified, 1);
+    assert.equal(getSnapshot().pins.length, 1);
+    unsubscribe();
+  });
+
   it('B6-4 with the real store: another user\'s realtime update changes one pin, others keep identity', () => {
     const bridge = new ThreeViewportBridge();
     const store = new AnnotationWorkspaceStore(bridge);
