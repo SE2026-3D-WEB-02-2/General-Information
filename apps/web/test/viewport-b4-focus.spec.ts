@@ -1,0 +1,68 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import type { AnnotationDomainSnapshot } from '@spriter/shared';
+import { AnnotationWorkspaceStore } from '../src/app/annotation-store.ts';
+import { focusCameraWithControls } from '../src/viewport/camera-focus.ts';
+import { ThreeViewportBridge } from '../src/viewport/ThreeViewportBridge.ts';
+
+class MockCameraControls {
+  calls: unknown[][] = [];
+  setLookAt(...args: unknown[]) {
+    this.calls.push(args);
+    return Promise.resolve();
+  }
+}
+
+const annotation = (id: string): AnnotationDomainSnapshot => ({
+  id,
+  modelId: 'm1',
+  authorId: 'u1',
+  status: 'OPEN',
+  version: 1,
+  position: [1, 1, 1],
+  normal: [0, 1, 0],
+  cameraState: { position: [4, 5, 6], target: [1, 2, 3] },
+  comments: [],
+  updatedAt: '2026-11-17T00:00:00.000Z',
+});
+
+describe('[B4] focusCamera -> CameraControls.setLookAt(cx, cy, cz, tx, ty, tz, true)', () => {
+  it('B4-1 passes exactly the 6 coordinates and enableTransition = true', async () => {
+    const controls = new MockCameraControls();
+    await focusCameraWithControls(controls, { position: [4, 5, 6], target: [1, 2, 3] });
+    assert.deepEqual(controls.calls, [[4, 5, 6, 1, 2, 3, true]]);
+  });
+
+  it('B4-2 bridge forwards focusCamera to the attached camera driver', () => {
+    const bridge = new ThreeViewportBridge();
+    const seen: unknown[] = [];
+    bridge.attachCameraDriver((state, id) => seen.push([state, id]));
+    bridge.focusCamera({ position: [4, 5, 6], target: [1, 2, 3] }, 'ann-1');
+    assert.deepEqual(seen, [[{ position: [4, 5, 6], target: [1, 2, 3] }, 'ann-1']]);
+  });
+
+  it('B4-3 a focus request made before the model is ready is applied once the driver attaches', () => {
+    const bridge = new ThreeViewportBridge();
+    bridge.focusCamera({ position: [0, 0, 9], target: [0, 0, 0] }, 'early');
+    const seen: unknown[] = [];
+    bridge.attachCameraDriver((state, id) => seen.push([state.position, id]));
+    assert.deepEqual(seen, [[[0, 0, 9], 'early']]);
+    bridge.attachCameraDriver(() => seen.push('again'));
+    assert.equal(seen.length, 1, 'pending focus is consumed once');
+  });
+
+  it('B4-4 end to end with the real workspace store: sidebar selection flies the camera, pin click does not', () => {
+    const bridge = new ThreeViewportBridge();
+    const store = new AnnotationWorkspaceStore(bridge);
+    const controls = new MockCameraControls();
+    bridge.attachCameraDriver((state) => void focusCameraWithControls(controls, state));
+    store.upsertSnapshot(annotation('ann-7'));
+
+    store.selectAnnotation('ann-7', true); // sidebar click
+    assert.deepEqual(controls.calls, [[4, 5, 6, 1, 2, 3, true]]);
+
+    bridge.emitPinClick('ann-7'); // canvas pin click -> select without camera flight
+    assert.equal(controls.calls.length, 1);
+    assert.equal(bridge.getSnapshot().pins[0]?.selected, true);
+  });
+});
