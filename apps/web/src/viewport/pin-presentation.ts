@@ -1,5 +1,6 @@
 import type { AnnotationStatus } from '@spriter/shared';
-import type { Vec3, ViewportPinMarker } from './bridge.ts';
+import type { Vec3 } from '@spriter/shared';
+import type { ViewportPinMarker } from './bridge.ts';
 
 /** Marker colour per annotation status (display only; transitions live in @spriter/shared). */
 export const PIN_STATUS_COLORS: Readonly<Record<AnnotationStatus, string>> = {

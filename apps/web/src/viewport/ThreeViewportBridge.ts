@@ -85,10 +85,13 @@ export class ThreeViewportBridge implements ViewportBridge {
 
   // --- Viewport side (called by the three.js canvas) ---
 
-  public subscribe(listener: () => void): () => void {
+  /** Arrow property so it can be passed unbound to useSyncExternalStore. */
+  public subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
-  }
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
 
   public getSnapshot = (): ViewportSnapshot => this.snapshot;
 
