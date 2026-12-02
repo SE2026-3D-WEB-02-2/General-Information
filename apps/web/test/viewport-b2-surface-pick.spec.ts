@@ -11,7 +11,7 @@ import {
   Vector3,
 } from 'three';
 import { validateSurfacePick, validateUnitNormal } from '@spriter/shared';
-import { surfacePickFromIntersection } from '../src/viewport/surface-pick.ts';
+import { CLICK_MOVE_TOLERANCE_PX, placementPickFromClick, surfacePickFromIntersection } from '../src/viewport/surface-pick.ts';
 
 type Vec3 = [number, number, number];
 
@@ -105,5 +105,43 @@ describe('[B2] Raycast -> SurfacePick in model-local space', () => {
       { position: [0, 0, 1], target: [0, 0, 0] },
     );
     assert.equal(pick, null);
+  });
+});
+
+describe('[B2] Placement click vs camera drag (issue #12 acceptance criteria)', () => {
+  const camera = { position: [0, 0, 5] as Vec3, target: [0, 0, 0] as Vec3 };
+  function modelAndHit() {
+    const root = new Group();
+    root.add(new Mesh(new BoxGeometry(1, 1, 1), new MeshBasicMaterial()));
+    return { root, hit: firstHit(root, [0, 0, 5], [0, 0, -1]) };
+  }
+
+  it('B2-6 a click in placement mode on the mesh emits a valid pick', () => {
+    const { root, hit } = modelAndHit();
+    const pick = placementPickFromClick({ placementMode: true, pointerMovePx: 1, hit, modelRoot: root, camera });
+    assert.ok(pick, 'expected a pick');
+    assert.equal(validateSurfacePick(pick).valid, true);
+  });
+
+  it('B2-7 dragging to orbit the camera (pointer moved beyond tolerance) never emits a pick', () => {
+    const { root, hit } = modelAndHit();
+    for (const moved of [CLICK_MOVE_TOLERANCE_PX + 1, 40, 300]) {
+      assert.equal(placementPickFromClick({ placementMode: true, pointerMovePx: moved, hit, modelRoot: root, camera }), null);
+    }
+    assert.ok(placementPickFromClick({ placementMode: true, pointerMovePx: CLICK_MOVE_TOLERANCE_PX, hit, modelRoot: root, camera }), 'movement at the tolerance still counts as a click');
+  });
+
+  it('B2-8 a click into empty space (ray misses the model) emits nothing', () => {
+    const root = new Group();
+    root.add(new Mesh(new BoxGeometry(1, 1, 1), new MeshBasicMaterial()));
+    root.updateMatrixWorld(true);
+    const miss = new Raycaster(new Vector3(0, 10, 5), new Vector3(0, 0, -1)).intersectObject(root, true)[0];
+    assert.equal(miss, undefined);
+    assert.equal(placementPickFromClick({ placementMode: true, pointerMovePx: 0, hit: miss, modelRoot: root, camera }), null);
+  });
+
+  it('B2-9 a click outside placement mode emits nothing', () => {
+    const { root, hit } = modelAndHit();
+    assert.equal(placementPickFromClick({ placementMode: false, pointerMovePx: 0, hit, modelRoot: root, camera }), null);
   });
 });
