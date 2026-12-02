@@ -70,3 +70,25 @@ export function surfacePickFromIntersection(
   };
   return validateSurfacePick(pick).valid ? pick : null;
 }
+
+/** Pointer travel (px) between down and up that still counts as a click; more is a camera drag. */
+export const CLICK_MOVE_TOLERANCE_PX = 4;
+
+export interface PlacementClick {
+  placementMode: boolean;
+  /** Distance the pointer moved between pointerdown and click (R3F `event.delta`). */
+  pointerMovePx: number;
+  /** First raycast hit under the pointer; undefined when the click hit empty space. */
+  hit: Intersection | undefined;
+  modelRoot: Object3D;
+  camera: CameraState;
+}
+
+/**
+ * [B2] Decides whether a click places a pin. Only a real click (not an orbit drag) on the mesh,
+ * while placement mode is on, produces a SurfacePick (issue #12 acceptance criteria).
+ */
+export function placementPickFromClick(click: PlacementClick): SurfacePick | null {
+  if (!click.placementMode || click.pointerMovePx > CLICK_MOVE_TOLERANCE_PX || !click.hit) return null;
+  return surfacePickFromIntersection(click.hit, click.modelRoot, click.camera);
+}
