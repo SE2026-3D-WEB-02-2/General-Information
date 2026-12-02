@@ -44,6 +44,14 @@ describe('[B1] computeCameraFraming(boundingBox)', () => {
     assert.ok(big.maxDistance < big.far, 'controls must not dolly beyond the far plane');
   });
 
+  it('B1-7 frames a 1 m model (issue #11 mid-size case) with the same depth ratio as 0.01 m and 1000 m', () => {
+    const mid = assertBoxVisible([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5], 16 / 9);
+    const small = computeCameraFraming({ min: [-0.005, -0.005, -0.005], max: [0.005, 0.005, 0.005] }, { fovDeg: 50, aspect: 16 / 9 });
+    assert.deepEqual(mid.target, [0, 0, 0]);
+    assert.ok(mid.distance > 1 && mid.distance < 10, `distance ${mid.distance} should be metre scale`);
+    assert.ok(Math.abs(mid.far / mid.near - small.far / small.near) < 1e-6, 'far/near ratio must be scale-invariant');
+  });
+
   it('B1-3 frames an off-centre model around its own centre, also in a portrait viewport', () => {
     const min: Vec3 = [480, -230, 10];
     const max: Vec3 = [520, -170, 50];
