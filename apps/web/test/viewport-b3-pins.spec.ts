@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { SurfacePick, ViewportPinMarker } from '@spriter/shared';
 import {
+  OCCLUDED_PIN_OPACITY,
   PIN_STATUS_COLORS,
+  SELECTED_PIN_SCALE,
   isPinOccluded,
   pinDisplayPosition,
   pinSurfaceOffset,
@@ -43,10 +45,19 @@ describe('[B3] Pin markers from setPins(): normal offset, status colours, select
     assert.equal(pinSurfaceOffset(500) / 500, pinSurfaceOffset(0.005) / 0.005);
   });
 
-  it('B3-4 has a distinct colour for every annotation status', () => {
-    const statuses = ['OPEN', 'IN_PROGRESS', 'RESOLVED', 'ARCHIVED'] as const;
-    const colours = statuses.map((s) => PIN_STATUS_COLORS[s]);
-    assert.equal(new Set(colours).size, 4);
+  it('B3-4 uses the exact status colours listed in issue #13', () => {
+    // Literal hex values from #13; "distinct colours" alone let other colours slip through.
+    assert.deepEqual({ ...PIN_STATUS_COLORS }, {
+      OPEN: '#ef4444',
+      IN_PROGRESS: '#f59e0b',
+      RESOLVED: '#10b981',
+      ARCHIVED: '#6b7280',
+    });
+  });
+
+  it('B3-8 issue #13 values: occluded pins at opacity 0.25, selected pins enlarged 1.35x', () => {
+    assert.equal(OCCLUDED_PIN_OPACITY, 0.25);
+    assert.equal(SELECTED_PIN_SCALE, 1.35);
   });
 
   it('B3-5 treats a pin as occluded only when geometry is hit clearly in front of it', () => {

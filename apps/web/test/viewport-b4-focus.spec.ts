@@ -41,6 +41,23 @@ describe('[B4] focusCamera -> CameraControls.setLookAt(cx, cy, cz, tx, ty, tz, t
     assert.deepEqual(seen, [[{ position: [4, 5, 6], target: [1, 2, 3] }, 'ann-1']]);
   });
 
+  it('B4-5 issue #14: all 6 values must be finite numbers (validateVec3) before setLookAt is called', async () => {
+    const bridge = new ThreeViewportBridge();
+    const seen: unknown[] = [];
+    bridge.attachCameraDriver((state) => seen.push(state));
+    const bad = [
+      { position: [Number.NaN, 0, 0], target: [0, 0, 0] },
+      { position: [0, 0, 0], target: [0, Infinity, 0] },
+      { position: [0, 0], target: [0, 0, 0] },
+    ] as unknown as Array<{ position: [number, number, number]; target: [number, number, number] }>;
+    for (const state of bad) bridge.focusCamera(state, 'ann-1');
+    assert.equal(seen.length, 0, 'invalid camera states never reach the camera driver');
+
+    const controls = new MockCameraControls();
+    for (const state of bad) await focusCameraWithControls(controls, state);
+    assert.equal(controls.calls.length, 0, 'setLookAt is never called with non-finite values');
+  });
+
   it('B4-3 a focus request made before the model is ready is applied once the driver attaches', () => {
     const bridge = new ThreeViewportBridge();
     bridge.focusCamera({ position: [0, 0, 9], target: [0, 0, 0] }, 'early');

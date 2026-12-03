@@ -41,6 +41,13 @@ describe('[B6] Realtime pin updates without camera reset', () => {
     assert.equal(second.byId.get('a'), first.byId.get('a'), 'unchanged pin keeps its previous object, so React skips it');
     assert.notEqual(first.byId.get('a'), a, 'added pins are copied, so later caller mutations cannot leak in');
 
+    // Issue #16 lists status, selected, position and normal; each alone must count as an update.
+    for (const change of [{ status: 'IN_PROGRESS' }, { selected: true }, { position: [0, 0, 1] }, { normal: [1, 0, 0] }] as const) {
+      const before = diffPins(new Map(), [pin('x')]);
+      const after = diffPins(before.byId, [pin('x', change as Partial<ViewportPinMarker>)]);
+      assert.deepEqual(after.updated, ['x'], `change ${JSON.stringify(change)} must be reported as updated`);
+    }
+
     const third = diffPins(second.byId, [pin('a')]);
     assert.deepEqual(third.removed.sort(), ['b', 'c']);
   });
