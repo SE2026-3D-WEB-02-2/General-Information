@@ -52,6 +52,34 @@ describe('[B1] computeCameraFraming(boundingBox)', () => {
     assert.ok(Math.abs(mid.far / mid.near - small.far / small.near) < 1e-6, 'far/near ratio must be scale-invariant');
   });
 
+  it('B1-8 issue #11 formulas with literal values: radius = half diagonal (min 0.001), near = max(r/1000, 0.001), far = max(r*100, 100)', () => {
+    // Expected numbers are written out from the issue text, not derived from the implementation.
+    const cases: Array<{ size: number; radius: number; near: number; far: number }> = [
+      { size: 0.01, radius: 0.008660254, near: 0.001, far: 100 },
+      { size: 1, radius: 0.866025404, near: 0.001, far: 100 },
+      { size: 1000, radius: 866.025404, near: 0.866025404, far: 86602.5404 },
+    ];
+    for (const c of cases) {
+      const h = c.size / 2;
+      const f = computeCameraFraming({ min: [-h, -h, -h], max: [h, h, h] }, { fovDeg: 50, aspect: 16 / 9 });
+      assert.ok(Math.abs(f.radius - c.radius) <= c.radius * 1e-6, `${c.size} m radius ${f.radius}`);
+      assert.ok(Math.abs(f.near - c.near) <= c.near * 1e-6, `${c.size} m near ${f.near}`);
+      assert.ok(Math.abs(f.far - c.far) <= c.far * 1e-6, `${c.size} m far ${f.far}`);
+      assert.ok(f.minDistance > f.near, `${c.size} m: zooming fully in must not cross the near plane`);
+    }
+    const point = computeCameraFraming({ min: [1, 2, 3], max: [1, 2, 3] });
+    assert.equal(point.radius, 0.001);
+    assert.equal(point.near, 0.001);
+    assert.equal(point.far, 100);
+  });
+
+  it('B1-9 returns the issue #11 field names: center and defaultCameraState { position, target }', () => {
+    const f = computeCameraFraming({ min: [480, -230, 10], max: [520, -170, 50] });
+    assert.deepEqual(f.center, [500, -200, 30]);
+    assert.deepEqual(f.defaultCameraState.target, [500, -200, 30]);
+    assert.deepEqual(f.defaultCameraState.position, f.position);
+  });
+
   it('B1-3 frames an off-centre model around its own centre, also in a portrait viewport', () => {
     const min: Vec3 = [480, -230, 10];
     const max: Vec3 = [520, -170, 50];
