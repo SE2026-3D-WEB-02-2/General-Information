@@ -71,8 +71,8 @@ export function surfacePickFromIntersection(
   return validateSurfacePick(pick).valid ? pick : null;
 }
 
-/** Pointer travel (px) between down and up that still counts as a click; more is a camera drag. */
-export const CLICK_MOVE_TOLERANCE_PX = 4;
+/** Pointer travel (px) between down and up that still counts as a click; more is a camera drag (issue #12: "lệch quá 5px"). */
+export const CLICK_MOVE_TOLERANCE_PX = 5;
 
 export interface PlacementClick {
   placementMode: boolean;
