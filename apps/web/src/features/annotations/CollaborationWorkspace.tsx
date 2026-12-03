@@ -54,7 +54,11 @@ function StatusBadge({ status }: { status: AnnotationStatus }) {
 
 function Dialog({ title, onClose, children, role = 'dialog' }: { title: string; onClose: () => void; children: React.ReactNode; role?: 'dialog' | 'alertdialog' }) {
   const closeRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => { closeRef.current?.focus(); }, []);
+  useEffect(() => {
+    const opener = document.activeElement;
+    closeRef.current?.focus();
+    return () => { if (opener instanceof HTMLElement && opener.isConnected) opener.focus(); };
+  }, []);
   function handleKeyDown(event: React.KeyboardEvent<HTMLElement>) {
     if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); onClose(); return; }
     if (event.key !== 'Tab') return;
@@ -85,7 +89,7 @@ export interface CollaborationWorkspaceProps {
 }
 
 export function CollaborationWorkspace({ api, store, bridge, modelId, mode, createSocket, onDemoPick }: CollaborationWorkspaceProps) {
-  useSyncExternalStore(store.subscribe, store.getRevision, store.getRevision);
+  const revision = useSyncExternalStore(store.subscribe, store.getRevision, store.getRevision);
   const [session, setSession] = useState<AuthSessionResponseDto | null>(mode === 'demo' ? demoSession : null);
   const [activeModelId, setActiveModelId] = useState(modelId);
   const [modelName, setModelName] = useState('turbine_housing_v1.glb');
@@ -113,14 +117,15 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
   const [authName, setAuthName] = useState('');
   const importInputRef = useRef<HTMLInputElement>(null);
 
-  const annotations = store.getAnnotations();
+  const annotations = useMemo(() => store.getAnnotations(), [store, revision]);
   const selected = store.getSelectedAnnotation();
   const commentDraft = selected ? commentDrafts[selected.id] ?? '' : '';
   const pendingPick = store.getPendingPick();
-  const statusCounts = countAnnotationsByStatus(annotations.filter((item) => matchesAnnotationQuery(item, query)));
-  const visible = useMemo(() => annotations
-    .filter((item) => (filter === 'ALL' || item.status === filter) && matchesAnnotationQuery(item, query))
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)), [annotations, filter, query]);
+  const matches = useMemo(() => annotations.filter((item) => matchesAnnotationQuery(item, query)), [annotations, query]);
+  const statusCounts = useMemo(() => countAnnotationsByStatus(matches), [matches]);
+  const visible = useMemo(() => matches
+    .filter((item) => filter === 'ALL' || item.status === filter)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)), [matches, filter]);
   const selectedIsVisible = visible.some((item) => item.id === selected?.id);
 
   useEffect(() => { api.setAccessToken(session?.accessToken ?? null); }, [api, session]);
@@ -318,7 +323,10 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
   function handleListKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
     event.preventDefault();
-    const id = nextVisibleAnnotationId(visible, selected?.id ?? null, event.key === 'ArrowDown' ? 1 : -1);
+    const focusedOption = event.target instanceof Element
+      ? event.target.closest<HTMLButtonElement>('button[role="option"]')
+      : null;
+    const id = nextVisibleAnnotationId(visible, focusedOption?.dataset.annotationId ?? selected?.id ?? null, event.key === 'ArrowDown' ? 1 : -1);
     if (!id) return;
     store.selectAnnotation(id, true);
     const option = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="option"]'))
@@ -329,19 +337,20 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
   useEffect(() => {
     function handleWorkspaceKeyDown(event: KeyboardEvent) {
       if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
-      if (event.key === 'Escape' && (placementArmed || pendingPick)) {
-        cancelPlacement();
-        return;
-      }
-      if (event.key.toLowerCase() !== 'n' || !session || working || placementArmed || pendingPick || document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
+      if (!session || document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
       const target = event.target;
       if (target instanceof HTMLElement &&
         (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))) return;
-      armPlacement();
+      if (event.key === 'Escape') {
+        if (placementArmed || pendingPick) cancelPlacement();
+        else if (store.getSelectedId()) store.selectAnnotation(null, false);
+      } else if (event.key.toLowerCase() === 'n' && !working && !placementArmed && !pendingPick) {
+        armPlacement();
+      }
     }
     window.addEventListener('keydown', handleWorkspaceKeyDown);
     return () => window.removeEventListener('keydown', handleWorkspaceKeyDown);
-  }, [placementArmed, pendingPick, session, working]);
+  }, [placementArmed, pendingPick, session, working, store, bridge]);
 
   if (!session) {
     return <div className="auth-screen"><form className="auth-card" onSubmit={(event) => void submitAuth(event)}>
