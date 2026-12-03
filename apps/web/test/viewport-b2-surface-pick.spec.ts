@@ -131,6 +131,14 @@ describe('[B2] Placement click vs camera drag (issue #12 acceptance criteria)', 
     assert.ok(placementPickFromClick({ placementMode: true, pointerMovePx: CLICK_MOVE_TOLERANCE_PX, hit, modelRoot: root, camera }), 'movement at the tolerance still counts as a click');
   });
 
+  it('B2-10 issue #12 boundary with literal values: 5 px is still a click, 6 px is a drag', () => {
+    // Literal numbers on purpose: a test derived from CLICK_MOVE_TOLERANCE_PX stays green when the constant is wrong.
+    const { root, hit } = modelAndHit();
+    assert.equal(CLICK_MOVE_TOLERANCE_PX, 5, 'issue #12: only movement beyond 5 px counts as a drag');
+    assert.ok(placementPickFromClick({ placementMode: true, pointerMovePx: 5, hit, modelRoot: root, camera }), '5 px must still place a pin');
+    assert.equal(placementPickFromClick({ placementMode: true, pointerMovePx: 6, hit, modelRoot: root, camera }), null, '6 px is a camera drag');
+  });
+
   it('B2-8 a click into empty space (ray misses the model) emits nothing', () => {
     const root = new Group();
     root.add(new Mesh(new BoxGeometry(1, 1, 1), new MeshBasicMaterial()));
