@@ -5,6 +5,7 @@ import {
   type ViewportPinMarker,
   validateSurfacePick,
 } from './bridge.ts';
+import { isValidCameraState } from './camera-focus.ts';
 import { diffPins } from './pin-diff.ts';
 
 export type CameraDriver = (cameraState: CameraState, annotationId?: string) => void;
@@ -71,6 +72,7 @@ export class ThreeViewportBridge implements ViewportBridge {
   }
 
   public focusCamera(cameraState: CameraState, annotationId?: string): void {
+    if (!isValidCameraState(cameraState)) return; // #14: never forward NaN/Infinity to the camera
     if (this.cameraDriver) {
       this.cameraDriver(cameraState, annotationId);
     } else {
