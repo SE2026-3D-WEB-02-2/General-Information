@@ -17,6 +17,10 @@ export interface CameraFramingOptions {
 }
 
 export interface CameraFraming {
+  /** Centre of the bounding box (issue #11 name). Same value as `target`. */
+  center: Vec3;
+  /** Initial view looking at `center` (issue #11 name). */
+  defaultCameraState: { position: Vec3; target: Vec3 };
   target: Vec3;
   position: Vec3;
   distance: number;
@@ -28,12 +32,16 @@ export interface CameraFraming {
 }
 
 const DEFAULT_VIEW_DIRECTION: Vec3 = [1, 0.75, 1];
-// All clip/zoom limits are proportional to the model radius, so far/near is identical for
-// a 1 cm part and a 1 km site and depth precision does not collapse at either extreme.
+// Issue #11: radius >= 0.001, near = max(radius / 1000, 0.001), far = max(radius * 100, 100).
+const MIN_RADIUS = 0.001;
+const MIN_NEAR = 0.001;
+const NEAR_PER_RADIUS = 1 / 1000;
+const MIN_FAR = 100;
+const FAR_PER_RADIUS = 100;
+// Zoom limits (not specified in #11): the camera may not dolly inside the near plane or past the far plane.
 const MIN_DISTANCE_PER_RADIUS = 0.05;
-const NEAR_PER_MIN_DISTANCE = 0.1;
+const MIN_DISTANCE_PER_NEAR = 2;
 const MAX_DISTANCE_PER_FIT = 10;
-const FAR_MARGIN_PER_RADIUS = 2;
 
 /**
  * Computes camera placement and clip planes that fit a model's bounding box in view.
@@ -52,7 +60,7 @@ export function computeCameraFraming(box: BoundsLike, options: CameraFramingOpti
 
   const target: Vec3 = [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2];
   const halfDiagonal = Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]) / 2;
-  const radius = Math.max(halfDiagonal, 1e-6);
+  const radius = Math.max(halfDiagonal, MIN_RADIUS);
 
   const vertical = (fovDeg * Math.PI) / 180;
   const horizontal = 2 * Math.atan(Math.tan(vertical / 2) * aspect);
@@ -67,15 +75,19 @@ export function computeCameraFraming(box: BoundsLike, options: CameraFramingOpti
     target[2] + (dir[2] / len) * distance,
   ];
 
-  const minDistance = radius * MIN_DISTANCE_PER_RADIUS;
-  const maxDistance = distance * MAX_DISTANCE_PER_FIT;
+  const near = Math.max(radius * NEAR_PER_RADIUS, MIN_NEAR);
+  const far = Math.max(radius * FAR_PER_RADIUS, MIN_FAR);
+  const minDistance = Math.max(radius * MIN_DISTANCE_PER_RADIUS, near * MIN_DISTANCE_PER_NEAR);
+  const maxDistance = Math.min(distance * MAX_DISTANCE_PER_FIT, far - radius);
   return {
+    center: target,
+    defaultCameraState: { position: [...position], target: [...target] },
     target,
     position,
     distance,
     radius,
-    near: minDistance * NEAR_PER_MIN_DISTANCE,
-    far: maxDistance + radius * FAR_MARGIN_PER_RADIUS,
+    near,
+    far,
     minDistance,
     maxDistance,
   };
