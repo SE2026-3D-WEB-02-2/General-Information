@@ -82,4 +82,51 @@ describe('[B4] focusCamera -> CameraControls.setLookAt(cx, cy, cz, tx, ty, tz, t
     assert.equal(controls.calls.length, 1);
     assert.equal(bridge.getSnapshot().pins[0]?.selected, true);
   });
+
+  it('B4-6 a pending focus is dropped when its pin is deleted before the camera is ready', () => {
+    const bridge = new ThreeViewportBridge();
+    const store = new AnnotationWorkspaceStore(bridge);
+    store.upsertSnapshot(annotation('A'));
+    store.selectAnnotation('A', true); // sidebar click while the model is still loading
+    store.removeAnnotation('A');
+    assert.equal(store.getSelectedId(), null);
+    assert.equal(bridge.getSnapshot().pins.length, 0);
+
+    const seen: unknown[] = [];
+    bridge.attachCameraDriver((state, id) => seen.push([state.position, id]));
+    assert.deepEqual(seen, [], 'the driver never receives a focus for a deleted pin');
+  });
+
+  it('B4-7 a pending focus is dropped when the selection moves away from its pin', () => {
+    for (const changeSelection of [
+      (store: AnnotationWorkspaceStore) => store.selectAnnotation(null),
+      (store: AnnotationWorkspaceStore) => store.selectAnnotation('B', false), // canvas pin click on B
+    ]) {
+      const bridge = new ThreeViewportBridge();
+      const store = new AnnotationWorkspaceStore(bridge);
+      store.upsertSnapshot(annotation('A'));
+      store.upsertSnapshot(annotation('B'));
+      store.selectAnnotation('A', true);
+      changeSelection(store);
+
+      const seen: unknown[] = [];
+      bridge.attachCameraDriver((state, id) => seen.push(id));
+      assert.deepEqual(seen, []);
+    }
+  });
+
+  it('B4-8 a pending focus for a pin that stays selected runs exactly once', () => {
+    const bridge = new ThreeViewportBridge();
+    const store = new AnnotationWorkspaceStore(bridge);
+    store.upsertSnapshot(annotation('A'));
+    store.upsertSnapshot(annotation('B'));
+    store.selectAnnotation('A', true);
+    store.removeAnnotation('B'); // an unrelated pin changes; A is still selected
+    store.upsertSnapshot({ ...annotation('A'), version: 2, status: 'IN_PROGRESS' }); // realtime update of A
+
+    const seen: unknown[] = [];
+    bridge.attachCameraDriver((state, id) => seen.push([state.position, id]));
+    bridge.attachCameraDriver((state, id) => seen.push([state.position, id]));
+    assert.deepEqual(seen, [[[4, 5, 6], 'A']]);
+  });
 });
