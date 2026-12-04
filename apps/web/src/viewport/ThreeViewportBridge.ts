@@ -60,6 +60,7 @@ export class ThreeViewportBridge implements ViewportBridge {
 
   public setPins(pins: ReadonlyArray<ViewportPinMarker>): void {
     const diff = diffPins(this.pinsById, pins);
+    this.dropStalePendingFocus(diff.byId);
     const orderChanged = diff.ordered.some((p, i) => this.snapshot.pins[i] !== p);
     if (diff.added.length === 0 && diff.updated.length === 0 && diff.removed.length === 0 && !orderChanged) {
       return;
@@ -108,6 +109,16 @@ export class ThreeViewportBridge implements ViewportBridge {
     return () => {
       if (this.cameraDriver === driver) this.cameraDriver = null;
     };
+  }
+
+  /**
+   * A focus queued before the camera was ready is only still wanted while its pin exists and is
+   * selected. Drop it when the pin was deleted or the selection moved away (review on #35).
+   */
+  private dropStalePendingFocus(pinsById: ReadonlyMap<string, ViewportPinMarker>): void {
+    const id = this.pendingFocus?.annotationId;
+    if (id === undefined) return;
+    if (pinsById.get(id)?.selected !== true) this.pendingFocus = null;
   }
 
   /** Returns true when the pick was delivered to the store. */
