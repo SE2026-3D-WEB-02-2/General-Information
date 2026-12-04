@@ -396,11 +396,13 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
       </section>
 
       <aside className="sidebar" aria-label="Annotations">
-        <div className="sidebar__header"><p className="eyebrow">BẢNG CỘNG TÁC</p><h2>Annotations <span>{annotations.length}</span></h2><p>Theo dõi góp ý trên mô hình</p></div>
-        <div className="sidebar__controls">
+        <div className="sidebar__header">
+          <h2>Annotations <span>{annotations.length}</span></h2>
           <button type="button" className="primary-button" onClick={armPlacement} disabled={working || placementArmed || Boolean(pendingPick)} aria-label="Thêm annotation bằng cách chọn bề mặt 3D">+ Thêm annotation</button>
+        </div>
+        <div className="sidebar__controls">
           <label className="search-field"><span className="sr-only">Tìm pin theo nội dung</span><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Tìm pin..." /></label>
-          <label className="filter-field"><span>Lọc trạng thái</span><select value={filter} onChange={(event) => setFilter(event.target.value as Filter)} aria-label="Lọc pin theo trạng thái"><option value="ALL">Tất cả</option>{(Object.keys(statusLabels) as AnnotationStatus[]).map((status) => <option key={status} value={status}>{statusLabels[status]}</option>)}</select></label>
+          <div className="filter-field"><select value={filter} onChange={(event) => setFilter(event.target.value as Filter)} aria-label="Lọc pin theo trạng thái"><option value="ALL">Tất cả trạng thái</option>{(Object.keys(statusLabels) as AnnotationStatus[]).map((status) => <option key={status} value={status}>{statusLabels[status]}</option>)}</select></div>
           <div className="status-counts" role="group" aria-label="Số pin theo trạng thái">
             {(Object.keys(statusLabels) as AnnotationStatus[]).map((status) => <button key={status} type="button" className="status-count" aria-label={`${statusLabels[status]}: ${statusCounts[status]} pin`} aria-pressed={filter === status} onClick={() => setFilter(filter === status ? 'ALL' : status)}><span>{statusLabels[status]}</span><strong>{statusCounts[status]}</strong></button>)}
           </div>
