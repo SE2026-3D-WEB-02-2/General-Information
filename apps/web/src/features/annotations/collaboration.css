@@ -47,14 +47,59 @@ button{cursor:pointer}
   grid-column: 1 / -1;
 }.search-field{height:39px;display:flex;align-items:center;gap:10px;padding:0 12px;border:1px solid #344254;border-radius:9px;background:#1d2734;color:#8496a6}.search-field:focus-within{border-color:#8bd9b5;box-shadow:0 0 0 2px #8bd9b526}.search-field input{width:100%;border:0;outline:0;background:transparent;color:#e9eef5;font-size:12px}.search-field input::placeholder{color:#8290a0}.filter-field{display:flex;align-items:stretch}
 .filter-field select{max-width:100%;padding:7px 9px;border:1px solid #344254;border-radius:7px;background:#1d2734;color:#dce5ed;font-size:12px}
-.status-counts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}.status-count{min-width:0;display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 9px;border:1px solid #344254;border-radius:7px;background:#1d2734;color:#b9c7d3;font-size:10px;text-align:left}.status-count strong{display:grid;place-items:center;min-width:20px;height:20px;padding:0 4px;border-radius:5px;background:#304353;color:#d8e7e9;font-size:10px}.status-count:hover,.status-count[aria-pressed="true"]{border-color:#77cba5;background:#254037;color:#dcf6e7}.status-count[aria-pressed="true"] strong{background:#9ae4b8;color:#173d30}
+.status-counts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}.status-count{min-width:0;display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 9px;border:1px solid #344254;border-radius:7px;background:#1d2734;color:#b9c7d3;font-size:10px;text-align:left}.status-count strong{display:grid;place-items:center;min-width:20px;height:20px;padding:0 4px;border-radius:5px;background:#304353;color:#d8e7e9;font-size:10px}
 .list-section {
   flex: none;
   max-height: clamp(7.5rem, 23vh, 15rem);
   display: flex;
   flex-direction: column;
   border-block: 1px solid #2b3646;
-}.section-heading{flex:none;display:flex;align-items:center;justify-content:space-between;padding:11px 22px}.section-heading h3{margin:0;color:#dde5ed;font-size:12px;font-weight:700}.section-heading>span{color:#8393a2;font-size:11px}.annotation-list{min-height:0;overflow-y:auto;padding:0 12px 8px}.annotation-item{width:100%;min-height:58px;display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid transparent;border-radius:10px;background:transparent;color:inherit;text-align:left}.annotation-item:hover{background:#202d3a}.annotation-item--selected,.annotation-item--selected:hover{border-color:#35644e;background:#213a36;box-shadow:inset 3px 0 #8de8b4}.annotation-item:focus-visible{outline:2px solid #9ae9bf;outline-offset:2px}.pin-marker{display:grid;place-items:center;flex:none;width:28px;height:28px;border:1px solid #526577;border-radius:8px;color:#b4c2cb;font:700 10px 'Space Grotesk',sans-serif}.annotation-item--selected .pin-marker{border-color:#8cdbac;background:#8edeb2;color:#16382e}.annotation-item__body{display:flex;flex-direction:column;gap:8px;min-width:0;flex:1}.annotation-item__title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;font-weight:700;color:#edf2f6}.annotation-item__meta{display:flex;align-items:center;gap:7px;color:#9caabb;font-size:10px}.annotation-item__right{display:flex;flex-direction:column;align-items:flex-end;gap:10px}.status-badge{display:inline-block;border-radius:5px;padding:4px 6px;font-size:9px;font-weight:700;white-space:nowrap}.status-badge--open{background:#4a3c24;color:#f6ca82}.status-badge--in_progress{background:#2d3f61;color:#abc6ff}.status-badge--resolved{background:#254738;color:#a8e9bd}.status-badge--archived{background:#3a414d;color:#b4c0cc}.comment-count{display:flex;align-items:center;gap:4px;color:#94a6b4;font-size:10px}.list-message{margin:20px 13px;color:#9aabba;font-size:12px}
+}.section-heading{flex:none;display:flex;align-items:center;justify-content:space-between;padding:11px 22px}.section-heading h3{margin:0;color:#dde5ed;font-size:12px;font-weight:700}.section-heading>span{color:#8393a2;font-size:11px}.annotation-list{min-height:0;overflow-y:auto;padding:0 12px 8px}.annotation-item{width:100%;min-height:58px;display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid transparent;border-radius:10px;background:transparent;color:inherit;text-align:left}.annotation-item:hover{background:#202d3a}.annotation-item--selected,.annotation-item--selected:hover{border-color:#35644e;background:#213a36;box-shadow:inset 3px 0 #8de8b4}.annotation-item:focus-visible{outline:2px solid #9ae9bf;outline-offset:2px}.pin-marker{display:grid;place-items:center;flex:none;width:28px;height:28px;border:1px solid #526577;border-radius:8px;color:#b4c2cb;font:700 10px 'Space Grotesk',sans-serif}.annotation-item--selected .pin-marker{border-color:#8cdbac;background:#8edeb2;color:#16382e}.annotation-item__body{display:flex;flex-direction:column;gap:8px;min-width:0;flex:1}.annotation-item__title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;font-weight:700;color:#edf2f6}.annotation-item__meta{display:flex;align-items:center;gap:7px;color:#9caabb;font-size:10px}.annotation-item__right{display:flex;flex-direction:column;align-items:flex-end;gap:10px}
+/* Match the 3D markers in #13 while keeping text legible on dark surfaces. */
+[data-pin-status="OPEN"] { --pin-color: #ef4444; }
+[data-pin-status="IN_PROGRESS"] { --pin-color: #f59e0b; }
+[data-pin-status="RESOLVED"] { --pin-color: #10b981; }
+[data-pin-status="ARCHIVED"] { --pin-color: #6b7280; }
+
+.status-badge,
+.status-count > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.status-badge::before,
+.status-count > span::before {
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--pin-color);
+}
+
+.status-badge {
+  border-radius: 5px;
+  padding: 4px 6px;
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+  color: color-mix(in srgb, var(--pin-color) 42%, white);
+  background: color-mix(in srgb, var(--pin-color) 18%, #151d28);
+}
+
+.status-count:hover,
+.status-count[aria-pressed="true"] {
+  border-color: var(--pin-color);
+  background: color-mix(in srgb, var(--pin-color) 16%, #151d28);
+  color: white;
+}
+
+.status-count[aria-pressed="true"] strong {
+  background: color-mix(in srgb, var(--pin-color) 35%, #151d28);
+  color: white;
+}
+.comment-count{display:flex;align-items:center;gap:4px;color:#94a6b4;font-size:10px}.list-message{margin:20px 13px;color:#9aabba;font-size:12px}
 .details-section {
   flex: 1;
   min-height: 17rem;

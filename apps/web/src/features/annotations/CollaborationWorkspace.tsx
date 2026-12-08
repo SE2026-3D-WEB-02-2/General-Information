@@ -49,7 +49,7 @@ function Avatar({ name }: { name: string }) {
 }
 
 function StatusBadge({ status }: { status: AnnotationStatus }) {
-  return <span className={`status-badge status-badge--${status.toLowerCase()}`}>{statusLabels[status]}</span>;
+  return <span className="status-badge" data-pin-status={status}>{statusLabels[status]}</span>;
 }
 
 function Dialog({ title, onClose, children, role = 'dialog' }: { title: string; onClose: () => void; children: React.ReactNode; role?: 'dialog' | 'alertdialog' }) {
@@ -404,7 +404,7 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
           <label className="search-field"><span className="sr-only">Tìm pin theo nội dung</span><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Tìm pin..." /></label>
           <div className="filter-field"><select value={filter} onChange={(event) => setFilter(event.target.value as Filter)} aria-label="Lọc pin theo trạng thái"><option value="ALL">Tất cả trạng thái</option>{(Object.keys(statusLabels) as AnnotationStatus[]).map((status) => <option key={status} value={status}>{statusLabels[status]}</option>)}</select></div>
           <div className="status-counts" role="group" aria-label="Số pin theo trạng thái">
-            {(Object.keys(statusLabels) as AnnotationStatus[]).map((status) => <button key={status} type="button" className="status-count" aria-label={`${statusLabels[status]}: ${statusCounts[status]} pin`} aria-pressed={filter === status} onClick={() => setFilter(filter === status ? 'ALL' : status)}><span>{statusLabels[status]}</span><strong>{statusCounts[status]}</strong></button>)}
+            {(Object.keys(statusLabels) as AnnotationStatus[]).map((status) => <button key={status} type="button" className="status-count" data-pin-status={status} aria-label={`${statusLabels[status]}: ${statusCounts[status]} pin`} aria-pressed={filter === status} onClick={() => setFilter(filter === status ? 'ALL' : status)}><span>{statusLabels[status]}</span><strong>{statusCounts[status]}</strong></button>)}
           </div>
         </div>
         {(notice || conflictController) && <div className="notice" role="status"><span>{notice || 'Có xung đột phiên bản chưa được giải quyết.'}{conflictController && <button type="button" className="notice-link" onClick={() => setShowConflict(true)}>Xem xung đột</button>}</span><button type="button" onClick={() => setNotice('')} aria-label="Đóng thông báo">×</button></div>}
