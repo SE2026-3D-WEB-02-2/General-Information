@@ -9,6 +9,8 @@ import { SocketRealtimeAdapter, type SocketLike } from '../src/adapters/socket-r
 import { AnnotationThreadPanelController } from '../src/features/annotations/AnnotationThreadController.ts';
 import { countAnnotationsByStatus, matchesAnnotationQuery, nextVisibleAnnotationId } from '../src/features/annotations/annotation-view.ts';
 import { FakeViewportBridge } from '../src/viewport/FakeViewportBridge.ts';
+import { ThreeViewportBridge } from '../src/viewport/ThreeViewportBridge.ts';
+import type { SurfacePick } from '../src/viewport/bridge.ts';
 
 const base: AnnotationDomainSnapshot = {
   id: 'ann-c-test', modelId: 'model-gltf-01', authorId: 'user-ui-hieu', authorName: 'Hồ Trọng Hiếu',
@@ -19,6 +21,48 @@ const base: AnnotationDomainSnapshot = {
 };
 
 describe('Stream C — collaboration workflow', () => {
+  it('C1: sidebar navigation focuses the camera, but viewport selection only changes the selected row', () => {
+    const bridge = new ThreeViewportBridge();
+    const store = new AnnotationWorkspaceStore(bridge);
+    const other = { ...base, id: 'ann-other' };
+    store.upsertSnapshot(base);
+    store.upsertSnapshot(other);
+    const flights: Array<string | undefined> = [];
+    bridge.attachCameraDriver((_camera, id) => flights.push(id));
+
+    const next = nextVisibleAnnotationId([base, other], base.id, 1);
+    store.selectAnnotation(next, true);
+    assert.deepEqual(flights, [other.id]);
+    bridge.emitPinClick('missing');
+    assert.equal(store.getSelectedId(), other.id);
+    bridge.emitPinClick(base.id);
+    assert.equal(store.getSelectedId(), base.id);
+    const selected = bridge.getSnapshot().pins.filter(pin => pin.selected);
+    assert.deepEqual(selected.map(pin => pin.id), [base.id]);
+    assert.deepEqual(flights, [other.id]);
+  });
+
+  it('C2: placement accepts one valid pick and keeps it until the sidebar clears the draft', () => {
+    const bridge = new ThreeViewportBridge();
+    const store = new AnnotationWorkspaceStore(bridge);
+    const pick: SurfacePick = {
+      position: [2, 0, 1], normal: [0, 1, 0], cameraState: base.cameraState, meshName: 'Cover',
+    };
+    assert.equal(bridge.emitSurfacePick(pick), false);
+    assert.equal(store.getPendingPick(), null);
+    bridge.setPlacementMode(true);
+    assert.equal(bridge.emitSurfacePick({ ...pick, normal: [0, 0, 0] }), false);
+    assert.equal(store.getPendingPick(), null);
+    assert.equal(bridge.getSnapshot().placementMode, true);
+
+    assert.equal(bridge.emitSurfacePick(pick), true);
+    assert.equal(bridge.getSnapshot().placementMode, false);
+    assert.equal(bridge.emitSurfacePick({ ...pick, position: [4, 5, 6] }), false);
+    assert.deepEqual(store.getPendingPick(), pick);
+    store.clearPendingPick();
+    assert.equal(store.getPendingPick(), null);
+  });
+
   it('C1/C2: store notifies sidebar, focuses camera on sidebar selection, and captures a valid surface pick', () => {
     const bridge = new FakeViewportBridge();
     const store = new AnnotationWorkspaceStore(bridge);
