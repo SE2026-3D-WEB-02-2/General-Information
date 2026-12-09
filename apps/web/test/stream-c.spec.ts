@@ -203,6 +203,33 @@ describe('Stream C — collaboration workflow', () => {
     assert.equal(model.status, 'READY');
   });
 
+  it('C6: requests a JSON glTF upload even when the browser omits the MIME type', async (t) => {
+    const api = new FakeWorkspaceApi();
+    const request = t.mock.method(api, 'requestUploadUrl');
+    const file = new File(['{"asset":{"version":"2.0"}}'], 'scene.GLTF');
+    const uploader = new ModelUploadService(api, async (_url, payload) => {
+      assert.equal(payload, file);
+    });
+    await uploader.upload(file, () => {});
+    const metadata = request.mock.calls[0]!.arguments[0];
+    assert.equal(metadata.contentType, 'model/gltf+json');
+    assert.equal(metadata.fileSize, file.size);
+    assert.equal(metadata.fileName, file.name);
+  });
+
+  it('C6: rejects empty models and unsupported extensions before hashing or requesting storage', async (t) => {
+    const api = new FakeWorkspaceApi();
+    const request = t.mock.method(api, 'requestUploadUrl');
+    const hash = t.mock.fn(async () => 'unused');
+    const uploader = new ModelUploadService(api, undefined, hash);
+    for (const name of ['empty.glb', 'empty.gltf']) {
+      await assert.rejects(uploader.upload(new File([], name), () => {}), /rỗng/);
+    }
+    await assert.rejects(uploader.upload(new File(['data'], 'scene.glb.txt'), () => {}), /\.glb hoặc \.gltf/);
+    assert.equal(hash.mock.callCount(), 0);
+    assert.equal(request.mock.callCount(), 0);
+  });
+
   it('C7: realtime adapter ignores old versions, applies a newer snapshot and fetches a detected gap', async () => {
     const handlers = new Map<string, (...args: unknown[]) => void>();
     const socket: SocketLike = {
