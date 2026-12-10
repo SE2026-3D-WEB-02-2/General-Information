@@ -366,7 +366,7 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
       <section className="viewer" aria-label="Vùng dành cho 3D viewer">
         <div className="viewer__topline"><span className="viewer__label"><span className="viewer__label-dot" /> VIEWPORT</span><span>{viewport ? '3D viewer' : mode === 'demo' ? 'FakeViewportBridge' : 'Chờ viewer của nhóm'}</span></div>
         {viewport ? (
-          <div className="viewer__canvas" style={{ position: 'absolute', inset: 0 }}>{viewport}</div>
+          <div className="viewer__canvas" style={{ position: 'absolute', inset: 0, zIndex: 2 }}>{viewport}</div>
         ) : (
           <div className="viewer__center">
             <div className="viewer__placeholder-icon" aria-hidden="true"><svg viewBox="0 0 64 64" fill="none"><path d="m32 5 24 13.5v27L32 59 8 45.5v-27L32 5Z" stroke="currentColor" strokeWidth="1.5"/><path d="M8 18.5 32 32l24-13.5M32 32v27" stroke="currentColor" strokeWidth="1.5"/></svg></div>
