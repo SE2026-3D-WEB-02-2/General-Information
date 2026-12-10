@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { Color, Group, Mesh, MeshBasicMaterial, PerspectiveCamera, ShaderLib, SphereGeometry } from 'three';
+import { BoxGeometry, Color, Group, Mesh, MeshBasicMaterial, PerspectiveCamera, ShaderLib, SphereGeometry, Vector3 } from 'three';
 import type { ViewportPinMarker } from '@spriter/shared';
 import { OCCLUSION_CHECKS_PER_FRAME, OcclusionScheduler } from '../src/viewport/occlusion-scheduler.ts';
 import { createPinMaterial, patchPinShader, PIN_OPACITY_ATTRIBUTE } from '../src/viewport/pin-material.ts';
@@ -158,5 +158,27 @@ describe('[B8] 200-500 pins: one instanced buffer pass and throttled occlusion r
     prepareModelForRaycast(root);
     assert.deepEqual(Array.from(geometry.getAttribute('position').array), positions);
     assert.deepEqual(Array.from(geometry.getIndex()!.array), index);
+  });
+  it('B8-12 occlusion follows the pin, not its slot: after a realtime delete shifts the list, hidden pins are faded again (0.25) on the next check', () => {
+    const root = new Group();
+    root.add(new Mesh(new BoxGeometry(2, 2, 2), new MeshBasicMaterial()));
+    root.updateMatrixWorld(true);
+    const camera = new Vector3(0, 0, 10);
+    const pin = (id: string, position: [number, number, number]): ViewportPinMarker => ({ id, position, normal: [0, 0, 1], status: 'OPEN', selected: false });
+    const front = pin('front', [0, 0, 1]);
+    const backA = pin('backA', [0, 0, -1]);
+    const backB = pin('backB', [0.2, 0, -1]);
+    const params = { offset: 0.01, size: 0.05 };
+    const layout = new PinInstanceLayout();
+    const scheduler = new OcclusionScheduler(OCCLUSION_CHECKS_PER_FRAME);
+
+    layout.sync([front, backA, backB], params);
+    layout.applyOcclusion(scheduler.checkBatch([front, backA, backB], root, camera, params.offset));
+    assert.deepEqual(Array.from(layout.opacities.subarray(0, 3)), [1, 0.25, 0.25]);
+
+    // 'front' is deleted: backA moves to slot 0, backB to slot 1, both slots are reset to visible.
+    layout.sync([backA, backB], params);
+    assert.equal(layout.applyOcclusion(scheduler.checkBatch([backA, backB], root, camera, params.offset)), true);
+    assert.deepEqual(Array.from(layout.opacities.subarray(0, 2)), [0.25, 0.25]);
   });
 });

@@ -1,5 +1,6 @@
 import { Color } from 'three';
 import type { ViewportPinMarker } from './bridge.ts';
+import type { OcclusionResult } from './occlusion-scheduler.ts';
 import { samePin } from './pin-diff.ts';
 import { OCCLUDED_PIN_OPACITY, PIN_STATUS_COLORS, SELECTED_PIN_SCALE, pinDisplayPosition } from './pin-presentation.ts';
 
@@ -58,6 +59,17 @@ export class PinInstanceLayout {
     this.occluded[index] = occluded;
     this.opacities[index] = occluded ? OCCLUDED_PIN_OPACITY : 1;
     return true;
+  }
+
+  /**
+   * Applies one frame of occlusion results. Every checked pin is applied, not only those whose result
+   * changed, so a slot reset by sync() (another pin moved into it) gets its real state back. Returns
+   * true when the opacity buffer changed.
+   */
+  public applyOcclusion(results: ReadonlyArray<OcclusionResult>): boolean {
+    let changed = false;
+    for (const { index, occluded } of results) changed = this.setOccluded(index, occluded) || changed;
+    return changed;
   }
 
   private ensureCapacity(count: number): void {

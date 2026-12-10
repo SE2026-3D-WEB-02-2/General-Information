@@ -2,6 +2,11 @@ import { type Object3D, Raycaster, Vector3 } from 'three';
 import type { ViewportPinMarker } from './bridge.ts';
 import { isPinOccluded, pinDisplayPosition } from './pin-presentation.ts';
 
+export interface OcclusionResult {
+  index: number;
+  occluded: boolean;
+}
+
 /** Issue #18: at most 25-50 occlusion raycasts per frame instead of one per pin; we use 40. */
 export const OCCLUSION_CHECKS_PER_FRAME = 40;
 
@@ -45,9 +50,9 @@ export class OcclusionScheduler {
     modelRoot: Object3D,
     cameraWorldPosition: Vector3,
     surfaceOffset: number,
-  ): number[] {
+  ): OcclusionResult[] {
     this.occluded.length = pins.length;
-    const changed: number[] = [];
+    const changed: OcclusionResult[] = [];
     this.origin.copy(cameraWorldPosition);
     for (const i of this.next(pins.length)) {
       const pin = pins[i]!;
@@ -58,7 +63,7 @@ export class OcclusionScheduler {
       (this.raycaster as Raycaster & { firstHitOnly?: boolean }).firstHitOnly = true;
       const hit = this.raycaster.intersectObject(modelRoot, true)[0];
       const occluded = isPinOccluded(hit?.distance, distance, surfaceOffset * 2);
-      if ((this.occluded[i] ?? false) !== occluded) changed.push(i);
+      if ((this.occluded[i] ?? false) !== occluded) changed.push({ index: i, occluded });
       this.occluded[i] = occluded;
     }
     return changed;
