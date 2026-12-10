@@ -839,4 +839,96 @@ describe('@spriter/api — Full Stream A Backend Suite (M1–M4: [A1]–[A10])',
     assert.equal(await repo.findById('ann-dup'), undefined);
     assert.equal(await repo.findById('ann-unique'), undefined);
   });
+
+  it('15. [A3] Self-registration ignores client-supplied role=PROJECT_LEAD and always assigns REVIEWER (#33)', async () => {
+    const app = new SpriterApiApplication();
+
+    // 1. Existing user (Hieu) creates and resolves an annotation
+    const hieuLogin = await app.handleRequest({
+      method: 'POST',
+      path: '/api/v1/auth/login',
+      body: { email: 'hieu@spriter.local', password: 'SpriterUI#2026' },
+    });
+    assert.equal(hieuLogin.statusCode, 200);
+    const hieuToken = `Bearer ${(hieuLogin.body as any).accessToken}`;
+
+    const createRes = await app.handleRequest({
+      method: 'POST',
+      path: '/api/v1/models/model-gltf-01/annotations',
+      headers: { authorization: hieuToken },
+      body: {
+        position: [1, 0.9, -0.4],
+        normal: [0, 1, 0],
+        cameraState: { position: [3.5, 2.1, 4], target: [1, 0.9, -0.4] },
+        meshName: 'ValveBody',
+        initialComment: 'Verify clearance around flange bolt before final sign-off.',
+      },
+    });
+    assert.equal(createRes.statusCode, 201);
+    const targetAnn = createRes.body as any;
+
+    const resolveRes = await app.handleRequest({
+      method: 'PATCH',
+      path: `/api/v1/annotations/${targetAnn.id}`,
+      headers: { authorization: hieuToken },
+      body: { expectedVersion: 1, status: 'RESOLVED' },
+    });
+    assert.equal(resolveRes.statusCode, 200);
+
+    // 2. Untrusted client attempts to self-register as PROJECT_LEAD (Issue #33 Probe P1)
+    const registerRes = await app.handleRequest({
+      method: 'POST',
+      path: '/api/v1/auth/register',
+      body: {
+        email: 'untrusted@spriter.local',
+        name: 'Untrusted Registrant',
+        password: 'Strong#Password2026',
+        role: 'PROJECT_LEAD',
+      },
+    });
+    assert.equal(registerRes.statusCode, 201);
+    const regBody = registerRes.body as any;
+    assert.equal(regBody.user.role, 'REVIEWER');
+    const regToken = `Bearer ${regBody.accessToken}`;
+
+    // 3. /auth/me and subsequent /auth/login both confirm persisted role is REVIEWER
+    const meRes = await app.handleRequest({
+      method: 'GET',
+      path: '/api/v1/auth/me',
+      headers: { authorization: regToken },
+    });
+    assert.equal(meRes.statusCode, 200);
+    assert.equal((meRes.body as any).role, 'REVIEWER');
+
+    const reloginRes = await app.handleRequest({
+      method: 'POST',
+      path: '/api/v1/auth/login',
+      body: { email: 'untrusted@spriter.local', password: 'Strong#Password2026' },
+    });
+    assert.equal(reloginRes.statusCode, 200);
+    assert.equal((reloginRes.body as any).user.role, 'REVIEWER');
+
+    // 4. Cannot DELETE or ARCHIVE another user's annotation (403 FORBIDDEN_OPERATION)
+    const delRes = await app.handleRequest({
+      method: 'DELETE',
+      path: `/api/v1/annotations/${targetAnn.id}`,
+      headers: { authorization: regToken },
+    });
+    assert.equal(delRes.statusCode, 403);
+    assert.equal((delRes.body as any).errorCode, 'FORBIDDEN_OPERATION');
+
+    const archiveRes = await app.handleRequest({
+      method: 'PATCH',
+      path: `/api/v1/annotations/${targetAnn.id}`,
+      headers: { authorization: regToken },
+      body: { expectedVersion: 2, status: 'ARCHIVED' },
+    });
+    assert.equal(archiveRes.statusCode, 403);
+    assert.equal((archiveRes.body as any).errorCode, 'FORBIDDEN_OPERATION');
+
+    // Target annotation remains intact in repository
+    const stillThere = await app.annotationRepo.findById(targetAnn.id);
+    assert.ok(stillThere);
+    assert.equal(stillThere.status, 'RESOLVED');
+  });
 });
