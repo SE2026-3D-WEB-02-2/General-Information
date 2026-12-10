@@ -20,7 +20,7 @@ export class OcclusionScheduler {
   private readonly raycaster = new Raycaster();
   private readonly origin = new Vector3();
   private readonly toPin = new Vector3();
-  /** Last known occlusion per pin index. */
+  /** Last result per slot index (for inspection only; the layout owns the per-pin state). */
   public occluded: boolean[] = [];
 
   private readonly budget: number;
@@ -42,8 +42,10 @@ export class OcclusionScheduler {
   }
 
   /**
-   * Re-tests the next batch against the model (pins are not raycast targets) and returns the
-   * indices whose occlusion changed. Positions are in the model root's space.
+   * Re-tests the next batch against the model (pins are not raycast targets) and returns the result
+   * for every pin checked. It does not filter to "changed" results: slots are reused when the pin
+   * list changes, so only the caller's per-slot state (PinInstanceLayout) knows what changed.
+   * Positions are in the model root's space.
    */
   public checkBatch(
     pins: ReadonlyArray<ViewportPinMarker>,
@@ -52,7 +54,7 @@ export class OcclusionScheduler {
     surfaceOffset: number,
   ): OcclusionResult[] {
     this.occluded.length = pins.length;
-    const changed: OcclusionResult[] = [];
+    const results: OcclusionResult[] = [];
     this.origin.copy(cameraWorldPosition);
     for (const i of this.next(pins.length)) {
       const pin = pins[i]!;
@@ -63,9 +65,9 @@ export class OcclusionScheduler {
       (this.raycaster as Raycaster & { firstHitOnly?: boolean }).firstHitOnly = true;
       const hit = this.raycaster.intersectObject(modelRoot, true)[0];
       const occluded = isPinOccluded(hit?.distance, distance, surfaceOffset * 2);
-      if ((this.occluded[i] ?? false) !== occluded) changed.push({ index: i, occluded });
+      results.push({ index: i, occluded });
       this.occluded[i] = occluded;
     }
-    return changed;
+    return results;
   }
 }

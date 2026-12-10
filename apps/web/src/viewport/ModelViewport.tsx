@@ -228,10 +228,7 @@ function PinLayer({ model, bridge, pins, radius }: PinLayerProps) {
   // [B8] At most OCCLUSION_CHECKS_PER_FRAME raycasts per frame, round-robin over all pins.
   useFrame(() => {
     if (pins.length === 0) return;
-    const changed = scheduler.checkBatch(pins, model, camera.position, offset);
-    let dirty = false;
-    for (const i of changed) dirty = layout.setOccluded(i, scheduler.occluded[i] ?? false) || dirty;
-    if (!dirty) return;
+    if (!layout.applyOcclusion(scheduler.checkBatch(pins, model, camera.position, offset))) return;
     const opacity = geometry.getAttribute(PIN_OPACITY_ATTRIBUTE) as InstancedBufferAttribute;
     opacity.array.set(layout.opacities.subarray(0, pins.length));
     opacity.needsUpdate = true;
