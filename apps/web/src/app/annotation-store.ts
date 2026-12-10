@@ -47,14 +47,88 @@ export class AnnotationWorkspaceStore {
   }
 
   public upsertSnapshot(incoming: AnnotationDomainSnapshot): boolean {
-    const current = this.byId.get(incoming.id);
-    if (current && !shouldApplyIncomingSnapshot(current.version, incoming.version)) {
+    if (!this.tryApplySnapshot(incoming)) {
       return false;
     }
-    this.byId.set(incoming.id, structuredClone(incoming));
     this.syncPinsToBridge();
     this.notify();
     return true;
+  }
+
+  /**
+   * Batch-applies incoming snapshots using the same monotonic version guard
+   * (`shouldApplyIncomingSnapshot`) as `upsertSnapshot`.
+   *
+   * Each snapshot is evaluated sequentially in input order and deep-cloned into the store
+   * when accepted. Returns the number of snapshots actually applied.
+   *
+   * - If `0` snapshots are applied (empty input or all stale), neither the viewport bridge
+   *   nor store subscribers are notified.
+   * - If `>= 1` snapshots are applied, `bridge.setPins()` and store listeners are each
+   *   invoked exactly once after the full batch finishes.
+   */
+  public upsertMany(snapshots: readonly AnnotationDomainSnapshot[]): number {
+    let appliedCount = 0;
+    for (const incoming of snapshots) {
+      if (this.tryApplySnapshot(incoming)) {
+        appliedCount += 1;
+      }
+    }
+    if (appliedCount === 0) {
+      return 0;
+    }
+    this.syncPinsToBridge();
+    this.notify();
+    return appliedCount;
+  }
+
+  /**
+   * Authoritatively replaces the entire annotation collection (for example after a full
+   * server reload, model switch, or import) without rejecting lower version numbers.
+   *
+   * - Every retained snapshot is deep-cloned (`structuredClone`) so subsequent external
+   *   mutations cannot corrupt store state.
+   * - If duplicate IDs appear in `snapshots`, the last entry wins (matching `Map` semantics).
+   * - Selection (`selectedId`) is preserved if that ID exists in the replacement set;
+   *   otherwise it is cleared to `null`.
+   * - Any `activeConflict` is cleared to `null` if its `annotationId` is absent from the
+   *   replacement set, or if the replaced snapshot's `version` or `modelId` differs from
+   *   `activeConflict.serverSnapshot`.
+   * - Invokes `bridge.setPins()` and store listeners exactly once, regardless of batch size.
+   */
+  public replaceAll(snapshots: readonly AnnotationDomainSnapshot[]): void {
+    const winningSnapshots = new Map<string, AnnotationDomainSnapshot>();
+    for (const snapshot of snapshots) {
+      winningSnapshots.set(snapshot.id, snapshot);
+    }
+
+    const clonedEntries: Array<[string, AnnotationDomainSnapshot]> = [];
+    for (const [id, snapshot] of winningSnapshots) {
+      clonedEntries.push([id, structuredClone(snapshot)]);
+    }
+
+    this.byId.clear();
+    for (const [id, cloned] of clonedEntries) {
+      this.byId.set(id, cloned);
+    }
+
+    if (this.selectedId !== null && !this.byId.has(this.selectedId)) {
+      this.selectedId = null;
+    }
+
+    if (this.activeConflict) {
+      const replaced = this.byId.get(this.activeConflict.annotationId);
+      if (
+        !replaced ||
+        replaced.version !== this.activeConflict.serverSnapshot.version ||
+        replaced.modelId !== this.activeConflict.serverSnapshot.modelId
+      ) {
+        this.activeConflict = null;
+      }
+    }
+
+    this.syncPinsToBridge();
+    this.notify();
   }
 
   public handleRealtimeUpdate(previousVersion: number, incoming: AnnotationDomainSnapshot): 'APPLY' | 'IGNORE_STALE' | 'APPLY_AND_FETCH_GAP' {
@@ -164,6 +238,15 @@ export class AnnotationWorkspaceStore {
 
   public hasMissedVersionGap(): boolean {
     return this.needsCatchUpFetch;
+  }
+
+  private tryApplySnapshot(incoming: AnnotationDomainSnapshot): boolean {
+    const current = this.byId.get(incoming.id);
+    if (current && !shouldApplyIncomingSnapshot(current.version, incoming.version)) {
+      return false;
+    }
+    this.byId.set(incoming.id, structuredClone(incoming));
+    return true;
   }
 
   private syncPinsToBridge(): void {
