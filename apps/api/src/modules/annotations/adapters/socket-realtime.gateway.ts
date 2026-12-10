@@ -18,18 +18,31 @@ export interface ExternalSocketIoLikeServer {
   to(room: string): { emit(eventName: string, payload: unknown): void };
 }
 
+export const DEFAULT_MAX_PUBLISHED_HISTORY = 1_000;
+
 /**
  * [A7] Socket.io Realtime Gateway (`room = model:{modelId}`).
  * - Authenticates handshake token (`SocketHandshakeAuth`).
  * - Verifies target model on `room:join` and computes missed-event catch-up (`missedAnnotations`) from `knownVersions`.
  * - Broadcasts `ServerRealtimeEvent` ONLY after DB transaction commits.
+ * - Bounds `publishedHistory` to `maxHistorySize` (or `0` when `recordHistory: false` in live production).
  */
 export class SocketRealtimeGateway implements RealtimePublisherPort {
   private readonly roomSubscribers = new Map<string, Map<string, (event: ServerRealtimeEvent) => void>>();
   private readonly publishedHistory: Array<{ room: string; event: ServerRealtimeEvent }> = [];
+  private readonly maxHistorySize: number;
   private authService?: AuthService;
   private annotationService?: AnnotationService;
   private externalIo?: ExternalSocketIoLikeServer;
+
+  constructor(options?: { recordHistory?: boolean; maxHistorySize?: number }) {
+    if (options?.recordHistory === false) {
+      this.maxHistorySize = 0;
+    } else {
+      const requested = options?.maxHistorySize ?? DEFAULT_MAX_PUBLISHED_HISTORY;
+      this.maxHistorySize = Math.max(0, Math.floor(requested));
+    }
+  }
 
   public bindServices(deps: {
     authService: AuthService;
@@ -41,13 +54,22 @@ export class SocketRealtimeGateway implements RealtimePublisherPort {
     this.externalIo = deps.externalIo;
   }
 
+  public attachExternalIo(externalIo: ExternalSocketIoLikeServer | undefined): void {
+    this.externalIo = externalIo;
+  }
+
   public static getRoomName(modelId: string): string {
     return `model:${modelId}`;
   }
 
   public publishToModelRoom(modelId: string, event: ServerRealtimeEvent): void {
     const room = SocketRealtimeGateway.getRoomName(modelId);
-    this.publishedHistory.push({ room, event });
+    if (this.maxHistorySize > 0) {
+      if (this.publishedHistory.length >= this.maxHistorySize) {
+        this.publishedHistory.shift();
+      }
+      this.publishedHistory.push({ room, event });
+    }
 
     // 1. Broadcast to in-process subscribers
     const subs = this.roomSubscribers.get(room);
@@ -74,14 +96,24 @@ export class SocketRealtimeGateway implements RealtimePublisherPort {
     socketId: string;
     auth: SocketHandshakeAuth;
     payload: RoomJoinPayload;
-    onEvent: (event: ServerRealtimeEvent) => void;
+    onEvent?: (event: ServerRealtimeEvent) => void;
   }): Promise<RoomJoinAck> {
     const nowIso = new Date().toISOString();
     if (!this.authService || !this.annotationService) {
       throw new Error('SocketRealtimeGateway.bindServices() must be called before joinModelRoom.');
     }
 
-    const user = await this.authService.getAuthenticatedUser(params.auth.token);
+    let user;
+    try {
+      user = await this.authService.getAuthenticatedUser(params.auth.token);
+    } catch {
+      return {
+        ok: false,
+        room: '',
+        serverTime: nowIso,
+        errorCode: 'UNAUTHORIZED',
+      };
+    }
     if (!user) {
       return {
         ok: false,
@@ -91,7 +123,16 @@ export class SocketRealtimeGateway implements RealtimePublisherPort {
       };
     }
 
-    const exportCheck = await this.annotationService.exportModelAnnotations(params.payload.modelId);
+    let exportCheck;
+    try {
+      exportCheck = await this.annotationService.exportModelAnnotations(params.payload.modelId);
+    } catch {
+      return {
+        ok: false,
+        room: '',
+        serverTime: nowIso,
+      };
+    }
     if (exportCheck.status === 'MODEL_NOT_FOUND') {
       return {
         ok: false,
@@ -102,12 +143,14 @@ export class SocketRealtimeGateway implements RealtimePublisherPort {
     }
 
     const room = SocketRealtimeGateway.getRoomName(params.payload.modelId);
-    let subs = this.roomSubscribers.get(room);
-    if (!subs) {
-      subs = new Map();
-      this.roomSubscribers.set(room, subs);
+    if (params.onEvent) {
+      let subs = this.roomSubscribers.get(room);
+      if (!subs) {
+        subs = new Map();
+        this.roomSubscribers.set(room, subs);
+      }
+      subs.set(params.socketId, params.onEvent);
     }
-    subs.set(params.socketId, params.onEvent);
 
     // Compute catch-up delta if client supplied `knownVersions` upon reconnect
     let missedAnnotations: AnnotationDomainSnapshot[] | undefined = undefined;

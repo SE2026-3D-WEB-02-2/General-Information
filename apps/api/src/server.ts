@@ -1,90 +1,225 @@
 import http from 'node:http';
 import { URL } from 'node:url';
+import { Server as SocketIoServer } from 'socket.io';
+import type { RoomJoinAck, RoomJoinPayload } from '@spriter/shared';
 import { MAX_API_JSON_BODY_BYTES, SpriterApiApplication } from './http/app-router.ts';
 
-export function startSpriterHttpServer(port = Number(process.env.PORT ?? 4000)) {
-  const app = new SpriterApiApplication();
+function extractSocketToken(handshake: {
+  auth?: Record<string, unknown>;
+  headers?: Record<string, string | string[] | undefined>;
+}): string {
+  const authToken = handshake.auth?.token;
+  if (typeof authToken === 'string' && authToken.trim().length > 0) {
+    return authToken.trim().replace(/^Bearer\s+/i, '');
+  }
+  const authHeader = handshake.headers?.authorization;
+  if (typeof authHeader === 'string' && authHeader.trim().length > 0) {
+    return authHeader.trim().replace(/^Bearer\s+/i, '');
+  }
+  return '';
+}
 
-  const server = http.createServer(async (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+export function startSpriterHttpServer(
+  port = Number(process.env.PORT ?? 4000),
+  options?: { app?: SpriterApiApplication; corsOrigin?: string },
+) {
+  // Disable in-memory event history retention in the live HTTP/Socket.io server to prevent unbounded RAM growth.
+  const app = options?.app ?? new SpriterApiApplication({ recordPublishedHistory: false });
+  // Wildcard CORS ('*') is intended for local development / docker-compose demo;
+  // set CORS_ALLOW_ORIGIN explicitly when deploying behind a public origin.
+  const corsOrigin = options?.corsOrigin ?? process.env.CORS_ALLOW_ORIGIN ?? '*';
 
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204);
-      res.end();
-      return;
-    }
-
-    const contentLengthHeader = req.headers['content-length']
-      ? Number(req.headers['content-length'])
-      : 0;
-    const contentType = req.headers['content-type'] ?? '';
-
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
-
-    for await (const chunk of req) {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      totalBytes += buf.length;
-      if (totalBytes > MAX_API_JSON_BODY_BYTES) {
-        res.writeHead(413, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            errorCode: 'PAYLOAD_TOO_LARGE',
-            message: `Request body exceeds ${MAX_API_JSON_BODY_BYTES} bytes. Upload .glb files via presigned URL.`,
-          }),
-        );
-        return;
-      }
-      chunks.push(buf);
-    }
-
-    let parsedBody: unknown = undefined;
-    if (chunks.length > 0 && contentType.includes('application/json')) {
+  const server = http.createServer((req, res) => {
+    void (async () => {
       try {
-        parsedBody = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        res.setHeader('Access-Control-Allow-Origin', corsOrigin);
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+
+        if (req.method === 'OPTIONS') {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+
+        const contentLengthHeader = req.headers['content-length']
+          ? Number(req.headers['content-length'])
+          : 0;
+        const contentType = req.headers['content-type'] ?? '';
+
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+
+        for await (const chunk of req) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          totalBytes += buf.length;
+          if (totalBytes > MAX_API_JSON_BODY_BYTES) {
+            res.writeHead(413, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                errorCode: 'PAYLOAD_TOO_LARGE',
+                message: `Request body exceeds ${MAX_API_JSON_BODY_BYTES} bytes. Upload .glb files via presigned URL.`,
+              }),
+            );
+            return;
+          }
+          chunks.push(buf);
+        }
+
+        let parsedBody: unknown = undefined;
+        if (chunks.length > 0 && contentType.includes('application/json')) {
+          try {
+            parsedBody = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          } catch {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                errorCode: 'VALIDATION_FAILED',
+                message: 'Malformed JSON request body.',
+              }),
+            );
+            return;
+          }
+        }
+
+        const parsedUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+        const query: Record<string, string | undefined> = {};
+        for (const [k, v] of parsedUrl.searchParams.entries()) {
+          query[k] = v;
+        }
+
+        const response = await app.handleRequest({
+          method: (req.method ?? 'GET') as 'GET' | 'POST' | 'PATCH' | 'DELETE',
+          path: parsedUrl.pathname,
+          query,
+          headers: {
+            authorization: req.headers.authorization,
+            contentType,
+            contentLength: Math.max(contentLengthHeader, totalBytes),
+          },
+          body: parsedBody,
+        });
+
+        res.writeHead(response.statusCode, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(response.body));
       } catch {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            errorCode: 'VALIDATION_FAILED',
-            message: 'Malformed JSON request body.',
-          }),
-        );
-        return;
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              errorCode: 'INTERNAL_SERVER_ERROR',
+              message: 'Unexpected server error while handling request.',
+            }),
+          );
+        } else {
+          res.end();
+        }
       }
-    }
+    })();
+  });
 
-    const parsedUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
-    const query: Record<string, string | undefined> = {};
-    for (const [k, v] of parsedUrl.searchParams.entries()) {
-      query[k] = v;
-    }
+  // Mount live Socket.io server onto the same HTTP server (`[A7]`).
+  // Note: `corsOrigin` defaults to '*' for local dev/docker-compose demo only.
+  const io = new SocketIoServer(server, {
+    cors: {
+      origin: corsOrigin,
+      methods: ['GET', 'POST'],
+    },
+  });
 
-    const response = await app.handleRequest({
-      method: (req.method ?? 'GET') as any,
-      path: parsedUrl.pathname,
-      query,
-      headers: {
-        authorization: req.headers.authorization,
-        contentType,
-        contentLength: Math.max(contentLengthHeader, totalBytes),
-      },
-      body: parsedBody,
+  app.realtimeGateway.attachExternalIo(io);
+
+  io.use((socket, next) => {
+    void (async () => {
+      try {
+        const token = extractSocketToken(socket.handshake);
+        if (!token) {
+          next(new Error('UNAUTHORIZED'));
+          return;
+        }
+        const user = await app.authService.getAuthenticatedUser(token);
+        if (!user) {
+          next(new Error('UNAUTHORIZED'));
+          return;
+        }
+        socket.data.authToken = token;
+        socket.data.user = user;
+        next();
+      } catch {
+        next(new Error('UNAUTHORIZED'));
+      }
+    })();
+  });
+
+  io.on('connection', (socket) => {
+    socket.on('room:join', (payload: RoomJoinPayload, ack?: (response: RoomJoinAck) => void) => {
+      void (async () => {
+        try {
+          if (!payload || typeof payload.modelId !== 'string' || !payload.modelId.trim()) {
+            ack?.({
+              ok: false,
+              room: '',
+              serverTime: new Date().toISOString(),
+              errorCode: 'MODEL_NOT_FOUND',
+            });
+            return;
+          }
+
+          const token = typeof socket.data.authToken === 'string' ? socket.data.authToken : '';
+          const ackResult = await app.realtimeGateway.joinModelRoom({
+            socketId: socket.id,
+            auth: { token },
+            payload,
+          });
+
+          if (ackResult.ok) {
+            // Leave any previous model room before joining the requested room.
+            for (const joinedRoom of socket.rooms) {
+              if (joinedRoom.startsWith('model:') && joinedRoom !== ackResult.room) {
+                await socket.leave(joinedRoom);
+              }
+            }
+            await socket.join(ackResult.room);
+          }
+
+          ack?.(ackResult);
+        } catch {
+          ack?.({
+            ok: false,
+            room: '',
+            serverTime: new Date().toISOString(),
+          });
+        }
+      })();
     });
+  });
 
-    res.writeHead(response.statusCode, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(response.body));
+  let closed = false;
+  const close = async (): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    app.realtimeGateway.attachExternalIo(undefined);
+    io.disconnectSockets(true);
+    await new Promise<void>((resolve) => {
+      io.close(() => resolve());
+    });
+  };
+
+  server.on('close', () => {
+    if (!closed) {
+      closed = true;
+      app.realtimeGateway.attachExternalIo(undefined);
+      io.close();
+    }
   });
 
   server.listen(port, () => {
     const addr = server.address();
     const listeningPort = typeof addr === 'object' && addr ? addr.port : port;
-    console.log(`🚀 Spriter Backend API listening on http://localhost:${listeningPort}`);
+    console.log(`🚀 Spriter Backend API + Socket.io listening on http://localhost:${listeningPort}`);
   });
 
-  return { server, app };
+  return { server, app, io, close };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

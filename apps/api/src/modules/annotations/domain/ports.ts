@@ -7,6 +7,8 @@ import {
   type Vec3,
 } from '@spriter/shared';
 
+export type { AnnotationStatus };
+
 export const OPERATIONAL_LOG_TTL_DAYS = 7;
 
 export interface OperationalAuditLogEntry {
