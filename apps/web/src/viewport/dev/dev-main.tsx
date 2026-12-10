@@ -9,6 +9,7 @@ import { AnnotationWorkspaceStore } from '../../app/annotation-store.ts';
 import { ModelViewport } from '../ModelViewport.tsx';
 import { ThreeViewportBridge } from '../ThreeViewportBridge.ts';
 import { demoModelUrl } from '../demo-model-url.ts';
+import type { PinMoveRequest } from '../pin-drag-session.ts';
 
 const params = new URLSearchParams(location.search);
 const seedCount = Number(params.get('pins') ?? 3);
@@ -58,6 +59,14 @@ store.subscribe(() => {
   store.upsertSnapshot(created);
   store.selectAnnotation(created.id, false);
 });
+
+// [B7] Dev stand-in for saving a dragged pin (PATCH { expectedVersion, position, normal } in the real app):
+// the pin moves only when the new snapshot (version + 1) arrives, as it would from the server.
+function savePinMove({ annotationId, position, normal }: PinMoveRequest) {
+  const current = store.getAnnotations().find((a) => a.id === annotationId);
+  if (!current) return;
+  setTimeout(() => store.upsertSnapshot({ ...current, position, normal, version: current.version + 1 }), 150);
+}
 
 const expiredFetch: typeof fetch = async () =>
   new Response('<Error><Code>AccessDenied</Code><Message>Request has expired</Message></Error>', { status: 403 });
@@ -122,6 +131,7 @@ function DevApp() {
         fetchImpl={expired ? expiredFetch : undefined}
         onRequestNewUrl={() => setExpired(false)}
         onNotice={setNotice}
+        onPinMoveRequested={savePinMove}
       />
       <aside style={{ padding: 12, overflow: 'auto', borderLeft: '1px solid #2a2d33' }}>
         <h3 style={{ margin: '0 0 8px' }}>Stream B dev</h3>

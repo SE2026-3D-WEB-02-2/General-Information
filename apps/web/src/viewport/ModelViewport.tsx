@@ -26,10 +26,11 @@ import { disposeModel, ModelHolder } from './model-dispose.ts';
 import { initialModelLoadState, modelLoadReducer } from './model-load-state.ts';
 import { loadModelWithState } from './model-loader.ts';
 import { OCCLUSION_CHECKS_PER_FRAME, OcclusionScheduler } from './occlusion-scheduler.ts';
+import { describeDragEnd, PinDragSession, type PinMoveRequest } from './pin-drag-session.ts';
 import { PinInstanceLayout } from './pin-instances.ts';
 import { createPinMaterial, PIN_OPACITY_ATTRIBUTE } from './pin-material.ts';
 import { pinMarkerSize, pinSurfaceOffset } from './pin-presentation.ts';
-import { CLICK_MOVE_TOLERANCE_PX, cameraStateToWorld, placementPickFromClick } from './surface-pick.ts';
+import { CLICK_MOVE_TOLERANCE_PX, cameraStateToWorld, placementPickFromClick, surfacePickFromIntersection } from './surface-pick.ts';
 import { boundsFromObject, prepareModelForRaycast } from './three-model.ts';
 import type { ThreeViewportBridge } from './ThreeViewportBridge.ts';
 
@@ -41,8 +42,13 @@ export interface ModelViewportProps {
   modelUrl: string;
   /** Called when the presigned URL answered 403 (URL_EXPIRED), so the host can fetch a fresh one. */
   onRequestNewUrl?: () => void;
-  /** Short user-facing messages (e.g. a pick that could not be placed). */
+  /** Short user-facing messages (a pick that could not be placed, a locked pin). */
   onNotice?: (message: string) => void;
+  /**
+   * [B7] Called after a pin was dragged to an allowed new place. The host saves it (PATCH with
+   * expectedVersion); the pin moves when the store applies the server snapshot. Without it a move is not saved.
+   */
+  onPinMoveRequested?: (move: PinMoveRequest) => void;
   /** Test/dev hook to replace fetch. */
   fetchImpl?: typeof fetch;
   className?: string;
@@ -52,7 +58,7 @@ export interface ModelViewportProps {
  * 3D viewport (Stream B). Glue only: every rule and number lives in a tested module
  * (model-load-state, surface-pick, camera-framing, camera-focus, pin-instances, occlusion-scheduler).
  */
-export function ModelViewport({ bridge, modelUrl, onRequestNewUrl, onNotice, fetchImpl, className }: ModelViewportProps) {
+export function ModelViewport({ bridge, modelUrl, onRequestNewUrl, onNotice, onPinMoveRequested, fetchImpl, className }: ModelViewportProps) {
   const [load, dispatch] = useReducer(modelLoadReducer, initialModelLoadState);
   const [model, setModel] = useState<Group | null>(null);
   const holder = useMemo(() => new ModelHolder(), []);
@@ -87,7 +93,7 @@ export function ModelViewport({ bridge, modelUrl, onRequestNewUrl, onNotice, fet
         <color attach="background" args={['#1d1f24']} />
         <hemisphereLight args={['#ffffff', '#444444', 2.2]} />
         <directionalLight position={[5, 10, 7]} intensity={1.6} />
-        {model ? <ViewportScene model={model} bridge={bridge} onNotice={onNotice} /> : null}
+        {model ? <ViewportScene model={model} bridge={bridge} onNotice={onNotice} onPinMoveRequested={onPinMoveRequested} /> : null}
       </Canvas>
       {load.status === 'LOADING' ? (
         <div role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={load.progressPercent} style={overlayStyle}>
@@ -124,9 +130,10 @@ interface SceneProps {
   model: Group;
   bridge: ThreeViewportBridge;
   onNotice?: (message: string) => void;
+  onPinMoveRequested?: (move: PinMoveRequest) => void;
 }
 
-function ViewportScene({ model, bridge, onNotice }: SceneProps) {
+function ViewportScene({ model, bridge, onNotice, onPinMoveRequested }: SceneProps) {
   const camera = useThree((s) => s.camera) as PerspectiveCamera;
   const gl = useThree((s) => s.gl);
   const size = useThree((s) => s.size);
@@ -185,7 +192,16 @@ function ViewportScene({ model, bridge, onNotice }: SceneProps) {
   return (
     <>
       <primitive object={model} onClick={onModelClick} />
-      <PinLayer model={model} bridge={bridge} pins={snapshot.pins} radius={radius} />
+      <PinLayer
+        model={model}
+        bridge={bridge}
+        pins={snapshot.pins}
+        placementMode={snapshot.placementMode}
+        radius={radius}
+        controls={controls}
+        onNotice={onNotice}
+        onPinMoveRequested={onPinMoveRequested}
+      />
     </>
   );
 }
@@ -194,12 +210,25 @@ interface PinLayerProps {
   model: Group;
   bridge: ThreeViewportBridge;
   pins: ReadonlyArray<ViewportPinMarker>;
+  placementMode: boolean;
   radius: number;
+  controls: CameraControls;
+  onNotice?: (message: string) => void;
+  onPinMoveRequested?: (move: PinMoveRequest) => void;
 }
 
-/** [B3][B8] All pins in one InstancedMesh (one draw call), drawn on top of the model, faded when occluded. */
-function PinLayer({ model, bridge, pins, radius }: PinLayerProps) {
+interface DragState {
+  index: number;
+  session: PinDragSession;
+  preview: ViewportPinMarker;
+}
+
+/** [B3][B7][B8] All pins in one InstancedMesh (one draw call), drawn on top of the model, faded when occluded, draggable. */
+function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNotice, onPinMoveRequested }: PinLayerProps) {
   const camera = useThree((s) => s.camera);
+  const gl = useThree((s) => s.gl);
+  const raycaster = useThree((s) => s.raycaster);
+  const [drag, setDrag] = useState<DragState | null>(null);
   const meshRef = useRef<InstancedMesh>(null);
   const layout = useMemo(() => new PinInstanceLayout(), []);
   const scheduler = useMemo(() => new OcclusionScheduler(OCCLUSION_CHECKS_PER_FRAME), []);
@@ -217,13 +246,16 @@ function PinLayer({ model, bridge, pins, radius }: PinLayerProps) {
   useEffect(() => () => material.dispose(), [material]);
   if (pins.length > capacity) setCapacity(Math.max(pins.length, capacity * 2));
 
+  // While dragging, the dragged pin is drawn at its preview position (which stays put when the guard blocks).
+  const rendered = useMemo(() => (drag ? pins.map((p, i) => (i === drag.index ? drag.preview : p)) : pins), [pins, drag]);
+
   useLayoutEffect(() => {
     const mesh = meshRef.current;
     if (!mesh) return;
     if (!mesh.instanceColor || mesh.instanceColor.count < capacity) {
       mesh.instanceColor = new InstancedBufferAttribute(new Float32Array(capacity * 3), 3).setUsage(DynamicDrawUsage);
     }
-    const { count, dirtyIndices } = layout.sync(pins, { offset, size });
+    const { count, dirtyIndices } = layout.sync(rendered, { offset, size });
     if (dirtyIndices.length > 0) {
       mesh.instanceMatrix.array.set(layout.matrices.subarray(0, count * 16));
       mesh.instanceColor.array.set(layout.colors.subarray(0, count * 3));
@@ -235,16 +267,65 @@ function PinLayer({ model, bridge, pins, radius }: PinLayerProps) {
     }
     mesh.count = count;
     mesh.computeBoundingSphere();
-  }, [pins, offset, size, capacity, layout, geometry]);
+  }, [rendered, offset, size, capacity, layout, geometry]);
 
   // [B8] At most OCCLUSION_CHECKS_PER_FRAME raycasts per frame, round-robin over all pins.
   useFrame(() => {
-    if (pins.length === 0) return;
-    if (!layout.applyOcclusion(scheduler.checkBatch(pins, model, camera.position, offset))) return;
+    if (rendered.length === 0) return;
+    if (!layout.applyOcclusion(scheduler.checkBatch(rendered, model, camera.position, offset))) return;
     const opacity = geometry.getAttribute(PIN_OPACITY_ATTRIBUTE) as InstancedBufferAttribute;
-    opacity.array.set(layout.opacities.subarray(0, pins.length));
+    opacity.array.set(layout.opacities.subarray(0, rendered.length));
     opacity.needsUpdate = true;
   });
+
+  // [B7] Drag a pin over the surface; every step goes through the shared-policy guard.
+  useEffect(() => {
+    if (!drag) return;
+    const element = gl.domElement;
+    const ndc = new Vector2();
+    const onMove = (e: PointerEvent) => {
+      const rect = element.getBoundingClientRect();
+      ndc.set(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
+      raycaster.setFromCamera(ndc, camera);
+      const hit = raycaster.intersectObject(model, true)[0];
+      if (!hit) return;
+      const pick = surfacePickFromIntersection(hit, model, { position: camera.position.toArray(), target: controls.getTarget(new Vector3()).toArray() });
+      if (!pick) return;
+      const decision = drag.session.move({ position: pick.position, normal: pick.normal });
+      element.style.cursor = decision.cursor === 'not-allowed' ? 'not-allowed' : 'grabbing';
+      const preview = drag.session.preview();
+      setDrag((d) => (d ? { ...d, preview: { ...d.preview, ...preview } } : d));
+    };
+    const onUp = () => {
+      const end = drag.session.release();
+      element.style.cursor = '';
+      controls.enabled = true;
+      setDrag(null);
+      const message = describeDragEnd(end, Boolean(onPinMoveRequested));
+      if (message) onNotice?.(message);
+      if (end.outcome === 'MOVED') {
+        onPinMoveRequested?.({ annotationId: drag.session.annotationId, position: end.position, normal: end.normal });
+      }
+    };
+    element.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp, { once: true });
+    return () => {
+      element.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+  }, [drag?.session, gl, camera, raycaster, model, controls, onNotice, onPinMoveRequested]);
+
+  // [B7] A realtime update during the drag (e.g. someone resolves the pin) re-checks the guard.
+  useEffect(() => {
+    if (!drag) return;
+    const index = pins.findIndex((p) => p.id === drag.session.annotationId);
+    const latest = pins[index];
+    if (!latest) return;
+    const decision = drag.session.revalidate(latest);
+    gl.domElement.style.cursor = decision.allowed ? 'grabbing' : 'not-allowed';
+    setDrag((d) => (d ? { ...d, index, preview: { ...latest, ...d.session.preview() } } : d));
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only when pins change during a drag
+  }, [pins]);
 
   return (
     <group matrixAutoUpdate={false} matrix={model.matrixWorld}>
@@ -260,6 +341,14 @@ function PinLayer({ model, bridge, pins, radius }: PinLayerProps) {
           e.stopPropagation();
           const id = e.instanceId === undefined ? undefined : layout.idAt(e.instanceId);
           if (id) bridge.emitPinClick(id);
+        }}
+        onPointerDown={(e) => {
+          const index = e.instanceId ?? -1;
+          const pin = pins[index];
+          if (!pin || e.button !== 0 || placementMode) return;
+          e.stopPropagation();
+          controls.enabled = false;
+          setDrag({ index, session: new PinDragSession(pin), preview: pin });
         }}
       />
     </group>
