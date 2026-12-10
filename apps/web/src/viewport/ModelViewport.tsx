@@ -221,6 +221,9 @@ interface DragState {
   index: number;
   session: PinDragSession;
   preview: ViewportPinMarker;
+  /** Pointer-down point in client pixels: the drag starts only after more than 5 px of travel. */
+  downX: number;
+  downY: number;
 }
 
 /** [B3][B7][B8] All pins in one InstancedMesh (one draw call), drawn on top of the model, faded when occluded, draggable. */
@@ -291,7 +294,9 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
       if (!hit) return;
       const pick = surfacePickFromIntersection(hit, model, { position: camera.position.toArray(), target: controls.getTarget(new Vector3()).toArray() });
       if (!pick) return;
-      const decision = drag.session.move({ position: pick.position, normal: pick.normal });
+      const travel = Math.hypot(e.clientX - drag.downX, e.clientY - drag.downY);
+      const decision = drag.session.move({ position: pick.position, normal: pick.normal }, travel);
+      if (!decision) return; // still a click (<= 5 px), or the pin was removed
       element.style.cursor = decision.cursor === 'not-allowed' ? 'not-allowed' : 'grabbing';
       const preview = drag.session.preview();
       setDrag((d) => (d ? { ...d, preview: { ...d.preview, ...preview } } : d));
@@ -320,7 +325,16 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
     if (!drag) return;
     const index = pins.findIndex((p) => p.id === drag.session.annotationId);
     const latest = pins[index];
-    if (!latest) return;
+    if (!latest) {
+      // Deleted by someone else mid-drag: end the drag now, nothing is saved.
+      drag.session.revalidate(undefined);
+      const message = describeDragEnd(drag.session.release(), Boolean(onPinMoveRequested));
+      gl.domElement.style.cursor = '';
+      controls.enabled = true;
+      setDrag(null);
+      if (message) onNotice?.(message);
+      return;
+    }
     const decision = drag.session.revalidate(latest);
     gl.domElement.style.cursor = decision.allowed ? 'grabbing' : 'not-allowed';
     setDrag((d) => (d ? { ...d, index, preview: { ...latest, ...d.session.preview() } } : d));
@@ -348,7 +362,7 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
           if (!pin || e.button !== 0 || placementMode) return;
           e.stopPropagation();
           controls.enabled = false;
-          setDrag({ index, session: new PinDragSession(pin), preview: pin });
+          setDrag({ index, session: new PinDragSession(pin), preview: pin, downX: e.nativeEvent.clientX, downY: e.nativeEvent.clientY });
         }}
       />
     </group>
