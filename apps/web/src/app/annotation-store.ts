@@ -182,3 +182,6 @@ export class AnnotationWorkspaceStore {
     for (const listener of this.listeners) listener();
   }
 }
+
+const _ciTypecheckGateProbe: number = 'intentional-type-error-for-issue-36-ac1';
+void _ciTypecheckGateProbe;
