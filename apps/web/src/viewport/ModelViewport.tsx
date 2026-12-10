@@ -22,7 +22,7 @@ import {
 import type { ViewportPinMarker } from './bridge.ts';
 import { computeCameraFraming } from './camera-framing.ts';
 import { focusCameraWithControls } from './camera-focus.ts';
-import { ModelHolder } from './model-dispose.ts';
+import { disposeModel, ModelHolder } from './model-dispose.ts';
 import { initialModelLoadState, modelLoadReducer } from './model-load-state.ts';
 import { loadModelWithState } from './model-loader.ts';
 import { OCCLUSION_CHECKS_PER_FRAME, OcclusionScheduler } from './occlusion-scheduler.ts';
@@ -58,20 +58,27 @@ export function ModelViewport({ bridge, modelUrl, onRequestNewUrl, onNotice, fet
   const holder = useMemo(() => new ModelHolder(), []);
   const loadCounter = useRef(0);
 
-  // [B5] Load the model; the previous one is disposed as soon as the URL changes, and on unmount.
+  // [B5] Load the model when the URL changes. A load that is aborted (new URL, unmount) disposes
+  // what it loaded; a loaded scene that never reached the screen is disposed in the cleanup.
   useEffect(() => {
     const loadId = ++loadCounter.current;
     const controller = new AbortController();
+    let loaded: Group | null = null;
     setModel(null);
-    holder.clear();
     void loadModelWithState(modelUrl, loadId, dispatch, { signal: controller.signal, fetchImpl }).then((scene) => {
       if (!scene || controller.signal.aborted) return;
       prepareModelForRaycast(scene);
-      holder.set(scene);
+      loaded = scene;
       setModel(scene);
     });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      if (loaded && loaded !== holder.current) disposeModel(loaded);
+    };
   }, [modelUrl, fetchImpl, holder]);
+  // [B5] Dispose the previous model only after React has removed it from the scene, so the render
+  // loop never draws (and re-uploads to the GPU) a disposed model. Also on unmount.
+  useEffect(() => holder.set(model), [model, holder]);
   useEffect(() => () => holder.clear(), [holder]);
 
   return (
@@ -123,11 +130,16 @@ function ViewportScene({ model, bridge, onNotice }: SceneProps) {
   const camera = useThree((s) => s.camera) as PerspectiveCamera;
   const gl = useThree((s) => s.gl);
   const size = useThree((s) => s.size);
-  const controls = useMemo(() => new CameraControls(camera, gl.domElement), [camera, gl]);
+  // Created without a DOM element and connected in an effect: under StrictMode React runs effect
+  // cleanups once after mount, and dispose() in a cleanup would leave the controls disconnected.
+  const controls = useMemo(() => new CameraControls(camera), [camera]);
   const [radius, setRadius] = useState(1);
   const snapshot = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot);
 
-  useEffect(() => () => controls.dispose(), [controls]);
+  useEffect(() => {
+    controls.connect(gl.domElement);
+    return () => controls.disconnect();
+  }, [controls, gl]);
   useFrame((_, delta) => {
     controls.update(delta);
   });

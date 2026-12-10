@@ -2,7 +2,7 @@
 // exactly as in the app: store <-> ThreeViewportBridge <-> ModelViewport.
 // Open: npm run dev:web, then http://localhost:5173/src/viewport/dev/index.html
 // Query: ?pins=500 (seed pins), ?expired=1 (simulate an expired presigned URL), ?model=<url>
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { StrictMode, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import ReactDOM from 'react-dom/client';
 import type { AnnotationDomainSnapshot, AnnotationStatus } from '@spriter/shared';
 import { AnnotationWorkspaceStore } from '../../app/annotation-store.ts';
@@ -152,4 +152,9 @@ function DevApp() {
 }
 
 (window as unknown as { __dev: unknown }).__dev = { bridge, store };
-ReactDOM.createRoot(document.getElementById('root')!).render(<DevApp />);
+// StrictMode like main.tsx, so effects that break on mount -> cleanup -> mount show up here too.
+ReactDOM.createRoot(document.getElementById('root')!).render(
+  <StrictMode>
+    <DevApp />
+  </StrictMode>,
+);
