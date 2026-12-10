@@ -79,7 +79,9 @@ export function startSpriterHttpServer(port = Number(process.env.PORT ?? 4000)) 
   });
 
   server.listen(port, () => {
-    console.log(`🚀 Spriter Backend API listening on http://localhost:${port}`);
+    const addr = server.address();
+    const listeningPort = typeof addr === 'object' && addr ? addr.port : port;
+    console.log(`🚀 Spriter Backend API listening on http://localhost:${listeningPort}`);
   });
 
   return { server, app };

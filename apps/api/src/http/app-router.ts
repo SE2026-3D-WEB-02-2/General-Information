@@ -144,15 +144,16 @@ export class SpriterApiApplication {
       });
     }
 
-    // 5. Export / Import Routes ([A6])
-    const exportMatch = /^\/api\/v1\/models\/([^/]+)\/annotations\/export$/.exec(cleanPath);
+    // 5. Export / Import Routes ([A6]) — supports both canonical contract paths (/models/:id/export|import)
+    // and nested paths (/models/:id/annotations/export|import) used by HttpAnnotationApi.
+    const exportMatch = /^\/api\/v1\/models\/([^/]+)(?:\/annotations)?\/export$/.exec(cleanPath);
     if (req.method === 'GET' && exportMatch) {
       return this.annotationController.exportAnnotations({
         params: { modelId: exportMatch[1]! },
       });
     }
 
-    const importMatch = /^\/api\/v1\/models\/([^/]+)\/annotations\/import$/.exec(cleanPath);
+    const importMatch = /^\/api\/v1\/models\/([^/]+)(?:\/annotations)?\/import$/.exec(cleanPath);
     if (req.method === 'POST' && importMatch) {
       return this.annotationController.importAnnotations({
         params: { modelId: importMatch[1]! },

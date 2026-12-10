@@ -38,6 +38,9 @@ jobs:
       - name: Run @spriter/web ViewportBridge, Store & Conflict UI Tests
         run: npm run test:web
 
+      - name: Run Full-Stack E2E Smoke Harness (9 Scenarios over Real HTTP)
+        run: npm run test:e2e
+
       - name: Security Audit (production dependencies, fail on critical)
         run: npm audit --omit=dev --audit-level=critical
 

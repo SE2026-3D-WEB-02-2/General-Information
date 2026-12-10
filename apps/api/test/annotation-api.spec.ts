@@ -931,4 +931,39 @@ describe('@spriter/api — Full Stream A Backend Suite (M1–M4: [A1]–[A10])',
     assert.ok(stillThere);
     assert.equal(stillThere.status, 'RESOLVED');
   });
+
+  it('16. [A6] Router accepts both contract (/models/:id/export|import) and nested (/models/:id/annotations/export|import) paths', async () => {
+    const app = new SpriterApiApplication();
+    const loginRes = await app.handleRequest({
+      method: 'POST',
+      path: '/api/v1/auth/login',
+      body: { email: 'lead@spriter.local', password: 'SpriterLead#2026' },
+    });
+    const bearer = `Bearer ${(loginRes.body as any).accessToken}`;
+
+    const exportShort = await app.handleRequest({
+      method: 'GET',
+      path: '/api/v1/models/model-gltf-01/export',
+      headers: { authorization: bearer },
+    });
+    assert.equal(exportShort.statusCode, 200);
+    assert.equal((exportShort.body as any).schemaVersion, '1.0');
+
+    const exportNested = await app.handleRequest({
+      method: 'GET',
+      path: '/api/v1/models/model-gltf-01/annotations/export',
+      headers: { authorization: bearer },
+    });
+    assert.equal(exportNested.statusCode, 200);
+    assert.equal((exportNested.body as any).modelMeta.fileHash, (exportShort.body as any).modelMeta.fileHash);
+
+    const importShort = await app.handleRequest({
+      method: 'POST',
+      path: '/api/v1/models/model-gltf-01/import',
+      headers: { authorization: bearer },
+      body: importBody([importItem('ann-route-alias-1', 1)]),
+    });
+    assert.equal(importShort.statusCode, 201);
+    assert.equal((importShort.body as any).importedCount, 1);
+  });
 });
