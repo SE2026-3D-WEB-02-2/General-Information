@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { type ReactNode, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   ALLOWED_TRANSITIONS,
   type AnnotationDomainSnapshot,
@@ -81,9 +81,11 @@ export interface CollaborationWorkspaceProps {
   mode: SessionMode;
   createSocket?: SocketFactory;
   onDemoPick?: () => void;
+  /** Real 3D viewer (Stream B <ModelViewport />). When absent, the placeholder is shown. */
+  viewport?: ReactNode;
 }
 
-export function CollaborationWorkspace({ api, store, bridge, modelId, mode, createSocket, onDemoPick }: CollaborationWorkspaceProps) {
+export function CollaborationWorkspace({ api, store, bridge, modelId, mode, createSocket, onDemoPick, viewport }: CollaborationWorkspaceProps) {
   useSyncExternalStore(store.subscribe, store.getRevision, store.getRevision);
   const [session, setSession] = useState<AuthSessionResponseDto | null>(mode === 'demo' ? demoSession : null);
   const [activeModelId, setActiveModelId] = useState(modelId);
@@ -362,13 +364,17 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
 
     <main className="workspace">
       <section className="viewer" aria-label="Vùng dành cho 3D viewer">
-        <div className="viewer__topline"><span className="viewer__label"><span className="viewer__label-dot" /> VIEWPORT</span><span>{mode === 'demo' ? 'FakeViewportBridge' : 'Chờ viewer của nhóm'}</span></div>
-        <div className="viewer__center">
-          <div className="viewer__placeholder-icon" aria-hidden="true"><svg viewBox="0 0 64 64" fill="none"><path d="m32 5 24 13.5v27L32 59 8 45.5v-27L32 5Z" stroke="currentColor" strokeWidth="1.5"/><path d="M8 18.5 32 32l24-13.5M32 32v27" stroke="currentColor" strokeWidth="1.5"/></svg></div>
-          <p className="viewer__eyebrow">DÀNH CHO 3D VIEWER</p><h1>Không gian 3D đang chờ kết nối</h1>
-          <p>Pin và góc camera được đồng bộ qua ViewportBridge. Viewer thật sẽ được ghép tại đây.</p>
-          {placementArmed && onDemoPick && <button type="button" className="primary-button demo-pick" onClick={onDemoPick}>Mô phỏng chọn bề mặt</button>}
-        </div>
+        <div className="viewer__topline"><span className="viewer__label"><span className="viewer__label-dot" /> VIEWPORT</span><span>{viewport ? '3D viewer' : mode === 'demo' ? 'FakeViewportBridge' : 'Chờ viewer của nhóm'}</span></div>
+        {viewport ? (
+          <div className="viewer__canvas" style={{ position: 'absolute', inset: 0 }}>{viewport}</div>
+        ) : (
+          <div className="viewer__center">
+            <div className="viewer__placeholder-icon" aria-hidden="true"><svg viewBox="0 0 64 64" fill="none"><path d="m32 5 24 13.5v27L32 59 8 45.5v-27L32 5Z" stroke="currentColor" strokeWidth="1.5"/><path d="M8 18.5 32 32l24-13.5M32 32v27" stroke="currentColor" strokeWidth="1.5"/></svg></div>
+            <p className="viewer__eyebrow">DÀNH CHO 3D VIEWER</p><h1>Không gian 3D đang chờ kết nối</h1>
+            <p>Pin và góc camera được đồng bộ qua ViewportBridge. Viewer thật sẽ được ghép tại đây.</p>
+            {placementArmed && onDemoPick && <button type="button" className="primary-button demo-pick" onClick={onDemoPick}>Mô phỏng chọn bề mặt</button>}
+          </div>
+        )}
         <div className="viewer__footer"><span>SPRITER / COLLABORATION UI</span><span>{annotations.length} pin trong workspace</span></div>
       </section>
 

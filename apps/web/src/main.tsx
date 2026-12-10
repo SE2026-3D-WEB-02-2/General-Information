@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import ReactDOM from 'react-dom/client';
 import { io } from 'socket.io-client';
 import { AnnotationWorkspaceStore } from './app/annotation-store.ts';
@@ -6,14 +6,24 @@ import { FakeWorkspaceApi } from './adapters/fake-workspace-api.ts';
 import { HttpAnnotationApi } from './adapters/http-annotation-api.ts';
 import type { SocketLike } from './adapters/socket-realtime-adapter.ts';
 import { CollaborationWorkspace } from './features/annotations/CollaborationWorkspace.tsx';
-import { FakeViewportBridge } from './viewport/FakeViewportBridge.ts';
+import { demoModelUrl } from './viewport/demo-model-url.ts';
+import type { PinMoveRequest } from './viewport/pin-drag-session.ts';
+import { savePinMove } from './viewport/pin-move-save.ts';
+import { ThreeViewportBridge } from './viewport/ThreeViewportBridge.ts';
+
+// three.js + React Three Fiber are large: load the 3D viewer in its own chunk.
+const ModelViewport = lazy(() => import('./viewport/ModelViewport.tsx').then((m) => ({ default: m.ModelViewport })));
 
 const apiBaseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:4000';
 const mode = import.meta.env.VITE_DATA_MODE === 'live' ? 'live' : 'demo';
 const modelId = import.meta.env.VITE_MODEL_ID || 'model-gltf-01';
-const bridge = new FakeViewportBridge();
+const bridge = new ThreeViewportBridge();
+// TODO(Stream C): in live mode take ModelSummaryDto.downloadUrl from GET /api/v1/models/:id
+// (WorkspaceApiPort has no getModel yet) and pass onRequestNewUrl to ModelViewport for URL_EXPIRED.
+const modelUrl = import.meta.env.VITE_MODEL_URL || demoModelUrl;
 const store = new AnnotationWorkspaceStore(bridge);
 const api = mode === 'live' ? new HttpAnnotationApi(apiBaseUrl) : new FakeWorkspaceApi();
+const onPinMoveRequested = (move: PinMoveRequest) => savePinMove({ api, store }, move);
 
 function createSocket(token: string) {
   const socket = io(apiBaseUrl, { auth: { token } });
@@ -29,11 +39,11 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
       modelId={modelId}
       mode={mode}
       createSocket={mode === 'live' ? createSocket : undefined}
-      onDemoPick={mode === 'demo' ? () => bridge.emitSurfacePick({
-        position: [0.7, 1.1, 0.2], normal: [0, 1, 0],
-        cameraState: { position: [3, 2, 4], target: [0.7, 1.1, 0.2] },
-        meshName: 'Demo_Surface',
-      }) : undefined}
+      viewport={(
+        <Suspense fallback={null}>
+          <ModelViewport bridge={bridge} modelUrl={modelUrl} onPinMoveRequested={onPinMoveRequested} />
+        </Suspense>
+      )}
     />
   </React.StrictMode>,
 );

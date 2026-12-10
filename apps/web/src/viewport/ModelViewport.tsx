@@ -1,6 +1,6 @@
 import { Canvas, type ThreeEvent, useFrame, useThree } from '@react-three/fiber';
 import CameraControls from 'camera-controls';
-import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react';
 import {
   Box3,
   DynamicDrawUsage,
@@ -42,13 +42,14 @@ export interface ModelViewportProps {
   modelUrl: string;
   /** Called when the presigned URL answered 403 (URL_EXPIRED), so the host can fetch a fresh one. */
   onRequestNewUrl?: () => void;
-  /** Short user-facing messages (a pick that could not be placed, a locked pin). */
+  /** Short user-facing messages (a pick that could not be placed, a locked pin). Without it they are shown in the viewport. */
   onNotice?: (message: string) => void;
   /**
    * [B7] Called after a pin was dragged to an allowed new place. The host saves it (PATCH with
    * expectedVersion); the pin moves when the store applies the server snapshot. Without it a move is not saved.
+   * It may resolve to a message for the user (e.g. a 409/422 from the server), see savePinMove.
    */
-  onPinMoveRequested?: (move: PinMoveRequest) => void;
+  onPinMoveRequested?: (move: PinMoveRequest) => void | Promise<string | null | void>;
   /** Test/dev hook to replace fetch. */
   fetchImpl?: typeof fetch;
   className?: string;
@@ -63,6 +64,13 @@ export function ModelViewport({ bridge, modelUrl, onRequestNewUrl, onNotice, onP
   const [model, setModel] = useState<Group | null>(null);
   const holder = useMemo(() => new ModelHolder(), []);
   const loadCounter = useRef(0);
+  const [ownNotice, setOwnNotice] = useState('');
+  const notify = useCallback((message: string) => (onNotice ? onNotice(message) : setOwnNotice(message)), [onNotice]);
+  useEffect(() => {
+    if (!ownNotice) return;
+    const timer = setTimeout(() => setOwnNotice(''), NOTICE_MS);
+    return () => clearTimeout(timer);
+  }, [ownNotice]);
 
   // [B5] Load the model when the URL changes. A load that is aborted (new URL, unmount) disposes
   // what it loaded; a loaded scene that never reached the screen is disposed in the cleanup.
@@ -93,7 +101,7 @@ export function ModelViewport({ bridge, modelUrl, onRequestNewUrl, onNotice, onP
         <color attach="background" args={['#1d1f24']} />
         <hemisphereLight args={['#ffffff', '#444444', 2.2]} />
         <directionalLight position={[5, 10, 7]} intensity={1.6} />
-        {model ? <ViewportScene model={model} bridge={bridge} onNotice={onNotice} onPinMoveRequested={onPinMoveRequested} /> : null}
+        {model ? <ViewportScene model={model} bridge={bridge} onNotice={notify} onPinMoveRequested={onPinMoveRequested} /> : null}
       </Canvas>
       {load.status === 'LOADING' ? (
         <div role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={load.progressPercent} style={overlayStyle}>
@@ -111,9 +119,16 @@ export function ModelViewport({ bridge, modelUrl, onRequestNewUrl, onNotice, onP
           ) : null}
         </div>
       ) : null}
+      {ownNotice ? (
+        <div role="status" style={{ ...overlayStyle, bottom: 'auto', top: 12 }}>
+          {ownNotice}
+        </div>
+      ) : null}
     </div>
   );
 }
+
+const NOTICE_MS = 4000;
 
 const overlayStyle: React.CSSProperties = {
   position: 'absolute',
@@ -308,8 +323,11 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
       setDrag(null);
       const message = describeDragEnd(end, Boolean(onPinMoveRequested));
       if (message) onNotice?.(message);
-      if (end.outcome === 'MOVED') {
-        onPinMoveRequested?.({ annotationId: drag.session.annotationId, position: end.position, normal: end.normal });
+      if (end.outcome === 'MOVED' && onPinMoveRequested) {
+        const saved = onPinMoveRequested({ annotationId: drag.session.annotationId, position: end.position, normal: end.normal });
+        void Promise.resolve(saved).then((reply: string | null | void) => {
+          if (typeof reply === 'string') onNotice?.(reply);
+        });
       }
     };
     element.addEventListener('pointermove', onMove);
