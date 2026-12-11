@@ -7,8 +7,10 @@ import { ApiClientError, HttpAnnotationApi } from '../src/adapters/http-annotati
 import { ModelUploadService } from '../src/adapters/model-upload.ts';
 import { SocketRealtimeAdapter, type SocketLike } from '../src/adapters/socket-realtime-adapter.ts';
 import { AnnotationThreadPanelController } from '../src/features/annotations/AnnotationThreadController.ts';
-import { matchesAnnotationQuery } from '../src/features/annotations/annotation-view.ts';
+import { countAnnotationsByStatus, matchesAnnotationQuery, nextVisibleAnnotationId } from '../src/features/annotations/annotation-view.ts';
 import { FakeViewportBridge } from '../src/viewport/FakeViewportBridge.ts';
+import { ThreeViewportBridge } from '../src/viewport/ThreeViewportBridge.ts';
+import type { SurfacePick } from '../src/viewport/bridge.ts';
 
 const base: AnnotationDomainSnapshot = {
   id: 'ann-c-test', modelId: 'model-gltf-01', authorId: 'user-ui-hieu', authorName: 'Hồ Trọng Hiếu',
@@ -19,6 +21,48 @@ const base: AnnotationDomainSnapshot = {
 };
 
 describe('Stream C — collaboration workflow', () => {
+  it('C1: sidebar navigation focuses the camera, but viewport selection only changes the selected row', () => {
+    const bridge = new ThreeViewportBridge();
+    const store = new AnnotationWorkspaceStore(bridge);
+    const other = { ...base, id: 'ann-other' };
+    store.upsertSnapshot(base);
+    store.upsertSnapshot(other);
+    const flights: Array<string | undefined> = [];
+    bridge.attachCameraDriver((_camera, id) => flights.push(id));
+
+    const next = nextVisibleAnnotationId([base, other], base.id, 1);
+    store.selectAnnotation(next, true);
+    assert.deepEqual(flights, [other.id]);
+    bridge.emitPinClick('missing');
+    assert.equal(store.getSelectedId(), other.id);
+    bridge.emitPinClick(base.id);
+    assert.equal(store.getSelectedId(), base.id);
+    const selected = bridge.getSnapshot().pins.filter(pin => pin.selected);
+    assert.deepEqual(selected.map(pin => pin.id), [base.id]);
+    assert.deepEqual(flights, [other.id]);
+  });
+
+  it('C2: placement accepts one valid pick and keeps it until the sidebar clears the draft', () => {
+    const bridge = new ThreeViewportBridge();
+    const store = new AnnotationWorkspaceStore(bridge);
+    const pick: SurfacePick = {
+      position: [2, 0, 1], normal: [0, 1, 0], cameraState: base.cameraState, meshName: 'Cover',
+    };
+    assert.equal(bridge.emitSurfacePick(pick), false);
+    assert.equal(store.getPendingPick(), null);
+    bridge.setPlacementMode(true);
+    assert.equal(bridge.emitSurfacePick({ ...pick, normal: [0, 0, 0] }), false);
+    assert.equal(store.getPendingPick(), null);
+    assert.equal(bridge.getSnapshot().placementMode, true);
+
+    assert.equal(bridge.emitSurfacePick(pick), true);
+    assert.equal(bridge.getSnapshot().placementMode, false);
+    assert.equal(bridge.emitSurfacePick({ ...pick, position: [4, 5, 6] }), false);
+    assert.deepEqual(store.getPendingPick(), pick);
+    store.clearPendingPick();
+    assert.equal(store.getPendingPick(), null);
+  });
+
   it('C1/C2: store notifies sidebar, focuses camera on sidebar selection, and captures a valid surface pick', () => {
     const bridge = new FakeViewportBridge();
     const store = new AnnotationWorkspaceStore(bridge);
@@ -50,6 +94,37 @@ describe('Stream C — collaboration workflow', () => {
     assert.equal(matchesAnnotationQuery(item, 'phần cuối quan trọng'), true);
     assert.equal(matchesAnnotationQuery(item, 'khe hở phía bên phải'), true);
     assert.equal(matchesAnnotationQuery(item, 'không tồn tại'), false);
+  });
+
+  it('C1: status counts follow store snapshots and the search text', () => {
+    const store = new AnnotationWorkspaceStore(new FakeViewportBridge());
+    store.upsertSnapshot(base);
+    store.upsertSnapshot({ ...base, id: 'ann-open', status: 'OPEN', comments: [{ ...base.comments[0]!, content: 'Kiểm tra cửa trước.' }] });
+    store.upsertSnapshot({ ...base, id: 'ann-archived', status: 'ARCHIVED', comments: [{ ...base.comments[0]!, content: 'Khu vực khác.' }] });
+    assert.deepEqual(countAnnotationsByStatus(store.getAnnotations()), { OPEN: 1, IN_PROGRESS: 1, RESOLVED: 0, ARCHIVED: 1 });
+    const matches = store.getAnnotations().filter((item) => matchesAnnotationQuery(item, 'kiểm tra'));
+    assert.deepEqual(countAnnotationsByStatus(matches), { OPEN: 1, IN_PROGRESS: 1, RESOLVED: 0, ARCHIVED: 0 });
+    store.upsertSnapshot({ ...base, version: 5, status: 'RESOLVED' });
+    assert.deepEqual(countAnnotationsByStatus(store.getAnnotations()), { OPEN: 1, IN_PROGRESS: 0, RESOLVED: 1, ARCHIVED: 1 });
+  });
+
+  it('C9: arrow navigation stays inside visible pins and handles an off-filter selection', () => {
+    const bridge = new FakeViewportBridge();
+    const store = new AnnotationWorkspaceStore(bridge);
+    const open = { ...base, id: 'ann-open', status: 'OPEN' as const };
+    const resolved = { ...base, id: 'ann-resolved', status: 'RESOLVED' as const };
+    const hidden = { ...base, id: 'ann-hidden', status: 'ARCHIVED' as const };
+    for (const item of [open, resolved, hidden]) store.upsertSnapshot(item);
+    const visible = store.getAnnotations().filter((item) => item.status !== 'ARCHIVED');
+    assert.equal(nextVisibleAnnotationId([], null, 1), null);
+    assert.equal(nextVisibleAnnotationId(visible, hidden.id, 1), open.id);
+    assert.equal(nextVisibleAnnotationId(visible, hidden.id, -1), resolved.id);
+    const next = nextVisibleAnnotationId(visible, open.id, 1);
+    assert.equal(next, resolved.id);
+    store.selectAnnotation(next, true);
+    assert.equal(bridge.getLastFocusedCamera()?.annotationId, resolved.id);
+    assert.equal(nextVisibleAnnotationId(visible, resolved.id, 1), open.id);
+    assert.equal(nextVisibleAnnotationId(visible, open.id, -1), resolved.id);
   });
 
   it('C3/C8: preserves a status attempt on 409, can accept server, and refuses invalid retry', async () => {
@@ -126,6 +201,33 @@ describe('Stream C — collaboration workflow', () => {
     assert.deepEqual(sequence, ['url:abc123', 'put', 'confirm:uploaded-model:abc123']);
     assert.deepEqual(progress, [100]);
     assert.equal(model.status, 'READY');
+  });
+
+  it('C6: requests a JSON glTF upload even when the browser omits the MIME type', async (t) => {
+    const api = new FakeWorkspaceApi();
+    const request = t.mock.method(api, 'requestUploadUrl');
+    const file = new File(['{"asset":{"version":"2.0"}}'], 'scene.GLTF');
+    const uploader = new ModelUploadService(api, async (_url, payload) => {
+      assert.equal(payload, file);
+    });
+    await uploader.upload(file, () => {});
+    const metadata = request.mock.calls[0]!.arguments[0];
+    assert.equal(metadata.contentType, 'model/gltf+json');
+    assert.equal(metadata.fileSize, file.size);
+    assert.equal(metadata.fileName, file.name);
+  });
+
+  it('C6: rejects empty models and unsupported extensions before hashing or requesting storage', async (t) => {
+    const api = new FakeWorkspaceApi();
+    const request = t.mock.method(api, 'requestUploadUrl');
+    const hash = t.mock.fn(async () => 'unused');
+    const uploader = new ModelUploadService(api, undefined, hash);
+    for (const name of ['empty.glb', 'empty.gltf']) {
+      await assert.rejects(uploader.upload(new File([], name), () => {}), /rỗng/);
+    }
+    await assert.rejects(uploader.upload(new File(['data'], 'scene.glb.txt'), () => {}), /\.glb hoặc \.gltf/);
+    assert.equal(hash.mock.callCount(), 0);
+    assert.equal(request.mock.callCount(), 0);
   });
 
   it('C7: realtime adapter ignores old versions, applies a newer snapshot and fetches a detected gap', async () => {

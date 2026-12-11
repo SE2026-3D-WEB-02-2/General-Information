@@ -4,6 +4,21 @@ export const statusLabels: Record<AnnotationStatus, string> = {
   OPEN: 'Đang mở', IN_PROGRESS: 'Đang xử lý', RESOLVED: 'Đã giải quyết', ARCHIVED: 'Lưu trữ',
 };
 
+export function countAnnotationsByStatus(items: readonly AnnotationDomainSnapshot[]): Record<AnnotationStatus, number> {
+  const counts: Record<AnnotationStatus, number> = { OPEN: 0, IN_PROGRESS: 0, RESOLVED: 0, ARCHIVED: 0 };
+  for (const item of items) counts[item.status] += 1;
+  return counts;
+}
+
+export function nextVisibleAnnotationId(
+  items: readonly AnnotationDomainSnapshot[], selectedId: string | null, direction: -1 | 1,
+): string | null {
+  if (items.length === 0) return null;
+  const index = items.findIndex((item) => item.id === selectedId);
+  if (index < 0) return direction === 1 ? items[0]!.id : items[items.length - 1]!.id;
+  return items[(index + direction + items.length) % items.length]!.id;
+}
+
 export function annotationTitle(item: AnnotationDomainSnapshot): string {
   const first = item.comments[0]?.content.trim();
   if (first) return first.length > 48 ? `${first.slice(0, 48)}…` : first;
