@@ -60,6 +60,7 @@ flowchart LR
 | #14 B4 | Là reviewer, tôi muốn chọn annotation ở sidebar thì camera bay về góc nhìn của tác giả. | Given annotation có `cameraState` hợp lệ; When chọn ở sidebar; Then `setLookAt(6 số, true)`. Given toạ độ `NaN`; Then camera không nhận lệnh | B4-1…B4-8 |
 | #15 B5 | Là reviewer, tôi muốn thấy tiến độ tải model lớn và biết khi link hết hạn. | Given presigned URL; When tải; Then `IDLE → LOADING(progressPercent) → READY`. Given URL trả 403; Then `ERROR` với `URL_EXPIRED` và nút lấy link mới | B5-1…B5-10, B5-L1…L7, B5-F1…F5, B5-D1…D3 |
 | #16 B6 | Là reviewer, tôi muốn pin của người khác cập nhật mà góc nhìn của tôi không bị giật. | Given đang xoay camera; When pin đổi qua realtime; Then chỉ pin đó được vẽ lại, camera giữ nguyên | B6-* |
+| #17 B7 | Là reviewer, tôi muốn kéo pin sang chỗ đúng hơn, nhưng pin đã chốt thì không ai dời được. | Given pin `OPEN`/`IN_PROGRESS`; When kéo; Then được đề xuất vị trí mới. Given pin `RESOLVED`/`ARCHIVED`; When kéo; Then con trỏ `not-allowed`, pin đứng yên, lý do `SPATIAL_LOCKED_WHEN_RESOLVED`/`ANNOTATION_ARCHIVED_IMMUTABLE`. Nhấn rồi nhích ≤ 5 px là click, không kéo; pin bị xoá giữa lúc kéo thì dừng kéo và báo | drag-guard, B7-1…B7-11 |
 | #18 B8 | Là reviewer, tôi muốn model có 500 pin vẫn mượt. | Given 500 pin; Then tính buffer < 5 ms, ≤ 40 raycast/frame, đủ 500 pin sau 13 frame | B8-1…B8-11 |
 
 ## 4. Trang dev
@@ -76,9 +77,10 @@ Danh sách kiểm tra trên trình duyệt (CI không làm được):
 2. Pin ở sau toà tháp hiện mờ khi xoay ra sau.
 3. Bấm "Đặt pin", click lên mặt đế: có pin mới, được chọn (to hơn), chế độ đặt pin tự tắt.
 4. Bấm một mục trong danh sách: camera bay mượt về pin đó.
-5. `?expired=1`: hiện "Đường dẫn tải model đã hết hạn (HTTP 403)" và nút "Lấy đường dẫn mới"; bấm nút thì model tải lại.
+5. Kéo một pin `OPEN`: pin đi theo con trỏ, thả ra thì sau ~150 ms về đúng chỗ mới. Kéo pin `RESOLVED` hoặc `ARCHIVED`: con trỏ `not-allowed`, pin đứng yên, có thông báo.
+6. `?expired=1`: hiện "Đường dẫn tải model đã hết hạn (HTTP 403)" và nút "Lấy đường dẫn mới"; bấm nút thì model tải lại.
 
 ## 5. Giới hạn đã biết
 
 - Giải nén Draco chạy trong Web Worker nên chỉ kiểm được trong trình duyệt. Test B5-C1/B5-C2 bị bỏ qua cho đến khi tạo file mẫu nén (xem `dev/fixtures/README.md`).
-- Kéo pin (B7) nằm ở PR riêng.
+- Kéo pin (B7): viewport chỉ đề xuất vị trí mới qua prop `onPinMoveRequested`. Việc lưu (PATCH có `expectedVersion`) do trang chủ nối vào store/API; chưa nối thì viewport báo "Chưa lưu vị trí mới". Kéo chỉ bắt đầu khi con trỏ đi quá 5 px (`CLICK_MOVE_TOLERANCE_PX`, giống click đặt pin), để click chọn pin không gửi PATCH.
