@@ -442,4 +442,51 @@ describe('AnnotationWorkspaceStore — batch replaceAll() and upsertMany()', () 
     assert.equal(threeBridge.getSnapshot().pins.length, 500);
     assert.equal(cameraMoves, 0);
   });
+
+  it('replaceAll() clears any uncommitted pendingPick so draft coordinates from a previous model never leak', () => {
+    const threeBridge = new ThreeViewportBridge();
+    const store = new AnnotationWorkspaceStore(threeBridge);
+
+    store.replaceAll([makeSnapshot('ann-old', 1, { modelId: 'model-old' })]);
+
+    threeBridge.setPlacementMode(true);
+    const accepted = threeBridge.emitSurfacePick({
+      position: [12.5, -3.2, 4.1],
+      normal: [0, 1, 0],
+      cameraState: { position: [15, 5, 10], target: [12.5, -3.2, 4.1] },
+      meshName: 'OldModelFlange',
+    });
+    assert.equal(accepted, true);
+    assert.notEqual(store.getPendingPick(), null);
+
+    // Switching to a new model via replaceAll must discard the draft pick from the old model
+    store.replaceAll([makeSnapshot('ann-new', 1, { modelId: 'model-new' })]);
+
+    assert.equal(store.getPendingPick(), null);
+    assert.deepEqual(
+      store.getAnnotations().map((a) => a.id),
+      ['ann-new'],
+    );
+  });
+
+  it('replaceAll() resets needsCatchUpFetch (hasMissedVersionGap) to false after an authoritative reload', () => {
+    const bridge = new FakeViewportBridge();
+    const store = new AnnotationWorkspaceStore(bridge);
+
+    store.upsertSnapshot(makeSnapshot('ann-gap', 1));
+
+    // Simulate missed packet gap: local v1 receives event with previousVersion=3 -> v4
+    const decision = store.handleRealtimeUpdate(3, makeSnapshot('ann-gap', 4));
+    assert.equal(decision, 'APPLY_AND_FETCH_GAP');
+    assert.equal(store.hasMissedVersionGap(), true);
+
+    // Authoritative server reload via replaceAll satisfies the catch-up and clears the flag
+    store.replaceAll([
+      makeSnapshot('ann-gap', 4),
+      makeSnapshot('ann-missed', 2),
+    ]);
+
+    assert.equal(store.hasMissedVersionGap(), false);
+    assert.equal(store.getAnnotations().length, 2);
+  });
 });

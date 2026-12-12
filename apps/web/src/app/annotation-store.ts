@@ -94,6 +94,9 @@ export class AnnotationWorkspaceStore {
    * - Any `activeConflict` is cleared to `null` if its `annotationId` is absent from the
    *   replacement set, or if the replaced snapshot's `version` or `modelId` differs from
    *   `activeConflict.serverSnapshot`.
+   * - Clears any uncommitted `pendingPick` (preventing draft coordinates picked on a
+   *   previous model from leaking after a model switch/reload) and resets
+   *   `needsCatchUpFetch` to `false` (since an authoritative reload satisfies catch-up).
    * - Invokes `bridge.setPins()` and store listeners exactly once, regardless of batch size.
    */
   public replaceAll(snapshots: readonly AnnotationDomainSnapshot[]): void {
@@ -126,6 +129,9 @@ export class AnnotationWorkspaceStore {
         this.activeConflict = null;
       }
     }
+
+    this.pendingPick = null;
+    this.needsCatchUpFetch = false;
 
     this.syncPinsToBridge();
     this.notify();
