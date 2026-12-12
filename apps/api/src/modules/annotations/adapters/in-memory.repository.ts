@@ -46,7 +46,9 @@ export class InMemoryAnnotationRepository implements AnnotationRepositoryPort {
     }
     if (options.updatedAfter) {
       const threshold = Date.parse(options.updatedAfter);
-      all = all.filter((r) => Date.parse(r.updated_at) > threshold);
+      // Inclusive (`>=`) prevents dropping concurrent updates sharing the exact millisecond of `lastSyncIso`;
+      // clients remain idempotent via monotonic `shouldApplyIncomingSnapshot` version guards.
+      all = all.filter((r) => Date.parse(r.updated_at) >= threshold);
     }
     all.sort((a, b) => a.id.localeCompare(b.id));
     const totalCount = all.length;

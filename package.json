@@ -18,6 +18,7 @@
     "test:web": "node --test apps/web/test/*.spec.ts",
     "test:e2e": "node scripts/e2e-fullstack-smoke.mjs",
     "test:load": "node scripts/load-test-984.mjs",
+    "typecheck": "tsc -p packages/shared --noEmit && tsc -p apps/api --noEmit && tsc -p apps/web --noEmit",
     "arch:check": "node scripts/arch-check.mjs",
     "verify": "npm run arch:check && npm test",
     "github:sync": "node scripts/github-sync-issues.mjs",

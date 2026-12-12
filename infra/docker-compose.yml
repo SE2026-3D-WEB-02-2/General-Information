@@ -26,6 +26,8 @@ services:
     environment:
       MINIO_ROOT_USER: spriter_minio
       MINIO_ROOT_PASSWORD: spriter_minio_password
+      # Local development / demo only — restrict to explicit web origin in production deployments.
+      MINIO_API_CORS_ALLOW_ORIGIN: '*'
     ports:
       - '9000:9000'
       - '9001:9001'
