@@ -114,12 +114,10 @@ Nhóm cần nắm rõ 2 điểm hiện trạng sau để chủ động khi chạ
 1. **Kết nối 3D Canvas thật vào `apps/web/src/main.tsx` (chờ PR P4 của Stream B):**
    - Hiện tại `apps/web/src/main.tsx` vẫn đang khởi tạo `FakeViewportBridge` để phục vụ giao diện 2D Collaboration UI và nút mô phỏng chọn bề mặt.
    - Logic 3D thật của Stream B (`ThreeViewportBridge`, framing, raycast Model-Local Space, `focusCamera`, `diffPins`, và `evaluatePinDrag`) đã được cài đặt đầy đủ trong `apps/web/src/viewport/` và được kiểm chứng trực tiếp trong `npm run test:e2e` cũng như bộ test `apps/web/test/viewport-*.spec.ts`; chỉ còn bước đấu nối component Canvas Three.js/R3F vào `main.tsx` ở PR P4.
-2. **Backend HTTP server mặc định chạy in-memory & chưa gắn Socket.io transport riêng:**
-   - `apps/api/src/server.ts` hiện dùng `SpriterApiApplication` với kho in-memory (để khởi chạy tức thì bằng `npm run dev:api` không cần cấu hình DB) và `SocketRealtimeGateway` ở dạng cổng in-process (`externalIo` hook sẵn sàng nhưng chưa gắn package `socket.io` server lên cổng HTTP 4000).
-   - Vì vậy:
-     - Các luồng REST HTTP trên 2 tab Live (`login`, CRUD, OCC `409`, spatial lock `422`, Export/Import, RBAC `403`, `/api/v1/metrics`) hoạt động trực tiếp với `npm run dev:api`.
-     - Luồng push WebSocket `SocketRealtimeGateway` $\leftrightarrow$ `SocketRealtimeAdapter` + `ThreeViewportBridge` được kiểm chứng trọn vẹn và trực quan nhất qua lệnh **`npm run test:e2e`** cho tới khi hoàn tất nối `socket.io` server + PostgreSQL driver vào `server.ts`.
-   - Lưu ý khi cấu hình MinIO thật với `infra/docker-compose.yml`: đặt `S3_BUCKET=models` và `S3_SECRET_KEY=spriter_minio_password` để khớp với bucket `local/models` mà container `minio-init` tạo sẵn.
+2. **Backend HTTP + Socket.io server & cấu hình MinIO / CORS local:**
+   - `apps/api/src/server.ts` hiện đã gắn trực tiếp **`socket.io` server** lên cùng cổng HTTP (`4000`) với xác thực JWT handshake và xử lý `room:join` + catch-up `missedAnnotations`, đồng thời mặc định dùng kho in-memory để `npm run dev:api` khởi chạy tức thì (adapter `PostgresAnnotationRepository` đã sẵn sàng cho kết nối PostgreSQL 16).
+   - `S3CompatiblePresignerAdapter` ký URL theo chuẩn **AWS SigV4** (ràng buộc `content-length` + `host`) và khớp sẵn mặc định với `infra/docker-compose.yml` (`http://localhost:9000`, bucket `models`, `spriter_minio` / `spriter_minio_password`).
+   - Lưu ý bảo mật: `CORS_ALLOW_ORIGIN='*'` (HTTP + Socket.io) và `MINIO_API_CORS_ALLOW_ORIGIN: '*'` trong `infra/docker-compose.yml` chỉ dành cho môi trường dev/demo local; khi triển khai production cần giới hạn rõ origin của web client.
 3. **Đường dẫn chuẩn cho Export / Import JSON v1:**
    - Theo hợp đồng `docs/contracts/DATA_AND_EVENTS.md`, đường dẫn chuẩn là `GET /api/v1/models/:modelId/export` và `POST /api/v1/models/:modelId/import`.
    - Router backend (`apps/api/src/http/app-router.ts`) hiện chấp nhận thêm alias tương thích ngược `/api/v1/models/:modelId/annotations/export|import` để khớp với `HttpAnnotationApi` của Stream C mà không cần phá vỡ phạm vi sở hữu code giữa các stream.

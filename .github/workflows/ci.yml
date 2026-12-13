@@ -23,8 +23,8 @@ jobs:
       - name: Install workspace dependencies (lockfile-locked)
         run: npm ci
 
-      - name: Type-check @spriter/web (TypeScript)
-        run: npx tsc -p apps/web --noEmit
+      - name: Type-check Monorepo (@spriter/shared, @spriter/api, @spriter/web)
+        run: npm run typecheck
 
       - name: Enforce Architecture Boundaries & AI Agent Context (R1-R6)
         run: npm run arch:check

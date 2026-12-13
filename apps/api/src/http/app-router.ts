@@ -1,12 +1,16 @@
 import { MAX_API_JSON_BODY_BYTES, type ServerRealtimeEvent } from '@spriter/shared';
 import { InMemoryAnnotationRepository } from '../modules/annotations/adapters/in-memory.repository.ts';
 import { OperationalLogPurgeWorker } from '../modules/annotations/adapters/log-purge.worker.ts';
-import { SocketRealtimeGateway } from '../modules/annotations/adapters/socket-realtime.gateway.ts';
+import {
+  DEFAULT_MAX_PUBLISHED_HISTORY,
+  SocketRealtimeGateway,
+} from '../modules/annotations/adapters/socket-realtime.gateway.ts';
 import { AnnotationService } from '../modules/annotations/domain/annotation.service.ts';
 import { type ClockPort, type RealtimePublisherPort } from '../modules/annotations/domain/ports.ts';
 import { AnnotationController } from '../modules/annotations/http/annotation.controller.ts';
 import { InMemoryUserRepository } from '../modules/auth/adapters/in-memory-user.repository.ts';
 import { AuthService } from '../modules/auth/domain/auth.service.ts';
+import { type UserRepositoryPort } from '../modules/auth/domain/ports.ts';
 import { AuthController } from '../modules/auth/http/auth.controller.ts';
 import {
   InMemoryModelRepository,
@@ -38,6 +42,7 @@ export interface HttpResponseEnvelope {
  */
 export class SpriterApiApplication {
   public readonly annotationRepo: InMemoryAnnotationRepository;
+  public readonly userRepo: UserRepositoryPort;
   public readonly realtimeGateway: SocketRealtimeGateway;
   public readonly purgeWorker: OperationalLogPurgeWorker;
   public readonly authService: AuthService;
@@ -49,10 +54,25 @@ export class SpriterApiApplication {
   public readonly annotationController: AnnotationController;
   public readonly publishedEvents: ServerRealtimeEvent[] = [];
 
-  constructor(options?: { clock?: ClockPort; realtime?: RealtimePublisherPort }) {
+  constructor(options?: {
+    clock?: ClockPort;
+    realtime?: RealtimePublisherPort;
+    userRepo?: UserRepositoryPort;
+    recordPublishedHistory?: boolean;
+    maxHistorySize?: number;
+  }) {
     const nowFn = options?.clock ? () => options.clock!.now() : () => new Date();
+    const recordHistory = options?.recordPublishedHistory ?? true;
+    const maxHistory = recordHistory
+      ? Math.max(0, Math.floor(options?.maxHistorySize ?? DEFAULT_MAX_PUBLISHED_HISTORY))
+      : 0;
+
     this.annotationRepo = new InMemoryAnnotationRepository();
-    this.realtimeGateway = new SocketRealtimeGateway();
+    this.userRepo = options?.userRepo ?? new InMemoryUserRepository();
+    this.realtimeGateway = new SocketRealtimeGateway({
+      recordHistory,
+      maxHistorySize: maxHistory,
+    });
 
     const modelRepo = new InMemoryModelRepository((readyModel) => {
       this.annotationRepo.seedModel(readyModel);
@@ -60,12 +80,17 @@ export class SpriterApiApplication {
 
     const realtime: RealtimePublisherPort = options?.realtime ?? {
       publishToModelRoom: (modelId, event) => {
-        this.publishedEvents.push(event);
+        if (maxHistory > 0) {
+          if (this.publishedEvents.length >= maxHistory) {
+            this.publishedEvents.shift();
+          }
+          this.publishedEvents.push(event);
+        }
         this.realtimeGateway.publishToModelRoom(modelId, event);
       },
     };
 
-    this.authService = new AuthService(new InMemoryUserRepository(), undefined, nowFn);
+    this.authService = new AuthService(this.userRepo, undefined, nowFn);
     this.modelService = new ModelService(modelRepo, new S3CompatiblePresignerAdapter(), nowFn);
     this.annotationService = new AnnotationService(
       this.annotationRepo,

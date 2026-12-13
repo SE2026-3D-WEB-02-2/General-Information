@@ -1,42 +1,154 @@
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import {
   type InternalDbModelRecord,
   type ModelRepositoryPort,
   type ObjectStoragePresignerPort,
 } from '../domain/ports.ts';
 
+function encodeRfc3986(value: string): string {
+  return encodeURIComponent(value).replace(
+    /[!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+function sha256Hex(payload: string): string {
+  return createHash('sha256').update(payload, 'utf8').digest('hex');
+}
+
+function hmacSha256(key: string | Buffer, data: string): Buffer {
+  return createHmac('sha256', key).update(data, 'utf8').digest();
+}
+
+function formatAmzDate(date: Date): { amzDate: string; dateStamp: string } {
+  const iso = date.toISOString(); // YYYY-MM-DDTHH:mm:ss.sssZ
+  const dateStamp = iso.slice(0, 10).replaceAll('-', '');
+  const timeStamp = iso.slice(11, 19).replaceAll(':', '');
+  return {
+    amzDate: `${dateStamp}T${timeStamp}Z`,
+    dateStamp,
+  };
+}
+
+/**
+ * Generates standard AWS Signature Version 4 (SigV4) path-style presigned PUT/GET URLs
+ * compatible with MinIO (infra/docker-compose.yml) and S3-compatible object stores.
+ * Defaults align directly with `infra/docker-compose.yml` (`models` bucket, `spriter_minio`).
+ */
 export class S3CompatiblePresignerAdapter implements ObjectStoragePresignerPort {
   private readonly endpointBaseUrl: string;
   private readonly bucketName: string;
-  private readonly signingSecret: string;
+  private readonly accessKeyId: string;
+  private readonly secretAccessKey: string;
+  private readonly region: string;
+  private readonly nowFn: () => Date;
 
   constructor(
     endpointBaseUrl = process.env.S3_ENDPOINT ?? 'http://localhost:9000',
-    bucketName = process.env.S3_BUCKET ?? 'spriter-models',
-    signingSecret = process.env.S3_SECRET_KEY ?? 'spriter-minio-secret-key',
+    bucketName = process.env.S3_BUCKET ?? 'models',
+    secretAccessKey = process.env.S3_SECRET_KEY ?? 'spriter_minio_password',
+    accessKeyId = process.env.S3_ACCESS_KEY ?? 'spriter_minio',
+    region = process.env.S3_REGION ?? 'us-east-1',
+    nowFn: () => Date = () => new Date(),
   ) {
     this.endpointBaseUrl = endpointBaseUrl.replace(/\/$/, '');
     this.bucketName = bucketName;
-    this.signingSecret = signingSecret;
+    this.accessKeyId = accessKeyId;
+    this.secretAccessKey = secretAccessKey;
+    this.region = region;
+    this.nowFn = nowFn;
   }
 
+  private createSigV4PresignedUrl(
+    method: 'PUT' | 'GET',
+    storageKey: string,
+    expiresInSeconds: number,
+    extraSignedHeaders: Readonly<Record<string, string>> = {},
+  ): string {
+    const endpoint = new URL(this.endpointBaseUrl);
+    const basePrefix = endpoint.pathname.replace(/\/$/, '');
+    const pathSegments = [
+      ...(this.bucketName ? [this.bucketName] : []),
+      ...storageKey.replace(/^\/+/, '').split('/'),
+    ];
+    const encodedSegments = pathSegments.map(encodeRfc3986);
+    const canonicalUri = `${basePrefix}/${encodedSegments.join('/')}`;
+
+    const clampedExpires = Math.max(1, Math.min(604_800, Math.floor(expiresInSeconds)));
+    const { amzDate, dateStamp } = formatAmzDate(this.nowFn());
+    const credentialScope = `${dateStamp}/${this.region}/s3/aws4_request`;
+
+    const headerMap = new Map<string, string>();
+    for (const [rawKey, rawValue] of Object.entries(extraSignedHeaders)) {
+      headerMap.set(rawKey.trim().toLowerCase(), rawValue.trim());
+    }
+    headerMap.set('host', endpoint.host);
+
+    const sortedHeaders = Array.from(headerMap.entries()).sort(([a], [b]) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+    const signedHeaders = sortedHeaders.map(([k]) => k).join(';');
+    const canonicalHeaders = sortedHeaders.map(([k, v]) => `${k}:${v}\n`).join('');
+
+    const queryEntries: Array<[string, string]> = [
+      ['X-Amz-Algorithm', 'AWS4-HMAC-SHA256'],
+      ['X-Amz-Credential', `${this.accessKeyId}/${credentialScope}`],
+      ['X-Amz-Date', amzDate],
+      ['X-Amz-Expires', String(clampedExpires)],
+      ['X-Amz-SignedHeaders', signedHeaders],
+    ];
+    queryEntries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+
+    const canonicalQueryString = queryEntries
+      .map(([k, v]) => `${encodeRfc3986(k)}=${encodeRfc3986(v)}`)
+      .join('&');
+
+    const canonicalRequest = [
+      method,
+      canonicalUri,
+      canonicalQueryString,
+      canonicalHeaders,
+      signedHeaders,
+      'UNSIGNED-PAYLOAD',
+    ].join('\n');
+
+    const stringToSign = [
+      'AWS4-HMAC-SHA256',
+      amzDate,
+      credentialScope,
+      sha256Hex(canonicalRequest),
+    ].join('\n');
+
+    const kDate = hmacSha256(`AWS4${this.secretAccessKey}`, dateStamp);
+    const kRegion = hmacSha256(kDate, this.region);
+    const kService = hmacSha256(kRegion, 's3');
+    const kSigning = hmacSha256(kService, 'aws4_request');
+    const signature = hmacSha256(kSigning, stringToSign).toString('hex');
+
+    return `${endpoint.origin}${canonicalUri}?${canonicalQueryString}&X-Amz-Signature=${signature}`;
+  }
+
+  /**
+   * Signs `content-length` alongside `host` so MinIO/S3 rejects uploads whose actual byte size
+   * differs from the reserved `fileSize` (`403 SignatureDoesNotMatch`), while remaining
+   * compatible with standard browser `XMLHttpRequest.send(file)` (`UNSIGNED-PAYLOAD` is used
+   * because the browser uploader only sets `Content-Type`, not `x-amz-checksum-sha256`).
+   */
   public async createPresignedPutUrl(params: {
     storageKey: string;
     fileSize: number;
     fileHash: string;
     expiresInSeconds: number;
   }): Promise<string> {
-    const signature = createHmac('sha256', this.signingSecret)
-      .update(`PUT:${this.bucketName}/${params.storageKey}:${params.fileSize}:${params.fileHash}:${params.expiresInSeconds}`)
-      .digest('hex');
-
-    return (
-      `${this.endpointBaseUrl}/${this.bucketName}/${params.storageKey}` +
-      `?X-Amz-Algorithm=AWS4-HMAC-SHA256` +
-      `&X-Amz-Expires=${params.expiresInSeconds}` +
-      `&X-Spriter-Content-Length=${params.fileSize}` +
-      `&X-Spriter-Sha256=${params.fileHash}` +
-      `&X-Amz-Signature=${signature}`
+    const extraHeaders: Record<string, string> =
+      Number.isInteger(params.fileSize) && params.fileSize > 0
+        ? { 'content-length': String(params.fileSize) }
+        : {};
+    return this.createSigV4PresignedUrl(
+      'PUT',
+      params.storageKey,
+      params.expiresInSeconds,
+      extraHeaders,
     );
   }
 
@@ -44,16 +156,7 @@ export class S3CompatiblePresignerAdapter implements ObjectStoragePresignerPort 
     storageKey: string;
     expiresInSeconds: number;
   }): Promise<string> {
-    const signature = createHmac('sha256', this.signingSecret)
-      .update(`GET:${this.bucketName}/${params.storageKey}:${params.expiresInSeconds}`)
-      .digest('hex');
-
-    return (
-      `${this.endpointBaseUrl}/${this.bucketName}/${params.storageKey}` +
-      `?X-Amz-Algorithm=AWS4-HMAC-SHA256` +
-      `&X-Amz-Expires=${params.expiresInSeconds}` +
-      `&X-Amz-Signature=${signature}`
-    );
+    return this.createSigV4PresignedUrl('GET', params.storageKey, params.expiresInSeconds);
   }
 }
 
