@@ -216,8 +216,15 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
       await controller.updateStatus(status);
       store.upsertSnapshot(controller.getSnapshot());
     } catch (error) {
-      if (controller.getConflictState()) { setConflictController(controller); setConflictError(''); setShowConflict(true); }
-      else setNotice(errorMessage(error));
+      const serverSnapshot = controller.getConflictState();
+      if (serverSnapshot) {
+        store.upsertSnapshot(serverSnapshot);
+        setConflictController(controller);
+        setConflictError('');
+        setShowConflict(true);
+      } else {
+        setNotice(errorMessage(error));
+      }
     } finally { setWorking(false); }
   }
 
@@ -240,6 +247,8 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
       setShowConflict(false);
       setConflictError('');
     } catch (error) {
+      const serverSnapshot = conflictController.getConflictState();
+      if (serverSnapshot) store.upsertSnapshot(serverSnapshot);
       const raw = errorMessage(error);
       setConflictError(raw.startsWith('DOMAIN_PRECHECK_REJECTED:') ? policyMessage(raw.split(':')[1]) : raw);
     } finally { setWorking(false); }
@@ -367,6 +376,7 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
   }
 
   const conflictSnapshot = conflictController?.getConflictState();
+  const attemptedSnapshot = conflictController?.getSnapshot();
   const pendingStatus = conflictController?.getPendingStatusAttempt();
 
   return <div className="app-shell">
@@ -441,7 +451,7 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
 
     {placementArmed && !pendingPick && <div className="placement-banner" role="status">Đang chờ chọn bề mặt trên viewer <button type="button" onClick={cancelPlacement}>Hủy</button></div>}
 
-    {showConflict && conflictSnapshot && <Dialog title="Có thay đổi mới từ người khác" role="alertdialog" onClose={() => setShowConflict(false)}><p className="modal__intro">Bản bạn đang sửa đã cũ. Thao tác <strong>{pendingStatus ? statusLabels[pendingStatus] : 'đổi trạng thái'}</strong> vẫn được giữ để bạn quyết định.</p><div className="conflict-summary"><div><span>Bản của bạn</span><strong>{selected ? statusLabels[selected.status] : '—'} · v{selected?.version}</strong></div><div><span>Bản trên server</span><strong>{statusLabels[conflictSnapshot.status]} · v{conflictSnapshot.version}</strong></div></div>{conflictError && <p className="form-error" role="alert">{conflictError}</p>}<div className="actions"><button type="button" className="secondary-button" onClick={acceptServer}>Chấp nhận bản server</button><button type="button" className="primary-button" onClick={() => void retryConflict()} disabled={working}>Thử lại trên bản mới</button></div></Dialog>}
+    {showConflict && conflictSnapshot && <Dialog title="Có thay đổi mới từ người khác" role="alertdialog" onClose={() => setShowConflict(false)}><p className="modal__intro">Bản bạn đang sửa đã cũ. Thao tác <strong>{pendingStatus ? statusLabels[pendingStatus] : 'đổi trạng thái'}</strong> vẫn được giữ để bạn quyết định.</p><div className="conflict-summary"><div><span>Bản của bạn</span><strong>{attemptedSnapshot ? statusLabels[attemptedSnapshot.status] : '—'} · v{attemptedSnapshot?.version}</strong></div><div><span>Bản trên server</span><strong>{statusLabels[conflictSnapshot.status]} · v{conflictSnapshot.version}</strong></div></div>{conflictError && <p className="form-error" role="alert">{conflictError}</p>}<div className="actions"><button type="button" className="secondary-button" disabled={working} onClick={acceptServer}>Chấp nhận bản server</button><button type="button" className="primary-button" onClick={() => void retryConflict()} disabled={working}>Thử lại trên bản mới</button></div></Dialog>}
 
     {pendingImport && <Dialog title="Model trong file JSON không khớp" onClose={() => setPendingImport(null)}><p className="modal__intro">Mã băm file 3D khác model hiện tại. Chỉ tiếp tục nếu bạn chắc các pin vẫn thuộc đúng mô hình.</p><div className="hash-comparison"><span>Model hiện tại: {hashMismatch?.expected}</span><span>File JSON: {hashMismatch?.actual}</span></div><div className="actions"><button type="button" className="secondary-button" onClick={() => setPendingImport(null)}>Hủy import</button><button type="button" className="primary-button" disabled={working} onClick={() => void runImport(pendingImport, true)}>Nhập dù khác model</button></div></Dialog>}
 
