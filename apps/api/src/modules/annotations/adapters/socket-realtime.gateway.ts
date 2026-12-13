@@ -91,12 +91,16 @@ export class SocketRealtimeGateway implements RealtimePublisherPort {
 
   /**
    * Handles a client `room:join` request with JWT verification, model check, and `knownVersions` catch-up sync.
+   * When `knownVersions` includes annotation IDs that no longer exist on the server for `modelId`
+   * (e.g., deleted while the client was offline), emits `annotation:deleted` catch-up events to the
+   * reconnecting client via `onCatchUpEvent` (or `onEvent` for in-process subscribers).
    */
   public async joinModelRoom(params: {
     socketId: string;
     auth: SocketHandshakeAuth;
     payload: RoomJoinPayload;
     onEvent?: (event: ServerRealtimeEvent) => void;
+    onCatchUpEvent?: (event: ServerRealtimeEvent) => void;
   }): Promise<RoomJoinAck> {
     const nowIso = new Date().toISOString();
     if (!this.authService || !this.annotationService) {
@@ -152,13 +156,34 @@ export class SocketRealtimeGateway implements RealtimePublisherPort {
       subs.set(params.socketId, params.onEvent);
     }
 
-    // Compute catch-up delta if client supplied `knownVersions` upon reconnect
+    // Compute catch-up delta (updates + offline deletions) if client supplied `knownVersions` upon reconnect
     let missedAnnotations: AnnotationDomainSnapshot[] | undefined = undefined;
-    if (params.payload.knownVersions) {
-      missedAnnotations = exportCheck.data.annotations.filter((serverAnn) => {
-        const clientKnownVersion = params.payload.knownVersions?.[serverAnn.id] ?? 0;
-        return serverAnn.version > clientKnownVersion;
-      });
+    const knownVersions = params.payload.knownVersions;
+    if (knownVersions && typeof knownVersions === 'object' && !Array.isArray(knownVersions)) {
+      const serverAnnotationIds = new Set<string>();
+      missedAnnotations = [];
+      for (const serverAnn of exportCheck.data.annotations) {
+        serverAnnotationIds.add(serverAnn.id);
+        const clientKnownVersion = knownVersions[serverAnn.id] ?? 0;
+        if (serverAnn.version > clientKnownVersion) {
+          missedAnnotations.push(serverAnn);
+        }
+      }
+
+      const emitCatchUp = params.onCatchUpEvent ?? params.onEvent;
+      if (emitCatchUp) {
+        for (const knownId of Object.keys(knownVersions)) {
+          if (knownId && !serverAnnotationIds.has(knownId)) {
+            emitCatchUp({
+              type: 'annotation:deleted',
+              eventId: `evt-catchup-del-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              modelId: params.payload.modelId,
+              emittedAt: nowIso,
+              annotationId: knownId,
+            });
+          }
+        }
+      }
     }
 
     return {

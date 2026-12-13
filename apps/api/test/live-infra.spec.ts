@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import type { AddressInfo } from 'node:net';
+import path from 'node:path';
 import { describe, it } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { io as createSocketClient, type Socket } from 'socket.io-client';
 import type { RoomJoinAck, ServerRealtimeEvent } from '@spriter/shared';
 import { SpriterApiApplication } from '../src/http/app-router.ts';
@@ -13,7 +16,7 @@ import { SocketRealtimeGateway } from '../src/modules/annotations/adapters/socke
 import { InMemoryUserRepository } from '../src/modules/auth/adapters/in-memory-user.repository.ts';
 import type { UserRepositoryPort } from '../src/modules/auth/domain/ports.ts';
 import { S3CompatiblePresignerAdapter } from '../src/modules/models/adapters/s3-presigned-storage.adapter.ts';
-import { startSpriterHttpServer } from '../src/server.ts';
+import { isDirectExecutionEntrypoint, startSpriterHttpServer } from '../src/server.ts';
 
 function waitForEvent<T>(socket: Socket, event: string, timeoutMs = 4000): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -314,7 +317,7 @@ describe('@spriter/api — Live Socket.io, SigV4 MinIO Presigner & updatedAfter 
     }
   });
 
-  it('3. SocketRealtimeGateway bounds publishedHistory (FIFO cap) and supports recordHistory:false with 0 retained events', () => {
+  it('3. SocketRealtimeGateway & SpriterApiApplication bound event history (FIFO cap) and support recordHistory:false with 0 retained events', async () => {
     const makeDeletedEvent = (idx: number): ServerRealtimeEvent => ({
       type: 'annotation:deleted',
       eventId: `evt-${idx}`,
@@ -349,6 +352,36 @@ describe('@spriter/api — Live Socket.io, SigV4 MinIO Presigner & updatedAfter 
     liveGateway.publishToModelRoom('model-1', makeDeletedEvent(99));
     assert.equal(liveGateway.getPublishedHistory().length, 0);
     assert.deepEqual(emitted, ['model:model-1:annotation:deleted:evt-99']);
+
+    // SpriterApiApplication.publishedEvents also enforces FIFO maxHistorySize cap
+    const cappedApp = new SpriterApiApplication({ maxHistorySize: 2 });
+    const loginRes = await cappedApp.handleRequest({
+      method: 'POST',
+      path: '/api/v1/auth/login',
+      body: { email: 'lead@spriter.local', password: 'SpriterLead#2026' },
+    });
+    const bearer = `Bearer ${(loginRes.body as { accessToken: string }).accessToken}`;
+    const createdIds: string[] = [];
+    for (let i = 1; i <= 4; i += 1) {
+      const res = await cappedApp.handleRequest({
+        method: 'POST',
+        path: '/api/v1/models/model-gltf-01/annotations',
+        headers: { authorization: bearer },
+        body: {
+          position: [i, 0, 0],
+          normal: [0, 1, 0],
+          cameraState: { position: [i, 2, 4], target: [i, 0, 0] },
+          initialComment: `Bounded history verification pin #${i}.`,
+        },
+      });
+      assert.equal(res.statusCode, 201);
+      createdIds.push((res.body as { id: string }).id);
+    }
+    assert.equal(cappedApp.publishedEvents.length, 2);
+    assert.deepEqual(
+      cappedApp.publishedEvents.map((e) => (e.type === 'annotation:created' ? e.annotation.id : '')),
+      createdIds.slice(-2),
+    );
   });
 
   it('4. S3CompatiblePresignerAdapter matches official AWS S3 SigV4 documentation test vector and binds content-length on PUT', async () => {
@@ -489,5 +522,246 @@ describe('@spriter/api — Live Socket.io, SigV4 MinIO Presigner & updatedAfter 
     assert.equal(sqls.length, 2);
     assert.ok(sqls[0]?.includes('updated_at >= $3::timestamptz'));
     assert.ok(sqls[1]?.includes('a.updated_at >= $3::timestamptz'));
+  });
+
+  it('6. Offline reconnect sync emits annotation:deleted for pins deleted while offline and delivers missed comments without spamming online peers', async () => {
+    const { server, close } = startSpriterHttpServer(0);
+    await new Promise<void>((resolve) => {
+      if (server.listening) resolve();
+      else server.once('listening', () => resolve());
+    });
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const socketsToClose: Socket[] = [];
+    try {
+      // Session A (PROJECT_LEAD) and Session B (REVIEWER) log in
+      const loginA = await fetch(`${baseUrl}/api/v1/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'lead@spriter.local', password: 'SpriterLead#2026' }),
+      });
+      const tokenA = ((await loginA.json()) as { accessToken: string }).accessToken;
+
+      const loginB = await fetch(`${baseUrl}/api/v1/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'hieu@spriter.local', password: 'SpriterUI#2026' }),
+      });
+      const tokenB = ((await loginB.json()) as { accessToken: string }).accessToken;
+
+      // Both Session A and Session B connect and join model-gltf-01
+      const socketA = createSocketClient(baseUrl, {
+        auth: { token: tokenA },
+        reconnection: false,
+        transports: ['websocket'],
+      });
+      const socketB = createSocketClient(baseUrl, {
+        auth: { token: tokenB },
+        reconnection: false,
+        transports: ['websocket'],
+      });
+      socketsToClose.push(socketA, socketB);
+      await Promise.all([waitForEvent<void>(socketA, 'connect'), waitForEvent<void>(socketB, 'connect')]);
+
+      await new Promise<RoomJoinAck>((resolve) =>
+        socketA.emit('room:join', { modelId: 'model-gltf-01' }, resolve),
+      );
+      await new Promise<RoomJoinAck>((resolve) =>
+        socketB.emit('room:join', { modelId: 'model-gltf-01' }, resolve),
+      );
+
+      // Session A creates 2 pins (`pinToDelete` and `pinSurviving`) while both are online
+      const createPin = async (label: string) => {
+        const res = await fetch(`${baseUrl}/api/v1/models/model-gltf-01/annotations`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${tokenA}`,
+          },
+          body: JSON.stringify({
+            position: [0.5, 1.0, -0.2],
+            normal: [0, 1, 0],
+            cameraState: { position: [2, 2, 4], target: [0.5, 1.0, -0.2] },
+            initialComment: `Initial pin creation for ${label} review.`,
+          }),
+        });
+        assert.equal(res.status, 201);
+        return (await res.json()) as { id: string; version: number };
+      };
+
+      const pinToDelete = await createPin('to-be-deleted-offline');
+      const pinSurviving = await createPin('surviving-with-missed-comments');
+
+      // Track deleted events received by online Session A vs reconnecting Session B
+      const deletedOnA: string[] = [];
+      const deletedOnB: string[] = [];
+      socketA.on('annotation:deleted', (evt: ServerRealtimeEvent) => {
+        if (evt.type === 'annotation:deleted') deletedOnA.push(evt.annotationId);
+      });
+      socketB.on('annotation:deleted', (evt: ServerRealtimeEvent) => {
+        if (evt.type === 'annotation:deleted') deletedOnB.push(evt.annotationId);
+      });
+
+      // Session B goes OFFLINE
+      socketB.disconnect();
+
+      // While Session B is offline:
+      // 1) Session A deletes `pinToDelete`
+      const waitLiveDeleteOnA = waitForEvent<ServerRealtimeEvent>(socketA, 'annotation:deleted');
+      const delRes = await fetch(`${baseUrl}/api/v1/annotations/${pinToDelete.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${tokenA}` },
+      });
+      assert.equal(delRes.status, 200);
+      await waitLiveDeleteOnA;
+      assert.deepEqual(deletedOnA, [pinToDelete.id]);
+      assert.deepEqual(deletedOnB, []); // B was offline and missed the live delete broadcast
+
+      // 2) Session A posts 2 comments on `pinSurviving` (v1 -> v2 -> v3)
+      for (const idx of [1, 2]) {
+        const cRes = await fetch(`${baseUrl}/api/v1/annotations/${pinSurviving.id}/comments`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${tokenA}`,
+          },
+          body: JSON.stringify({ content: `Missed comment #${idx} posted while Session B was offline.` }),
+        });
+        assert.equal(cRes.status, 201);
+      }
+
+      // Session B comes back ONLINE and rejoins with its stale knownVersions ({ pinToDelete: 1, pinSurviving: 1 })
+      socketB.connect();
+      await waitForEvent<void>(socketB, 'connect');
+
+      const waitCatchUpDeleteOnB = waitForEvent<ServerRealtimeEvent>(socketB, 'annotation:deleted');
+      const rejoinAck = await new Promise<RoomJoinAck>((resolve) => {
+        socketB.emit(
+          'room:join',
+          {
+            modelId: 'model-gltf-01',
+            knownVersions: {
+              [pinToDelete.id]: 1,
+              [pinSurviving.id]: 1,
+            },
+          },
+          resolve,
+        );
+      });
+
+      const catchUpDeletedEvt = await waitCatchUpDeleteOnB;
+      assert.equal(catchUpDeletedEvt.type, 'annotation:deleted');
+      if (catchUpDeletedEvt.type === 'annotation:deleted') {
+        assert.equal(catchUpDeletedEvt.annotationId, pinToDelete.id);
+        assert.equal(catchUpDeletedEvt.modelId, 'model-gltf-01');
+      }
+      assert.deepEqual(deletedOnB, [pinToDelete.id]);
+
+      // Session B also receives the 2 missed comments on `pinSurviving` (version 3, 3 total comments)
+      assert.equal(rejoinAck.ok, true);
+      assert.equal(rejoinAck.missedAnnotations?.length, 1);
+      assert.equal(rejoinAck.missedAnnotations?.[0]?.id, pinSurviving.id);
+      assert.equal(rejoinAck.missedAnnotations?.[0]?.version, 3);
+      assert.equal(rejoinAck.missedAnnotations?.[0]?.comments.length, 3);
+
+      // Online Session A was NOT spammed with a second `annotation:deleted` when Session B reconnected
+      await new Promise((r) => setTimeout(r, 30));
+      assert.deepEqual(deletedOnA, [pinToDelete.id]);
+    } finally {
+      for (const s of socketsToClose) {
+        s.disconnect();
+      }
+      await close();
+    }
+  });
+
+  it('7. isDirectExecutionEntrypoint supports Windows/POSIX paths and launching `node apps/api/src/server.ts` keeps server alive with 200 /health', async () => {
+    // Part A: Cross-platform Windows & POSIX entrypoint detection unit checks
+    assert.equal(
+      isDirectExecutionEntrypoint(
+        'file:///C:/Users/H%E1%BB%93%20Tr%E1%BB%8Dng%20Hi%E1%BA%BFu/Spriter/apps/api/src/server.ts',
+        'C:\\Users\\Hồ Trọng Hiếu\\Spriter\\apps\\api\\src\\server.ts',
+        { platform: 'win32', cwd: 'C:\\Users\\Hồ Trọng Hiếu\\Spriter' },
+      ),
+      true,
+    );
+    // Relative forward-slash script argument as invoked by `npm run dev:api` ("node apps/api/src/server.ts") on Windows
+    assert.equal(
+      isDirectExecutionEntrypoint(
+        'file:///C:/Projects/Spriter/apps/api/src/server.ts',
+        'apps/api/src/server.ts',
+        { platform: 'win32', cwd: 'c:\\projects\\spriter' },
+      ),
+      true,
+    );
+    // When imported from another file (such as a test file), returns false
+    assert.equal(
+      isDirectExecutionEntrypoint(
+        'file:///C:/Projects/Spriter/apps/api/src/server.ts',
+        'C:\\Projects\\Spriter\\apps\\api\\test\\live-infra.spec.ts',
+        { platform: 'win32', cwd: 'C:\\Projects\\Spriter' },
+      ),
+      false,
+    );
+    assert.equal(isDirectExecutionEntrypoint(pathToFileURL(import.meta.filename).href, undefined), false);
+
+    // Part B: Real subprocess launch matching `npm run dev:api` (`node apps/api/src/server.ts`)
+    const repoRoot = path.resolve(import.meta.dirname, '../../..');
+    const child = spawn(process.execPath, ['apps/api/src/server.ts'], {
+      cwd: repoRoot,
+      env: { ...process.env, PORT: '0' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    try {
+      const listeningPort = await new Promise<number>((resolve, reject) => {
+        let stdoutBuf = '';
+        let stderrBuf = '';
+        const timer = setTimeout(() => {
+          reject(
+            new Error(
+              `Timed out waiting for dev:api server startup. stdout=${stdoutBuf} stderr=${stderrBuf}`,
+            ),
+          );
+        }, 5_000);
+
+        child.stdout.on('data', (chunk: Buffer) => {
+          stdoutBuf += chunk.toString('utf8');
+          const match = /http:\/\/localhost:(\d+)/.exec(stdoutBuf);
+          if (match) {
+            clearTimeout(timer);
+            resolve(Number(match[1]));
+          }
+        });
+        child.stderr.on('data', (chunk: Buffer) => {
+          stderrBuf += chunk.toString('utf8');
+        });
+        child.once('exit', (code, signal) => {
+          clearTimeout(timer);
+          reject(
+            new Error(
+              `dev:api subprocess exited prematurely before opening HTTP port (code=${code}, signal=${signal}, stderr=${stderrBuf})`,
+            ),
+          );
+        });
+      });
+
+      // Process stays alive (`exitCode === null`) and answers GET /health with 200 OK
+      assert.equal(child.exitCode, null);
+      const healthRes = await fetch(`http://127.0.0.1:${listeningPort}/health`);
+      assert.equal(healthRes.status, 200);
+      const healthBody = (await healthRes.json()) as { status: string };
+      assert.equal(healthBody.status, 'ok');
+      assert.equal(child.exitCode, null);
+    } finally {
+      if (child.exitCode === null) {
+        child.kill('SIGTERM');
+        await new Promise<void>((resolve) => {
+          child.once('exit', () => resolve());
+          setTimeout(resolve, 1_500);
+        });
+      }
+    }
   });
 });

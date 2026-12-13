@@ -13,6 +13,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
+import { io as createLiveSocketClient } from 'socket.io-client';
 import { MAX_API_JSON_BODY_BYTES } from '@spriter/shared';
 import { startSpriterHttpServer } from '../apps/api/src/server.ts';
 import { ApiClientError, HttpAnnotationApi } from '../apps/web/src/adapters/http-annotation-api.ts';
@@ -176,6 +177,7 @@ async function main() {
   const externalBaseUrl = process.env.E2E_BASE_URL?.replace(/\/$/, '') || null;
 
   let server = null;
+  let closeServer = null;
   let app = null;
   let baseUrl = externalBaseUrl;
   let adapterB = null;
@@ -194,6 +196,7 @@ async function main() {
       if (!externalBaseUrl) {
         const started = startSpriterHttpServer(0);
         server = started.server;
+        closeServer = started.close;
         app = started.app;
         if (!server.listening) {
           await new Promise((resolve, reject) => {
@@ -798,6 +801,110 @@ async function main() {
       return `window=${metrics.windowDays}d, conflicts=${metrics.conflictCount}, violations=${metrics.invariantViolationCount}, rate=${metrics.conflictRatePercent}%`;
     });
 
+    // ------------------------------------------------------------------------
+    // 10. Offline Delete + Missed Comments Reconnect Sync ([A7/C7] over live Socket.io TCP)
+    // ------------------------------------------------------------------------
+    await runStep('10. [A7/C7] Live Socket.io offline delete + missed comments reconnect sync', async () => {
+      const bridgeReconnectB = new ThreeViewportBridge();
+      const storeReconnectB = new AnnotationWorkspaceStore(bridgeReconnectB);
+      const apiReconnectB = new HttpAnnotationApi(baseUrl);
+      apiReconnectB.setAccessToken(sessionA.accessToken);
+
+      const liveSocketB = createLiveSocketClient(baseUrl, {
+        auth: { token: sessionA.accessToken },
+        reconnection: false,
+        transports: ['websocket'],
+      });
+
+      const liveAdapterB = new SocketRealtimeAdapter(
+        liveSocketB,
+        'model-gltf-01',
+        storeReconnectB,
+        apiReconnectB,
+        (err) => realtimeErrors.push(err),
+      );
+
+      try {
+        await new Promise((resolve, reject) => {
+          liveSocketB.once('connect', resolve);
+          liveSocketB.once('connect_error', reject);
+        });
+        liveAdapterB.start();
+
+        // Session A (PROJECT_LEAD via apiUserB) creates 2 pins on model-gltf-01 while Session B is online
+        const pinDeletedOffline = await apiUserB.createAnnotation('model-gltf-01', {
+          position: [1.1, 0.4, -0.2],
+          normal: [0, 1, 0],
+          cameraState: { position: [3, 2, 4], target: [1.1, 0.4, -0.2] },
+          meshName: 'OfflineDeleteMesh',
+          initialComment: 'This pin will be deleted while Session B is offline.',
+        });
+        const pinKeptOffline = await apiUserB.createAnnotation('model-gltf-01', {
+          position: [1.5, 0.6, -0.1],
+          normal: [0, 1, 0],
+          cameraState: { position: [3, 2, 4], target: [1.5, 0.6, -0.1] },
+          meshName: 'OfflineCommentsMesh',
+          initialComment: 'This pin will receive two missed comments while Session B is offline.',
+        });
+
+        await waitForCondition(
+          () =>
+            storeReconnectB.getAnnotations().some((a) => a.id === pinDeletedOffline.id) &&
+            storeReconnectB.getAnnotations().some((a) => a.id === pinKeptOffline.id),
+        );
+        assert.equal(
+          bridgeReconnectB.getSnapshot().pins.some((p) => p.id === pinDeletedOffline.id),
+          true,
+        );
+
+        // Session B goes offline
+        liveSocketB.disconnect();
+
+        // Session A deletes `pinDeletedOffline` and posts 2 comments on `pinKeptOffline`
+        const delOfflineRes = await rawJson(
+          baseUrl,
+          `/api/v1/annotations/${pinDeletedOffline.id}`,
+          {
+            method: 'DELETE',
+            token: sessionB.accessToken,
+          },
+        );
+        assert.equal(delOfflineRes.status, 200);
+
+        await apiUserB.addComment(pinKeptOffline.id, {
+          content: 'First comment added while Session B was disconnected.',
+        });
+        await apiUserB.addComment(pinKeptOffline.id, {
+          content: 'Second comment added while Session B was disconnected.',
+        });
+
+        // Session B comes back online
+        liveSocketB.connect();
+
+        // Session B must automatically remove `pinDeletedOffline` AND receive both missed comments on `pinKeptOffline`
+        await waitForCondition(() => {
+          const all = storeReconnectB.getAnnotations();
+          const hasDeleted = all.some((a) => a.id === pinDeletedOffline.id);
+          const kept = all.find((a) => a.id === pinKeptOffline.id);
+          return !hasDeleted && kept?.version === 3 && kept.comments.length === 3;
+        }, 3000);
+
+        assert.equal(
+          storeReconnectB.getAnnotations().some((a) => a.id === pinDeletedOffline.id),
+          false,
+        );
+        assert.equal(
+          bridgeReconnectB.getSnapshot().pins.some((p) => p.id === pinDeletedOffline.id),
+          false,
+        );
+
+        return `deleted pin removed from store+bridge & 2 missed comments synced (v3)`;
+      } finally {
+        liveAdapterB.stop();
+        liveSocketB.disconnect();
+      }
+    });
+
     // Ensure no async SocketRealtimeAdapter errors occurred during the run
     if (adapterB) {
       await adapterB.catchUp();
@@ -810,7 +917,7 @@ async function main() {
 
     const totalMs = (performance.now() - suiteStart).toFixed(1);
     console.log('========================================================================');
-    console.log(`✅ ALL 9 FULL-STACK E2E SCENARIOS PASSED in ${totalMs} ms`);
+    console.log(`✅ ALL 10 FULL-STACK E2E SCENARIOS PASSED in ${totalMs} ms`);
     console.log('========================================================================');
   } finally {
     if (adapterB) {
@@ -819,7 +926,10 @@ async function main() {
     if (socketBridgeB) {
       socketBridgeB.leave();
     }
-    if (server) {
+    if (closeServer) {
+      await closeServer();
+    }
+    if (server && server.listening) {
       server.closeAllConnections?.();
       await new Promise((resolve) => server.close(resolve));
     }

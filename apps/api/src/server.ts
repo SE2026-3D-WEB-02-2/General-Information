@@ -1,7 +1,9 @@
+import { realpathSync } from 'node:fs';
 import http from 'node:http';
-import { URL } from 'node:url';
+import path from 'node:path';
+import { URL, fileURLToPath } from 'node:url';
 import { Server as SocketIoServer } from 'socket.io';
-import type { RoomJoinAck, RoomJoinPayload } from '@spriter/shared';
+import type { RoomJoinAck, RoomJoinPayload, ServerRealtimeEvent } from '@spriter/shared';
 import { MAX_API_JSON_BODY_BYTES, SpriterApiApplication } from './http/app-router.ts';
 
 function extractSocketToken(handshake: {
@@ -166,10 +168,14 @@ export function startSpriterHttpServer(
           }
 
           const token = typeof socket.data.authToken === 'string' ? socket.data.authToken : '';
+          const catchUpEvents: ServerRealtimeEvent[] = [];
           const ackResult = await app.realtimeGateway.joinModelRoom({
             socketId: socket.id,
             auth: { token },
             payload,
+            onCatchUpEvent: (event) => {
+              catchUpEvents.push(event);
+            },
           });
 
           if (ackResult.ok) {
@@ -180,6 +186,9 @@ export function startSpriterHttpServer(
               }
             }
             await socket.join(ackResult.room);
+            for (const catchUpEvent of catchUpEvents) {
+              socket.emit(catchUpEvent.type, catchUpEvent);
+            }
           }
 
           ack?.(ackResult);
@@ -222,6 +231,64 @@ export function startSpriterHttpServer(
   return { server, app, io, close };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+/**
+ * Cross-platform (Windows, macOS, Linux) check for whether this module was launched
+ * directly via `node apps/api/src/server.ts` (`npm run dev:api`) rather than imported.
+ * Avoids string-concatenating `file://${process.argv[1]}`, which fails on Windows drive
+ * paths (`C:\...` vs `file:///C:/...`), drive-letter casing, spaces/Unicode, and symlinks.
+ */
+export function isDirectExecutionEntrypoint(
+  metaUrl: string,
+  ...rest: [argv1?: string | null, options?: { platform?: NodeJS.Platform; cwd?: string }]
+): boolean {
+  const argv1 = rest.length >= 1 ? rest[0] : process.argv[1];
+  const options = rest[1];
+  if (!argv1) return false;
+  const platform = options?.platform ?? process.platform;
+  const isWin = platform === 'win32';
+  const pathImpl = isWin ? path.win32 : path.posix;
+
+  let metaPath: string;
+  try {
+    metaPath = fileURLToPath(metaUrl, { windows: isWin });
+  } catch {
+    return false;
+  }
+
+  // Only invoke host `realpathSync` when evaluating for the actual host OS.
+  const useHostRealpath = platform === process.platform && options?.cwd === undefined;
+
+  let canonicalMetaPath: string;
+  if (useHostRealpath) {
+    try {
+      canonicalMetaPath = realpathSync(metaPath);
+    } catch {
+      canonicalMetaPath = pathImpl.resolve(metaPath);
+    }
+  } else {
+    canonicalMetaPath = pathImpl.resolve(metaPath);
+  }
+
+  let canonicalEntryPath: string;
+  if (useHostRealpath) {
+    try {
+      canonicalEntryPath = realpathSync(argv1);
+    } catch {
+      canonicalEntryPath = pathImpl.resolve(argv1);
+    }
+  } else {
+    canonicalEntryPath = options?.cwd
+      ? pathImpl.resolve(options.cwd, argv1)
+      : pathImpl.resolve(argv1);
+  }
+
+  if (isWin) {
+    return canonicalMetaPath.toLowerCase() === canonicalEntryPath.toLowerCase();
+  }
+
+  return canonicalMetaPath === canonicalEntryPath;
+}
+
+if (isDirectExecutionEntrypoint(import.meta.url)) {
   startSpriterHttpServer();
 }
