@@ -1,10 +1,25 @@
 import type { BufferGeometry, Material, Object3D, Texture } from 'three';
 
+/** Decoded image that keeps memory until closed (ImageBitmap, also VideoFrame). */
+interface ClosableImage {
+  close(): void;
+}
+
+function closableImageOf(texture: Texture): ClosableImage | null {
+  const data = (texture.source?.data ?? texture.image) as unknown;
+  if (typeof data === 'object' && data !== null && typeof (data as ClosableImage).close === 'function') {
+    return data as ClosableImage;
+  }
+  return null;
+}
+
 /**
- * Issue #15 requirement 3: frees the GPU memory of a model (geometry, material and texture),
- * each exactly once even when meshes share them, and detaches the model from its parent.
+ * Issue #15 requirement 3: frees the memory of a model (geometry, material, texture and the
+ * ImageBitmap behind a texture), each exactly once even when meshes or textures share them,
+ * and detaches the model from its parent. In browsers GLTFLoader decodes textures to
+ * ImageBitmap, which texture.dispose() leaves open; only close() frees it.
  */
-export function disposeModel(root: Object3D): { geometries: number; materials: number; textures: number } {
+export function disposeModel(root: Object3D): { geometries: number; materials: number; textures: number; imageBitmaps: number } {
   const geometries = new Set<BufferGeometry>();
   const materials = new Set<Material>();
   const textures = new Set<Texture>();
@@ -21,11 +36,18 @@ export function disposeModel(root: Object3D): { geometries: number; materials: n
     }
   }
 
+  const imageBitmaps = new Set<ClosableImage>();
+  for (const texture of textures) {
+    const image = closableImageOf(texture);
+    if (image) imageBitmaps.add(image);
+  }
+
   for (const geometry of geometries) geometry.dispose();
   for (const material of materials) material.dispose();
   for (const texture of textures) texture.dispose();
+  for (const image of imageBitmaps) image.close();
   root.removeFromParent();
-  return { geometries: geometries.size, materials: materials.size, textures: textures.size };
+  return { geometries: geometries.size, materials: materials.size, textures: textures.size, imageBitmaps: imageBitmaps.size };
 }
 
 /** Holds the model on screen: disposes the previous one when a new model replaces it, and on clear (unmount). */
