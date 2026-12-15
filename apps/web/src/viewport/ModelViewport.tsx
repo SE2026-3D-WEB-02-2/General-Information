@@ -26,6 +26,7 @@ import { disposeModel, ModelHolder } from './model-dispose.ts';
 import { initialModelLoadState, modelLoadReducer } from './model-load-state.ts';
 import { loadModelWithState } from './model-loader.ts';
 import { OCCLUSION_CHECKS_PER_FRAME, OcclusionScheduler } from './occlusion-scheduler.ts';
+import { attachDragPointerListeners } from './drag-pointer-listeners.ts';
 import { describeDragEnd, PinDragSession, type PinMoveRequest } from './pin-drag-session.ts';
 import { PinInstanceLayout } from './pin-instances.ts';
 import { createPinMaterial, PIN_OPACITY_ATTRIBUTE } from './pin-material.ts';
@@ -312,12 +313,14 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
         onPinMoveRequested?.({ annotationId: drag.session.annotationId, position: end.position, normal: end.normal });
       }
     };
-    element.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp, { once: true });
-    return () => {
-      element.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
+    const onCancel = () => {
+      // pointercancel (touch scroll, focus loss...): drop the preview, restore cursor and camera, save nothing.
+      drag.session.cancel();
+      element.style.cursor = '';
+      controls.enabled = true;
+      setDrag(null);
     };
+    return attachDragPointerListeners(element, window, { onMove: onMove as (e: Event) => void, onUp, onCancel });
   }, [drag?.session, gl, camera, raycaster, model, controls, onNotice, onPinMoveRequested]);
 
   // [B7] A realtime update during the drag (e.g. someone resolves the pin) re-checks the guard.

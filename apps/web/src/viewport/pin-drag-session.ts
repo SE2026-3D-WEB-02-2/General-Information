@@ -7,7 +7,8 @@ export type PinDragEnd =
   | { outcome: 'BLOCKED'; reasonCode: PolicyReasonCode }
   | { outcome: 'MOVED'; position: Vec3; normal: Vec3 }
   | { outcome: 'NO_MOVE' }
-  | { outcome: 'REMOVED' };
+  | { outcome: 'REMOVED' }
+  | { outcome: 'CANCELLED' };
 
 /** A move the viewport proposes after a successful drag; the host saves it (PATCH) and the store applies the server snapshot. */
 export interface PinMoveRequest {
@@ -33,11 +34,12 @@ function sameVec(a: Vec3, b: Vec3): boolean {
  */
 export class PinDragSession {
   private pin: ViewportPinMarker;
-  private readonly anchor: { position: Vec3; normal: Vec3 };
+  private anchor: { position: Vec3; normal: Vec3 };
   private current: { position: Vec3; normal: Vec3 };
   private lastDecision: PinDragDecision | null = null;
   private started = false;
   private removed = false;
+  private cancelled = false;
 
   public constructor(pin: ViewportPinMarker) {
     this.pin = pin;
@@ -54,7 +56,7 @@ export class PinDragSession {
    * the press is still a click (travel <= 5 px and the drag has not started) or after the pin was removed.
    */
   public move(candidate: { position: Vec3; normal: Vec3 }, pointerTravelPx: number): PinDragDecision | null {
-    if (this.removed) return null;
+    if (this.removed || this.cancelled) return null;
     if (!this.started) {
       if (pointerTravelPx <= CLICK_MOVE_TOLERANCE_PX) return null;
       this.started = true;
@@ -65,6 +67,10 @@ export class PinDragSession {
   /**
    * Re-checks the drag against the latest pin (e.g. a realtime update made it RESOLVED). Pass undefined
    * when the pin is gone (deleted by someone else): the drag then ends as REMOVED.
+   *
+   * If the server moved the pin, its new position becomes the anchor. When the drag is now blocked
+   * (locked or archived), the preview shows that latest server position at once instead of the
+   * drag-start one.
    */
   public revalidate(latest: ViewportPinMarker | undefined): PinDragDecision {
     if (!latest) {
@@ -72,9 +78,21 @@ export class PinDragSession {
       this.current = { position: [...this.anchor.position], normal: [...this.anchor.normal] };
       return { allowed: false, cursor: 'not-allowed', position: this.preview().position, normal: this.preview().normal };
     }
+    if (!sameVec(latest.position, this.anchor.position) || !sameVec(latest.normal, this.anchor.normal)) {
+      this.anchor = { position: [...latest.position], normal: [...latest.normal] };
+      if (!this.started) this.current = { position: [...latest.position], normal: [...latest.normal] };
+    }
     this.pin = { ...latest, position: this.anchor.position, normal: this.anchor.normal };
     if (!this.started) return evaluatePinDrag(this.pin, this.current);
+    // A blocked step returns the (new) anchor, so the preview jumps to the server position.
     return this.step(this.current);
+  }
+
+  /** pointercancel: the drag is dropped, the preview snaps back and nothing can be proposed any more. */
+  public cancel(): PinDragEnd {
+    this.cancelled = true;
+    this.current = { position: [...this.anchor.position], normal: [...this.anchor.normal] };
+    return { outcome: 'CANCELLED' };
   }
 
   public preview(): { position: Vec3; normal: Vec3 } {
@@ -86,6 +104,7 @@ export class PinDragSession {
     const proposed = this.current;
     this.current = { position: [...this.anchor.position], normal: [...this.anchor.normal] };
     if (this.removed) return { outcome: 'REMOVED' };
+    if (this.cancelled) return { outcome: 'CANCELLED' };
     if (!decision) return { outcome: 'NO_MOVE' };
     if (!decision.allowed && decision.reasonCode) return { outcome: 'BLOCKED', reasonCode: decision.reasonCode };
     if (sameVec(proposed.position, this.anchor.position) && sameVec(proposed.normal, this.anchor.normal)) {

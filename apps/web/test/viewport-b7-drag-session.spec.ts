@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { ViewportPinMarker } from '@spriter/shared';
+import { attachDragPointerListeners } from '../src/viewport/drag-pointer-listeners.ts';
 import { describeDragEnd, PinDragSession } from '../src/viewport/pin-drag-session.ts';
 
 const pin = (status: ViewportPinMarker['status']): ViewportPinMarker => ({
@@ -104,5 +105,68 @@ describe('[B7] Dragging a pin on the canvas goes through evaluateAnnotationMutat
     assert.equal(session.revalidate(undefined).cursor, 'not-allowed');
     assert.deepEqual(session.release(), { outcome: 'REMOVED' });
     assert.equal(describeDragEnd({ outcome: 'REMOVED' }, true), 'Pin đã bị xoá trong lúc kéo.');
+  });
+
+  it('B7-12 a cancelled drag (pointercancel) ends as CANCELLED, snaps back and can no longer propose a move', () => {
+    const session = new PinDragSession(pin('OPEN'));
+    session.move({ position: [2, 0, 0], normal: [0, 1, 0] }, DRAG_PX);
+    assert.deepEqual(session.cancel(), { outcome: 'CANCELLED' });
+    assert.deepEqual(session.preview(), { position: [0, 0, 0], normal: [0, 1, 0] });
+    assert.equal(session.move({ position: [3, 0, 0], normal: [0, 1, 0] }, DRAG_PX), null, 'no more steps after cancel');
+    assert.deepEqual(session.release(), { outcome: 'CANCELLED' }, 'a late pointerup saves nothing');
+    assert.equal(describeDragEnd({ outcome: 'CANCELLED' }, true), null);
+  });
+
+  it('B7-13 pointercancel ends the drag: the next pointerup anywhere (e.g. a sidebar click) does not save the cancelled move', () => {
+    const element = new EventTarget();
+    const win = new EventTarget();
+    const calls: string[] = [];
+    attachDragPointerListeners(element, win, {
+      onMove: () => calls.push('move'),
+      onUp: () => calls.push('up'),
+      onCancel: () => calls.push('cancel'),
+    });
+    element.dispatchEvent(new Event('pointermove'));
+    element.dispatchEvent(new Event('pointercancel'));
+    win.dispatchEvent(new Event('pointerup')); // next click elsewhere
+    element.dispatchEvent(new Event('pointermove'));
+    assert.deepEqual(calls, ['move', 'cancel']);
+  });
+
+  it('B7-14 pointerup ends the drag once; a later pointercancel or pointerup does nothing', () => {
+    const element = new EventTarget();
+    const win = new EventTarget();
+    const calls: string[] = [];
+    const detach = attachDragPointerListeners(element, win, {
+      onMove: () => calls.push('move'),
+      onUp: () => calls.push('up'),
+      onCancel: () => calls.push('cancel'),
+    });
+    win.dispatchEvent(new Event('pointerup'));
+    win.dispatchEvent(new Event('pointerup'));
+    element.dispatchEvent(new Event('pointercancel'));
+    detach(); // idempotent
+    assert.deepEqual(calls, ['up']);
+  });
+
+  it('B7-15 a realtime update that moves the pin and locks it (RESOLVED) mid-drag shows the new server position right away', () => {
+    const session = new PinDragSession(pin('OPEN'));
+    session.move({ position: [2, 0, 0], normal: [0, 1, 0] }, DRAG_PX);
+    const latest: ViewportPinMarker = { ...pin('RESOLVED'), position: [5, 1, 0], normal: [1, 0, 0] };
+    const step = session.revalidate(latest);
+    assert.deepEqual([step.allowed, step.cursor, step.reasonCode], [false, 'not-allowed', 'SPATIAL_LOCKED_WHEN_RESOLVED']);
+    assert.deepEqual([step.position, step.normal], [[5, 1, 0], [1, 0, 0]]);
+    assert.deepEqual(session.preview(), { position: [5, 1, 0], normal: [1, 0, 0] }, 'no stale preview at the drag-start anchor');
+    assert.deepEqual(session.release(), { outcome: 'BLOCKED', reasonCode: 'SPATIAL_LOCKED_WHEN_RESOLVED' });
+  });
+
+  it('B7-16 a realtime move of a still-OPEN pin mid-drag keeps the drag, and dropping back on the new server position is NO_MOVE', () => {
+    const session = new PinDragSession(pin('OPEN'));
+    session.move({ position: [2, 0, 0], normal: [0, 1, 0] }, DRAG_PX);
+    const latest: ViewportPinMarker = { ...pin('OPEN'), position: [5, 1, 0], normal: [1, 0, 0] };
+    assert.equal(session.revalidate(latest).allowed, true);
+    assert.deepEqual(session.preview().position, [2, 0, 0], 'the user is still dragging');
+    session.move({ position: [5, 1, 0], normal: [1, 0, 0] }, DRAG_PX);
+    assert.deepEqual(session.release(), { outcome: 'NO_MOVE' });
   });
 });
