@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { BoxGeometry, Color, Group, Mesh, MeshBasicMaterial, PerspectiveCamera, ShaderLib, SphereGeometry, Vector3 } from 'three';
+import { BoxGeometry, Color, Group, InstancedMesh, Matrix4, Mesh, MeshBasicMaterial, PerspectiveCamera, Raycaster, ShaderLib, SphereGeometry, Vector3 } from 'three';
 import type { ViewportPinMarker } from '@spriter/shared';
 import { OCCLUSION_CHECKS_PER_FRAME, OcclusionScheduler } from '../src/viewport/occlusion-scheduler.ts';
 import { createPinMaterial, patchPinShader, PIN_OPACITY_ATTRIBUTE } from '../src/viewport/pin-material.ts';
@@ -159,6 +159,31 @@ describe('[B8] 200-500 pins: one instanced buffer pass and throttled occlusion r
     assert.deepEqual(Array.from(geometry.getAttribute('position').array), positions);
     assert.deepEqual(Array.from(geometry.getIndex()!.array), index);
   });
+  it('B8-13 an InstancedMesh (EXT_mesh_gpu_instancing) keeps per-instance raycasts after prepareModelForRaycast', () => {
+    // Review on #44: acceleratedRaycast on an InstancedMesh ignores each instance matrix and
+    // reports hits at the source geometry (x = 0) instead of the instances (x = 5, x = 8).
+    const instanced = new InstancedMesh(new BoxGeometry(1, 1, 1), new MeshBasicMaterial(), 2);
+    instanced.setMatrixAt(0, new Matrix4().makeTranslation(5, 0, 0));
+    instanced.setMatrixAt(1, new Matrix4().makeTranslation(8, 0, 0));
+    instanced.instanceMatrix.needsUpdate = true;
+    instanced.computeBoundingSphere();
+    const root = new Group();
+    root.add(instanced);
+    root.add(new Mesh(new BoxGeometry(1, 1, 1), new MeshBasicMaterial())); // plain mesh at x = -10
+    root.children[1]!.position.set(-10, 0, 0);
+    prepareModelForRaycast(root);
+    root.updateMatrixWorld(true);
+
+    const hitsAt = (x: number) =>
+      new Raycaster(new Vector3(x, 10, 0), new Vector3(0, -1, 0)).intersectObject(root, true).length > 0;
+    assert.equal(hitsAt(5), true, 'instance at x = 5');
+    assert.equal(hitsAt(8), true, 'instance at x = 8');
+    assert.equal(hitsAt(0), false, 'no hit where the un-instanced source geometry would be');
+    assert.equal(hitsAt(-10), true, 'plain mesh still hit (BVH path)');
+    const plain = root.children[1] as Mesh & { geometry: { boundsTree?: unknown } };
+    assert.ok(plain.geometry.boundsTree, 'plain meshes keep their BVH');
+  });
+
   it('B8-12 occlusion follows the pin, not its slot: after a realtime delete shifts the list, hidden pins are faded again (0.25) on the next check', () => {
     const root = new Group();
     root.add(new Mesh(new BoxGeometry(2, 2, 2), new MeshBasicMaterial()));
