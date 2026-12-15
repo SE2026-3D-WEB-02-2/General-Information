@@ -16,12 +16,19 @@ function toArrayBuffer(buf: Buffer): ArrayBuffer {
   return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer;
 }
 
+// glTF-Transform may move a mesh onto a new unnamed child node; GLTFLoader then names that
+// mesh `<name>_1` to keep names unique (seen with `Body_Tower` -> `Body_Tower_1`). The suffix
+// says nothing about the geometry, so it is dropped before comparing.
+function meshKey(name: string): string {
+  return name.replace(/_\d+$/, '');
+}
+
 async function meshStats(bytes: Buffer) {
   const gltf = await createGltfLoader().parseAsync(toArrayBuffer(bytes), '');
   const stats: Record<string, number> = {};
   gltf.scene.traverse((o) => {
     const mesh = o as Mesh;
-    if (mesh.isMesh) stats[mesh.name] = mesh.geometry.getAttribute('position').count;
+    if (mesh.isMesh) stats[meshKey(mesh.name)] = mesh.geometry.getAttribute('position').count;
   });
   return { stats, extensionsUsed: (gltf.parser.json.extensionsUsed ?? []) as string[] };
 }
@@ -34,7 +41,7 @@ describe('[B5] Decoding compressed .glb fixtures', () => {
       const original = await meshStats(source);
       const compressed = await meshStats(fs.readFileSync(meshopt));
       assert.ok(compressed.extensionsUsed.includes('EXT_meshopt_compression'), `extensionsUsed: ${compressed.extensionsUsed}`);
-      assert.deepEqual(Object.keys(compressed.stats).sort(), Object.keys(original.stats).sort());
+      assert.deepEqual(compressed.stats, original.stats, 'same meshes with the same vertex counts');
     },
   );
 

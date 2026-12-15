@@ -4,7 +4,8 @@ import { describe, it } from 'node:test';
 import { BoxGeometry, Group, Mesh, MeshStandardMaterial, Texture } from 'three';
 import { disposeModel, ModelHolder } from '../src/viewport/model-dispose.ts';
 import type { ModelLoadEvent } from '../src/viewport/model-load-state.ts';
-import { loadModelWithState } from '../src/viewport/model-loader.ts';
+import { computeCameraFraming } from '../src/viewport/camera-framing.ts';
+import { isUsableBounds, loadModelWithState } from '../src/viewport/model-loader.ts';
 import { boundsFromObject } from '../src/viewport/three-model.ts';
 
 const demoGlb = new Uint8Array(fs.readFileSync(new URL('../src/viewport/assets/demo-model.glb', import.meta.url)));
@@ -20,6 +21,21 @@ function fetchReturning(bytes: Uint8Array, status = 200, chunk = 1000): typeof f
     });
     return new Response(body, { status, headers: { 'content-length': String(bytes.length) } });
   }) as typeof fetch;
+}
+
+/** Minimal valid GLB (JSON chunk only) whose scene has no mesh, e.g. an empty export. */
+function emptySceneGlb(): Uint8Array {
+  const json = JSON.stringify({ asset: { version: '2.0' }, scenes: [{ nodes: [0] }], scene: 0, nodes: [{ name: 'EmptyRoot' }] });
+  const jsonBytes = new TextEncoder().encode(json.padEnd(Math.ceil(json.length / 4) * 4, ' '));
+  const out = new Uint8Array(12 + 8 + jsonBytes.length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, 0x46546c67, true); // 'glTF'
+  view.setUint32(4, 2, true);
+  view.setUint32(8, out.length, true);
+  view.setUint32(12, jsonBytes.length, true);
+  view.setUint32(16, 0x4e4f534a, true); // 'JSON'
+  out.set(jsonBytes, 20);
+  return out;
 }
 
 async function load(fetchImpl: typeof fetch, signal?: AbortSignal) {
@@ -64,6 +80,36 @@ describe('[B5] loadModelWithState: real GLTFLoader path drives the state machine
     assert.equal(events[1]?.type === 'FAILED' && events[1].reasonCode, 'NETWORK_ERROR');
   });
 
+  it('B5-F6 a file whose scene has no mesh (infinite bounds) ends in FAILED CORRUPT_GLB, never LOADED', async () => {
+    const { scene, events } = await load(fetchReturning(emptySceneGlb()));
+    assert.equal(scene, null);
+    assert.ok(!events.some((e) => e.type === 'LOADED'), 'no LOADED: B1 framing would throw EMPTY_BOUNDING_BOX');
+    const last = events.at(-1);
+    assert.equal(last?.type === 'FAILED' && last.reasonCode, 'CORRUPT_GLB');
+  });
+
+  it('B5-F7 isUsableBounds accepts exactly the boxes B1 can frame', () => {
+    const I = Number.POSITIVE_INFINITY;
+    const cases: Array<{ min: [number, number, number]; max: [number, number, number] }> = [
+      { min: [-1, 0, -2], max: [1, 3, 2] },
+      { min: [0, 0, 0], max: [0, 0, 0] },
+      { min: [I, I, I], max: [-I, -I, -I] },
+      { min: [0, Number.NaN, 0], max: [1, 1, 1] },
+      { min: [0, 0, 2], max: [1, 1, 1] },
+      { min: [0, 0, 0], max: [1, I, 1] },
+    ];
+    for (const box of cases) {
+      let framable = true;
+      try {
+        computeCameraFraming(box);
+      } catch {
+        framable = false;
+      }
+      assert.equal(isUsableBounds(box), framable, JSON.stringify(box));
+    }
+    assert.deepEqual(cases.map(isUsableBounds), [true, true, false, false, false, false]);
+  });
+
   it('B5-F5 an aborted load (model changed or unmounted) reports no FAILED and returns no scene', async () => {
     const controller = new AbortController();
     controller.abort();
@@ -100,9 +146,29 @@ describe('[B5] GPU memory: dispose the old model (issue #15 requirement 3)', () 
     root.children[0]!.add(child);
 
     const freed = disposeModel(root);
-    assert.deepEqual(freed, { geometries: 1, materials: 2, textures: 2 });
+    assert.deepEqual(freed, { geometries: 1, materials: 2, textures: 2, imageBitmaps: 0 });
     assert.deepEqual([...counts.values()], [1, 1, 1, 1, 1]);
     assert.equal(counts.size, 5);
+  });
+
+  it('B5-D4 disposeModel closes each ImageBitmap of the model exactly once, shared ones included', () => {
+    // GLTFLoader decodes textures to ImageBitmap in browsers; texture.dispose() leaves the bitmap open.
+    const closed: string[] = [];
+    const bitmap = (name: string) => ({ width: 4, height: 4, close: () => closed.push(name) });
+    const shared = bitmap('shared');
+    const own = bitmap('own');
+    const plainImage = { width: 4, height: 4 }; // HTMLImageElement-like: nothing to close
+    const map = new Texture(shared as unknown as ImageBitmap);
+    const emissiveMap = new Texture(shared as unknown as ImageBitmap); // second texture, same bitmap
+    const normalMap = new Texture(own as unknown as ImageBitmap);
+    const roughnessMap = new Texture(plainImage as unknown as HTMLImageElement);
+    const root = new Group();
+    root.add(new Mesh(new BoxGeometry(), new MeshStandardMaterial({ map, emissiveMap, normalMap, roughnessMap })));
+
+    const freed = disposeModel(root);
+    assert.equal(freed.textures, 4);
+    assert.equal(freed.imageBitmaps, 2);
+    assert.deepEqual(closed.sort(), ['own', 'shared']);
   });
 
   it('B5-D2 a loaded .glb is disposed through the same path', async () => {
