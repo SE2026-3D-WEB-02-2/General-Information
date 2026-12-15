@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { AnnotationDomainSnapshot } from '@spriter/shared';
-import { savePinMove, type PinMovePatchResult } from '../src/viewport/pin-move-save.ts';
+import { createPinMoveSaver, savePinMove, type PinMovePatchResult } from '../src/viewport/pin-move-save.ts';
 
 const snap = (over: Partial<AnnotationDomainSnapshot> = {}): AnnotationDomainSnapshot => ({
   id: 'a1',
@@ -73,5 +73,59 @@ describe('[B7] Saving a dragged pin: PATCH with expectedVersion, server stays th
     const h = harness({ ok: true, data: snap() });
     h.deps.api.patchAnnotation = async () => { throw new TypeError('Failed to fetch'); };
     assert.equal(await savePinMove(h.deps, move), 'Không lưu được vị trí mới: Failed to fetch');
+  });
+
+  it('B7-S7 (review #46) a realtime save by someone else between drag start and release ends in 409: their position is kept and the user is told', async () => {
+    // A starts dragging at v1; B saves [10, 0.4, -7] as v2 and A's store receives it; A releases at [12, 0.4, -7].
+    const annotations = [snap({ version: 1, position: [0, 0.4, -7] })];
+    const theirs = snap({ version: 2, position: [10, 0.4, -7] });
+    const calls: Array<{ expectedVersion: number }> = [];
+    const applied: AnnotationDomainSnapshot[] = [];
+    const server = { version: 1 };
+    const saver = createPinMoveSaver({
+      api: {
+        patchAnnotation: async (_id, payload) => {
+          calls.push({ expectedVersion: payload.expectedVersion });
+          // Real API rule: OCC on expectedVersion.
+          if (payload.expectedVersion !== server.version) {
+            return { ok: false, statusCode: 409, errorCode: 'CONCURRENCY_CONFLICT', serverSnapshot: theirs };
+          }
+          return { ok: true, data: snap({ version: server.version + 1, position: payload.position }) };
+        },
+      },
+      store: {
+        getAnnotations: () => annotations,
+        upsertSnapshot: (s) => {
+          applied.push(s);
+          annotations[0] = s;
+          return true;
+        },
+      },
+    });
+
+    saver.beginDrag('a1'); // drag starts on v1
+    server.version = 2; // B saves meanwhile ...
+    annotations[0] = theirs; // ... and the realtime update reaches A's store before release
+    const message = await saver.save({ annotationId: 'a1', position: [12, 0.4, -7], normal: [0, 1, 0] });
+
+    assert.deepEqual(calls, [{ expectedVersion: 1 }], 'the version the drag was based on, not the latest one');
+    assert.equal(message, 'Pin vừa được người khác cập nhật; đã tải lại bản mới nhất.');
+    assert.deepEqual(annotations[0]!.position, [10, 0.4, -7], "B's position is kept");
+    assert.deepEqual(applied, [theirs]);
+  });
+
+  it('B7-S8 the drag-start version is used once; a later drag starts from the then-current version', async () => {
+    const annotations = [snap({ version: 3 })];
+    const calls: number[] = [];
+    const saver = createPinMoveSaver({
+      api: { patchAnnotation: async (_id, p) => { calls.push(p.expectedVersion); return { ok: true, data: snap({ version: p.expectedVersion + 1 }) }; } },
+      store: { getAnnotations: () => annotations, upsertSnapshot: (s) => { annotations[0] = s; return true; } },
+    });
+    saver.beginDrag('a1');
+    await saver.save(move);
+    saver.beginDrag('a1');
+    await saver.save(move);
+    await saver.save(move); // no beginDrag (e.g. host without drag-start): falls back to the store version
+    assert.deepEqual(calls, [3, 4, 5]);
   });
 });

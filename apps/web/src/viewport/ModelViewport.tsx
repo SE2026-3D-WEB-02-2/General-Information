@@ -51,6 +51,11 @@ export interface ModelViewportProps {
    * It may resolve to a message for the user (e.g. a 409/422 from the server), see savePinMove.
    */
   onPinMoveRequested?: (move: PinMoveRequest) => void | Promise<string | null | void>;
+  /**
+   * [B7] Called when a pin is pressed to start a drag. The host records the pin's current version so
+   * the save is based on it (createPinMoveSaver): a concurrent save by someone else then ends in 409.
+   */
+  onPinDragStart?: (annotationId: string) => void;
   /** Test/dev hook to replace fetch. */
   fetchImpl?: typeof fetch;
   className?: string;
@@ -60,7 +65,7 @@ export interface ModelViewportProps {
  * 3D viewport (Stream B). Glue only: every rule and number lives in a tested module
  * (model-load-state, surface-pick, camera-framing, camera-focus, pin-instances, occlusion-scheduler).
  */
-export function ModelViewport({ bridge, modelUrl, onRequestNewUrl, onNotice, onPinMoveRequested, fetchImpl, className }: ModelViewportProps) {
+export function ModelViewport({ bridge, modelUrl, onRequestNewUrl, onNotice, onPinMoveRequested, onPinDragStart, fetchImpl, className }: ModelViewportProps) {
   const [load, dispatch] = useReducer(modelLoadReducer, initialModelLoadState);
   const [model, setModel] = useState<Group | null>(null);
   const holder = useMemo(() => new ModelHolder(), []);
@@ -102,7 +107,7 @@ export function ModelViewport({ bridge, modelUrl, onRequestNewUrl, onNotice, onP
         <color attach="background" args={['#1d1f24']} />
         <hemisphereLight args={['#ffffff', '#444444', 2.2]} />
         <directionalLight position={[5, 10, 7]} intensity={1.6} />
-        {model ? <ViewportScene model={model} bridge={bridge} onNotice={notify} onPinMoveRequested={onPinMoveRequested} /> : null}
+        {model ? <ViewportScene model={model} bridge={bridge} onNotice={notify} onPinMoveRequested={onPinMoveRequested} onPinDragStart={onPinDragStart} /> : null}
       </Canvas>
       {load.status === 'LOADING' ? (
         <div role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={load.progressPercent} style={overlayStyle}>
@@ -147,9 +152,10 @@ interface SceneProps {
   bridge: ThreeViewportBridge;
   onNotice?: (message: string) => void;
   onPinMoveRequested?: (move: PinMoveRequest) => void;
+  onPinDragStart?: (annotationId: string) => void;
 }
 
-function ViewportScene({ model, bridge, onNotice, onPinMoveRequested }: SceneProps) {
+function ViewportScene({ model, bridge, onNotice, onPinMoveRequested, onPinDragStart }: SceneProps) {
   const camera = useThree((s) => s.camera) as PerspectiveCamera;
   const gl = useThree((s) => s.gl);
   const size = useThree((s) => s.size);
@@ -217,6 +223,7 @@ function ViewportScene({ model, bridge, onNotice, onPinMoveRequested }: ScenePro
         controls={controls}
         onNotice={onNotice}
         onPinMoveRequested={onPinMoveRequested}
+        onPinDragStart={onPinDragStart}
       />
     </>
   );
@@ -231,6 +238,7 @@ interface PinLayerProps {
   controls: CameraControls;
   onNotice?: (message: string) => void;
   onPinMoveRequested?: (move: PinMoveRequest) => void;
+  onPinDragStart?: (annotationId: string) => void;
 }
 
 interface DragState {
@@ -243,7 +251,7 @@ interface DragState {
 }
 
 /** [B3][B7][B8] All pins in one InstancedMesh (one draw call), drawn on top of the model, faded when occluded, draggable. */
-function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNotice, onPinMoveRequested }: PinLayerProps) {
+function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNotice, onPinMoveRequested, onPinDragStart }: PinLayerProps) {
   const camera = useThree((s) => s.camera);
   const gl = useThree((s) => s.gl);
   const raycaster = useThree((s) => s.raycaster);
@@ -383,6 +391,7 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
           if (!pin || e.button !== 0 || placementMode) return;
           e.stopPropagation();
           controls.enabled = false;
+          onPinDragStart?.(pin.id); // the save will be based on the version the drag starts from
           setDrag({ index, session: new PinDragSession(pin), preview: pin, downX: e.nativeEvent.clientX, downY: e.nativeEvent.clientY });
         }}
       />

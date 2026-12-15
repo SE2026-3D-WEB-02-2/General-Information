@@ -8,7 +8,7 @@ import type { SocketLike } from './adapters/socket-realtime-adapter.ts';
 import { CollaborationWorkspace } from './features/annotations/CollaborationWorkspace.tsx';
 import { demoModelUrl } from './viewport/demo-model-url.ts';
 import type { PinMoveRequest } from './viewport/pin-drag-session.ts';
-import { savePinMove } from './viewport/pin-move-save.ts';
+import { createPinMoveSaver } from './viewport/pin-move-save.ts';
 import { ThreeViewportBridge } from './viewport/ThreeViewportBridge.ts';
 
 // three.js + React Three Fiber are large: load the 3D viewer in its own chunk.
@@ -23,7 +23,9 @@ const bridge = new ThreeViewportBridge();
 const modelUrl = import.meta.env.VITE_MODEL_URL || demoModelUrl;
 const store = new AnnotationWorkspaceStore(bridge);
 const api = mode === 'live' ? new HttpAnnotationApi(apiBaseUrl) : new FakeWorkspaceApi();
-const onPinMoveRequested = (move: PinMoveRequest) => savePinMove({ api, store }, move);
+// [B7] Saves a dragged pin with the version the drag started from (409 if someone saved it meanwhile).
+const pinMoves = createPinMoveSaver({ api, store });
+const onPinMoveRequested = (move: PinMoveRequest) => pinMoves.save(move);
 
 function createSocket(token: string) {
   const socket = io(apiBaseUrl, { auth: { token } });
@@ -41,7 +43,7 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
       createSocket={mode === 'live' ? createSocket : undefined}
       viewport={(
         <Suspense fallback={null}>
-          <ModelViewport bridge={bridge} modelUrl={modelUrl} onPinMoveRequested={onPinMoveRequested} />
+          <ModelViewport bridge={bridge} modelUrl={modelUrl} onPinMoveRequested={onPinMoveRequested} onPinDragStart={pinMoves.beginDrag} />
         </Suspense>
       )}
     />
