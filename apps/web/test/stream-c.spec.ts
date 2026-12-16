@@ -166,6 +166,17 @@ describe('Stream C — collaboration workflow', () => {
     assert.equal(imported.importedCount, payload.annotations.length);
   });
 
+  it('C5: HTTP adapter calls the default fetch with the global receiver', async (t) => {
+    const response = { items: [], nextCursor: null, totalCount: 0, serverTime: '2026-10-25T01:00:00.000Z' };
+    t.mock.method(globalThis, 'fetch', async function (this: unknown) {
+      assert.ok(this === globalThis, 'browser fetch requires the global receiver');
+      return Response.json(response);
+    });
+
+    const api = new HttpAnnotationApi('http://api.local');
+    assert.deepEqual(await api.listAnnotations('model-gltf-01'), response);
+  });
+
   it('C5: HTTP adapter sends expectedVersion and reads 409/422 without overwriting the client state', async () => {
     const calls: Array<{ url: string; body: unknown; auth: string | null }> = [];
     let status = 409;
