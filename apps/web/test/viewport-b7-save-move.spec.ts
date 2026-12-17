@@ -128,4 +128,89 @@ describe('[B7] Saving a dragged pin: PATCH with expectedVersion, server stays th
     await saver.save(move); // no beginDrag (e.g. host without drag-start): falls back to the store version
     assert.deepEqual(calls, [3, 4, 5]);
   });
+
+  /** A server that applies a PATCH only on the matching version, answering when the test lets it. */
+  function slowServer() {
+    const annotations = [snap({ version: 1 })];
+    const server = { current: annotations[0]! };
+    const waiting: Array<() => void> = [];
+    const sent: number[] = [];
+    const saver = createPinMoveSaver({
+      api: {
+        patchAnnotation: async (_id, p) => {
+          sent.push(p.expectedVersion);
+          await new Promise<void>((resolve) => waiting.push(resolve));
+          if (p.expectedVersion !== server.current.version) {
+            return { ok: false, statusCode: 409, errorCode: 'CONCURRENCY_CONFLICT', serverSnapshot: server.current };
+          }
+          server.current = snap({ version: server.current.version + 1, position: p.position, normal: p.normal });
+          return { ok: true, data: server.current };
+        },
+      },
+      store: {
+        getAnnotations: () => annotations,
+        upsertSnapshot: (s) => {
+          const i = annotations.findIndex((a) => a.id === s.id);
+          if (i < 0) annotations.push(s);
+          else if (s.version > annotations[i]!.version) annotations[i] = s;
+          return true;
+        },
+      },
+    });
+    const answer = async () => {
+      await new Promise((resolve) => setImmediate(resolve));
+      waiting.shift()!();
+      await new Promise((resolve) => setImmediate(resolve));
+    };
+    return { annotations, server, saver, sent, answer };
+  }
+  const moveTo = (x: number) => ({ annotationId: 'a1', position: [x, 0, 0] as [number, number, number], normal: [0, 1, 0] as [number, number, number] });
+
+  for (const releasedBeforeAnswer of [true, false]) {
+    it(`B7-S9 dragging the same pin again while my first save is in flight is not a conflict with myself (second release ${releasedBeforeAnswer ? 'before' : 'after'} the answer)`, async () => {
+      const h = slowServer();
+      h.saver.beginDrag('a1');
+      const first = h.saver.save(moveTo(1));
+      h.saver.beginDrag('a1'); // the store still holds v1
+      let second: Promise<string | null>;
+      if (releasedBeforeAnswer) {
+        second = h.saver.save(moveTo(2));
+        await h.answer();
+      } else {
+        await h.answer();
+        second = h.saver.save(moveTo(2));
+      }
+      await h.answer();
+      assert.deepEqual([await first, await second], [null, null]);
+      assert.deepEqual(h.sent, [1, 2]);
+      assert.deepEqual(h.annotations[0]!.position, [2, 0, 0]);
+    });
+  }
+
+  it("B7-S10 someone else's save after my first one still ends the second drag in 409", async () => {
+    const h = slowServer();
+    h.saver.beginDrag('a1');
+    const first = h.saver.save(moveTo(1));
+    h.saver.beginDrag('a1');
+    await h.answer();
+    await first;
+    h.server.current = snap({ version: 3, position: [10, 0, 0] }); // B saves on top of my v2
+    const second = h.saver.save(moveTo(2));
+    await h.answer();
+    assert.equal(await second, 'Pin vừa được người khác cập nhật; đã tải lại bản mới nhất.');
+    assert.deepEqual(h.annotations[0]!.position, [10, 0, 0]);
+  });
+
+  for (const conflict of [false, true]) {
+    it(`B7-S11 a pin that left the store during the save (deleted, logout, other model) is not brought back by the ${conflict ? '409' : '200'} answer`, async () => {
+      const h = slowServer();
+      h.saver.beginDrag('a1');
+      if (conflict) h.server.current = snap({ version: 5 });
+      const saving = h.saver.save(moveTo(1));
+      h.annotations.length = 0;
+      await h.answer();
+      assert.equal(await saving, null);
+      assert.deepEqual(h.annotations, []);
+    });
+  }
 });
