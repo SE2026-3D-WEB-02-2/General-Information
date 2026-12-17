@@ -158,7 +158,9 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
   const selectedIsVisible = visible.some((item) => item.id === selected?.id);
   const listMessage = annotationListMessage(isLoadingAnnotations, annotationLoadError,
     annotations.length, visible.length);
-  const dialogOpen = Boolean((showConflict && conflictController) || pendingImport || importErrors || showUpload);
+  const conflictSnapshot = conflictController?.getConflictState();
+  const visibleConflict = showConflict ? conflictSnapshot : null;
+  const dialogOpen = Boolean(visibleConflict || pendingImport || importErrors || showUpload);
 
   useEffect(() => { api.setAccessToken(session?.accessToken ?? null); }, [api, session]);
 
@@ -280,9 +282,17 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
       setConflictError('');
     } catch (error) {
       const serverSnapshot = conflictController.getConflictState();
-      if (serverSnapshot) store.upsertSnapshot(serverSnapshot);
       const raw = errorMessage(error);
-      setConflictError(raw.startsWith('DOMAIN_PRECHECK_REJECTED:') ? policyMessage(raw.split(':')[1]) : raw);
+      const message = raw.startsWith('DOMAIN_PRECHECK_REJECTED:') ? policyMessage(raw.split(':')[1]) : raw;
+      if (serverSnapshot) {
+        store.upsertSnapshot(serverSnapshot);
+        setConflictError(message);
+      } else {
+        setConflictController(null);
+        setShowConflict(false);
+        setConflictError('');
+        setWorkspaceError(`Không thể thử lại thao tác đổi trạng thái. ${message}`);
+      }
     } finally { setOperation(null); }
   }
 
@@ -415,7 +425,6 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
     </form></div>;
   }
 
-  const conflictSnapshot = conflictController?.getConflictState();
   const attemptedSnapshot = conflictController?.getSnapshot();
   const pendingStatus = conflictController?.getPendingStatusAttempt();
 
@@ -461,10 +470,10 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
           <span role="alert">{workspaceError}</span>
           <button type="button" onClick={() => setWorkspaceError('')} aria-label="Đóng thông báo lỗi">×</button>
         </div>}
-        {(notice || conflictController) && <div className="notice">
+        {(notice || conflictSnapshot) && <div className="notice">
           <div>
             <span role="status">{notice || 'Có xung đột phiên bản chưa được giải quyết.'}</span>
-            {conflictController && <button type="button" ref={conflictTriggerRef} className="notice-link" onClick={() => setShowConflict(true)}>Xem xung đột</button>}
+            {conflictSnapshot && <button type="button" ref={conflictTriggerRef} className="notice-link" onClick={() => setShowConflict(true)}>Xem xung đột</button>}
           </div>
           {notice && <button type="button" onClick={() => setNotice('')} aria-label="Đóng thông báo">×</button>}
         </div>}
@@ -493,9 +502,9 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
                 const check = evaluateAnnotationMutation(selected, { status: target });
                 const canArchive = target !== 'ARCHIVED' || canActorModifyAnnotation(session.user, selected, 'ARCHIVE');
                 const reason = canArchive ? check.reasonCode : 'FORBIDDEN_OPERATION';
-                const disabled = working || Boolean(conflictController) || !check.allowed || !canArchive;
+                const disabled = working || Boolean(conflictSnapshot) || !check.allowed || !canArchive;
                 const description = reason ? policyMessage(reason) : working ? 'Đang xử lý thao tác.' :
-                  conflictController ? 'Hãy xử lý xung đột phiên bản trước.' : undefined;
+                  conflictSnapshot ? 'Hãy xử lý xung đột phiên bản trước.' : undefined;
                 const descriptionId = `${statusDescriptionId}-${target}`;
                 return <div key={target}>
                   <button type="button" className="secondary-button" disabled={disabled} aria-disabled={disabled}
@@ -526,7 +535,7 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
 
     {placementArmed && !pendingPick && <div className="placement-banner" role="status">Đang chờ chọn bề mặt trên viewer <button type="button" onClick={cancelPlacement}>Hủy</button></div>}
 
-    {showConflict && conflictSnapshot && <Dialog title="Có thay đổi mới từ người khác" role="alertdialog" descriptionId={conflictDescriptionId} restoreFocus={restoreConflictFocus} onClose={() => setShowConflict(false)}><p className="modal__intro" id={conflictDescriptionId}>Bản bạn đang sửa đã cũ. Thao tác <strong>{pendingStatus ? statusLabels[pendingStatus] : 'đổi trạng thái'}</strong> vẫn được giữ để bạn quyết định.</p><div className="conflict-summary"><div><span>Bản của bạn</span><strong>{attemptedSnapshot ? statusLabels[attemptedSnapshot.status] : '—'} · v{attemptedSnapshot?.version}</strong></div><div><span>Bản trên server</span><strong>{statusLabels[conflictSnapshot.status]} · v{conflictSnapshot.version}</strong></div></div>{conflictError && <p className="form-error" role="alert">{conflictError}</p>}<div className="actions"><button type="button" className="secondary-button" disabled={working} onClick={acceptServer}>Chấp nhận bản server</button><button type="button" className="primary-button" onClick={() => void retryConflict()} disabled={working}>Thử lại trên bản mới</button></div></Dialog>}
+    {visibleConflict && <Dialog title="Có thay đổi mới từ người khác" role="alertdialog" descriptionId={conflictDescriptionId} restoreFocus={restoreConflictFocus} onClose={() => setShowConflict(false)}><p className="modal__intro" id={conflictDescriptionId}>Bản bạn đang sửa đã cũ. Thao tác <strong>{pendingStatus ? statusLabels[pendingStatus] : 'đổi trạng thái'}</strong> vẫn được giữ để bạn quyết định.</p><div className="conflict-summary"><div><span>Bản của bạn</span><strong>{attemptedSnapshot ? statusLabels[attemptedSnapshot.status] : '—'} · v{attemptedSnapshot?.version}</strong></div><div><span>Bản trên server</span><strong>{statusLabels[visibleConflict.status]} · v{visibleConflict.version}</strong></div></div>{conflictError && <p className="form-error" role="alert">{conflictError}</p>}<div className="actions"><button type="button" className="secondary-button" disabled={working} onClick={acceptServer}>Chấp nhận bản server</button><button type="button" className="primary-button" onClick={() => void retryConflict()} disabled={working}>Thử lại trên bản mới</button></div></Dialog>}
 
     {pendingImport && <Dialog title="Model trong file JSON không khớp" onClose={() => setPendingImport(null)}><p className="modal__intro">Mã băm file 3D khác model hiện tại. Chỉ tiếp tục nếu bạn chắc các pin vẫn thuộc đúng mô hình.</p><div className="hash-comparison"><span>Model hiện tại: {hashMismatch?.expected}</span><span>File JSON: {hashMismatch?.actual}</span></div><div className="actions"><button type="button" className="secondary-button" onClick={() => setPendingImport(null)}>Hủy import</button><button type="button" className="primary-button" disabled={working} onClick={() => void runImport(pendingImport, true)}>Nhập dù khác model</button></div></Dialog>}
 
