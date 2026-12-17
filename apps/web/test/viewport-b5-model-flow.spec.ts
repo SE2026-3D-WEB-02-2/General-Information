@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { describe, it } from 'node:test';
-import { BoxGeometry, Group, Mesh, MeshStandardMaterial, Texture } from 'three';
+import { Bone, BoxGeometry, Group, InstancedMesh, Mesh, MeshStandardMaterial, Skeleton, SkinnedMesh, Texture } from 'three';
 import { disposeModel, ModelHolder } from '../src/viewport/model-dispose.ts';
 import type { ModelLoadEvent } from '../src/viewport/model-load-state.ts';
 import { computeCameraFraming } from '../src/viewport/camera-framing.ts';
@@ -25,7 +25,12 @@ function fetchReturning(bytes: Uint8Array, status = 200, chunk = 1000): typeof f
 
 /** Minimal valid GLB (JSON chunk only) whose scene has no mesh, e.g. an empty export. */
 function emptySceneGlb(): Uint8Array {
-  const json = JSON.stringify({ asset: { version: '2.0' }, scenes: [{ nodes: [0] }], scene: 0, nodes: [{ name: 'EmptyRoot' }] });
+  return jsonGlb({ asset: { version: '2.0' }, scenes: [{ nodes: [0] }], scene: 0, nodes: [{ name: 'EmptyRoot' }] });
+}
+
+/** GLB container around a JSON chunk only. */
+function jsonGlb(gltf: object): Uint8Array {
+  const json = JSON.stringify(gltf);
   const jsonBytes = new TextEncoder().encode(json.padEnd(Math.ceil(json.length / 4) * 4, ' '));
   const out = new Uint8Array(12 + 8 + jsonBytes.length);
   const view = new DataView(out.buffer);
@@ -110,6 +115,25 @@ describe('[B5] loadModelWithState: real GLTFLoader path drives the state machine
     assert.deepEqual(cases.map(isUsableBounds), [true, true, false, false, false, false]);
   });
 
+  it('B5-F8 a file without any scene (valid glTF) ends in FAILED CORRUPT_GLB instead of loading forever', async () => {
+    const { scene, events } = await load(fetchReturning(jsonGlb({ asset: { version: '2.0' } })));
+    assert.equal(scene, null);
+    const last = events.at(-1);
+    assert.equal(last?.type === 'FAILED' && last.reasonCode, 'CORRUPT_GLB');
+  });
+
+  it('B5-F9 a TypeError thrown while parsing is a bad file (CORRUPT_GLB), not a network error', async () => {
+    // The mesh points at an accessor that does not exist: GLTFLoader throws a TypeError.
+    const broken = jsonGlb({
+      asset: { version: '2.0' }, scene: 0, scenes: [{ nodes: [0] }], nodes: [{ mesh: 0 }],
+      meshes: [{ primitives: [{ attributes: { POSITION: 5 } }] }],
+    });
+    const { scene, events } = await load(fetchReturning(broken));
+    assert.equal(scene, null);
+    const last = events.at(-1);
+    assert.equal(last?.type === 'FAILED' && last.reasonCode, 'CORRUPT_GLB');
+  });
+
   it('B5-F5 an aborted load (model changed or unmounted) reports no FAILED and returns no scene', async () => {
     const controller = new AbortController();
     controller.abort();
@@ -169,6 +193,27 @@ describe('[B5] GPU memory: dispose the old model (issue #15 requirement 3)', () 
     assert.equal(freed.textures, 4);
     assert.equal(freed.imageBitmaps, 2);
     assert.deepEqual(closed.sort(), ['own', 'shared']);
+  });
+
+  it('B5-D5 disposeModel frees the per-instance buffers and the bone texture, a shared skeleton once', () => {
+    let instancedDisposed = 0;
+    const instanced = new InstancedMesh(new BoxGeometry(), new MeshStandardMaterial(), 2);
+    instanced.addEventListener('dispose', () => { instancedDisposed += 1; });
+    const skeleton = new Skeleton([new Bone()]);
+    skeleton.computeBoneTexture();
+    let boneTextureDisposed = 0;
+    skeleton.boneTexture!.addEventListener('dispose', () => { boneTextureDisposed += 1; });
+    const root = new Group();
+    root.add(instanced);
+    for (let i = 0; i < 2; i += 1) {
+      const skinned = new SkinnedMesh(new BoxGeometry(), new MeshStandardMaterial());
+      skinned.bind(skeleton);
+      root.add(skinned);
+    }
+
+    disposeModel(root);
+    assert.equal(instancedDisposed, 1);
+    assert.equal(boneTextureDisposed, 1);
   });
 
   it('B5-D2 a loaded .glb is disposed through the same path', async () => {
