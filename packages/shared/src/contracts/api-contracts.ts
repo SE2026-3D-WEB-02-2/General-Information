@@ -29,11 +29,15 @@ export interface LoginRequestDto {
   password: string;
 }
 
+/**
+ * Self-registration payload. Clients cannot choose a privileged role;
+ * the server always assigns 'REVIEWER'. No admin role-elevation endpoint exists yet —
+ * 'PROJECT_LEAD' accounts are currently provisioned via seed data or direct SQL update.
+ */
 export interface RegisterRequestDto {
   email: string;
   password: string;
   name: string;
-  role?: UserRole;
   avatarUrl?: string;
 }
 
