@@ -10,6 +10,7 @@ import { demoModelUrl } from './viewport/demo-model-url.ts';
 import type { PinMoveRequest } from './viewport/pin-drag-session.ts';
 import { createPinMoveSaver } from './viewport/pin-move-save.ts';
 import { ThreeViewportBridge } from './viewport/ThreeViewportBridge.ts';
+import { ViewportErrorBoundary } from './viewport/ViewportErrorBoundary.ts';
 
 // three.js + React Three Fiber are large: load the 3D viewer in its own chunk.
 const ModelViewport = lazy(() => import('./viewport/ModelViewport.tsx').then((m) => ({ default: m.ModelViewport })));
@@ -42,9 +43,11 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
       mode={mode}
       createSocket={mode === 'live' ? createSocket : undefined}
       viewport={(
-        <Suspense fallback={null}>
-          <ModelViewport bridge={bridge} modelUrl={modelUrl} onPinMoveRequested={onPinMoveRequested} onPinDragStart={pinMoves.beginDrag} />
-        </Suspense>
+        <ViewportErrorBoundary>
+          <Suspense fallback={null}>
+            <ModelViewport bridge={bridge} modelUrl={modelUrl} onPinMoveRequested={onPinMoveRequested} onPinDragStart={pinMoves.beginDrag} />
+          </Suspense>
+        </ViewportErrorBoundary>
       )}
     />
   </React.StrictMode>,

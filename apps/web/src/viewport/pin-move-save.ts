@@ -32,39 +32,68 @@ const LOCK_MESSAGES: Record<string, string> = {
  * answers 409 and their position is kept. Without it the current store version is used.
  */
 export async function savePinMove(deps: PinMoveSaveDeps, move: PinMoveRequest, baseVersion?: number): Promise<string | null> {
-  const current = deps.store.getAnnotations().find((a) => a.id === move.annotationId);
-  if (!current) return 'Không tìm thấy annotation để lưu vị trí.';
+  return (await patchPin(deps, move, baseVersion)).message;
+}
+
+async function patchPin(
+  deps: PinMoveSaveDeps,
+  move: PinMoveRequest,
+  baseVersion?: number,
+): Promise<{ message: string | null; saved?: { from: number; to: number } }> {
+  const find = () => deps.store.getAnnotations().find((a) => a.id === move.annotationId);
+  const current = find();
+  if (!current) return { message: 'Không tìm thấy annotation để lưu vị trí.' };
+  const expectedVersion = baseVersion ?? current.version;
   let result: PinMovePatchResult;
   try {
     result = await deps.api.patchAnnotation(move.annotationId, {
-      expectedVersion: baseVersion ?? current.version,
+      expectedVersion,
       position: move.position,
       normal: move.normal,
     });
   } catch (error) {
-    return `Không lưu được vị trí mới: ${error instanceof Error ? error.message : String(error)}`;
+    return { message: `Không lưu được vị trí mới: ${error instanceof Error ? error.message : String(error)}` };
   }
+  // The pin left the store while the request was running (deleted by someone, logout, another model):
+  // applying the answer would bring it back.
+  const gone = !find();
   if (result.ok) {
-    deps.store.upsertSnapshot(result.data);
-    return null;
+    if (!gone) deps.store.upsertSnapshot(result.data);
+    return { message: null, saved: { from: expectedVersion, to: result.data.version } };
   }
   if (result.statusCode === 409 && result.serverSnapshot) {
+    if (gone) return { message: null };
     deps.store.upsertSnapshot(result.serverSnapshot);
-    return 'Pin vừa được người khác cập nhật; đã tải lại bản mới nhất.';
+    return { message: 'Pin vừa được người khác cập nhật; đã tải lại bản mới nhất.' };
   }
-  return LOCK_MESSAGES[result.errorCode] ?? `Không lưu được vị trí mới (${result.errorCode}).`;
+  return { message: LOCK_MESSAGES[result.errorCode] ?? `Không lưu được vị trí mới (${result.errorCode}).` };
 }
 
 /**
  * [B7] Remembers the version each drag started from (beginDrag at pointer-down) and sends it with the
  * save, so a concurrent save by someone else ends in 409 instead of being overwritten. Each recorded
  * version is used once.
+ *
+ * Dragging the same pin again before the first save is answered starts from the version that save is
+ * about to replace. Saves of one pin therefore run one after the other, and a drag based on the version
+ * my own save replaced continues from the version that save produced. Anyone else's save still gives 409.
  */
 export function createPinMoveSaver(deps: PinMoveSaveDeps): {
   beginDrag(annotationId: string): void;
   save(move: PinMoveRequest): Promise<string | null>;
 } {
   const baseVersions = new Map<string, number>();
+  const inFlight = new Map<string, Promise<unknown>>();
+  const lastSaved = new Map<string, { from: number; to: number }>();
+
+  async function saveAfter(previous: Promise<unknown> | undefined, move: PinMoveRequest, baseVersion?: number): Promise<string | null> {
+    if (previous) await previous;
+    const own = lastSaved.get(move.annotationId);
+    const { message, saved } = await patchPin(deps, move, own && own.from === baseVersion ? own.to : baseVersion);
+    if (saved) lastSaved.set(move.annotationId, saved);
+    return message;
+  }
+
   return {
     beginDrag(annotationId) {
       const current = deps.store.getAnnotations().find((a) => a.id === annotationId);
@@ -74,7 +103,11 @@ export function createPinMoveSaver(deps: PinMoveSaveDeps): {
     save(move) {
       const baseVersion = baseVersions.get(move.annotationId);
       baseVersions.delete(move.annotationId);
-      return savePinMove(deps, move, baseVersion);
+      const saving = saveAfter(inFlight.get(move.annotationId), move, baseVersion);
+      inFlight.set(move.annotationId, saving);
+      return saving.finally(() => {
+        if (inFlight.get(move.annotationId) === saving) inFlight.delete(move.annotationId);
+      });
     },
   };
 }
