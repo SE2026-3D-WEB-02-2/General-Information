@@ -150,7 +150,8 @@ export class AuthService {
       email,
       name,
       avatar_url: dto.avatarUrl,
-      role: dto.role ?? 'REVIEWER',
+      // Security (#33): self-registration must never trust a client-supplied role.
+      role: 'REVIEWER',
       password_hash: hashPasswordScrypt(dto.password),
       created_at: nowIso,
     };

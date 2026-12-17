@@ -15,6 +15,22 @@ export function createGltfLoader(): GLTFLoader {
   return new GLTFLoader().setDRACOLoader(sharedDraco).setMeshoptDecoder(MeshoptDecoder);
 }
 
+/**
+ * Parses the downloaded bytes. Every failure leaves as a plain Error, because classifyLoadError reads a
+ * TypeError as "fetch could not reach the server", and GLTFLoader throws TypeErrors for broken files.
+ */
+async function parseScene(buffer: ArrayBuffer, baseUrl: string): Promise<Group> {
+  let scene: Group | undefined;
+  try {
+    scene = (await createGltfLoader().parseAsync(buffer, baseUrl)).scene;
+  } catch (cause) {
+    throw new Error(cause instanceof Error ? cause.message : String(cause), { cause });
+  }
+  // `scenes` is optional in glTF: a file without one parses fine but has nothing to show.
+  if (!scene) throw new Error('file không có scene nào');
+  return scene;
+}
+
 export interface LoadGltfOptions {
   signal?: AbortSignal;
   onProgress?: (loaded: number, total: number) => void;
@@ -61,6 +77,5 @@ export async function loadGltfModel(url: string, options: LoadGltfOptions = {}):
 
   options.signal?.throwIfAborted();
   const baseUrl = url.split('?')[0]!.replace(/[^/]*$/, '');
-  const gltf = await createGltfLoader().parseAsync(buffer, baseUrl);
-  return gltf.scene;
+  return parseScene(buffer, baseUrl);
 }
