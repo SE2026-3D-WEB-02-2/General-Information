@@ -248,6 +248,8 @@ interface DragState {
   /** Pointer-down point in client pixels: the drag starts only after more than 5 px of travel. */
   downX: number;
   downY: number;
+  /** The pointer that started the drag; other fingers are ignored. */
+  pointerId: number;
 }
 
 /** [B3][B7][B8] All pins in one InstancedMesh (one draw call), drawn on top of the model, faded when occluded, draggable. */
@@ -346,7 +348,7 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
       controls.enabled = true;
       setDrag(null);
     };
-    return attachDragPointerListeners(element, window, { onMove: onMove as (e: Event) => void, onUp, onCancel });
+    return attachDragPointerListeners(element, window, { onMove: onMove as (e: Event) => void, onUp, onCancel }, drag.pointerId);
   }, [drag?.session, gl, camera, raycaster, model, controls, onNotice, onPinMoveRequested]);
 
   // [B7] A realtime update during the drag (e.g. someone resolves the pin) re-checks the guard.
@@ -388,11 +390,11 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
         onPointerDown={(e) => {
           const index = e.instanceId ?? -1;
           const pin = pins[index];
-          if (!pin || e.button !== 0 || placementMode) return;
+          if (!pin || e.button !== 0 || placementMode || drag) return;
           e.stopPropagation();
           controls.enabled = false;
           onPinDragStart?.(pin.id); // the save will be based on the version the drag starts from
-          setDrag({ index, session: new PinDragSession(pin), preview: pin, downX: e.nativeEvent.clientX, downY: e.nativeEvent.clientY });
+          setDrag({ index, session: new PinDragSession(pin), preview: pin, downX: e.nativeEvent.clientX, downY: e.nativeEvent.clientY, pointerId: e.nativeEvent.pointerId });
         }}
       />
     </group>

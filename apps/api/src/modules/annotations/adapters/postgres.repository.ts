@@ -96,7 +96,7 @@ export class PostgresAnnotationRepository implements AnnotationRepositoryPort {
        FROM annotations
        WHERE model_id = $1
          AND ($2::varchar IS NULL OR status = $2)
-         AND ($3::timestamptz IS NULL OR updated_at > $3::timestamptz)`,
+         AND ($3::timestamptz IS NULL OR updated_at >= $3::timestamptz)`,
       [modelId, options.status ?? null, options.updatedAfter ?? null],
     );
     const totalCount = countRes.rows[0]?.total ?? 0;
@@ -133,7 +133,7 @@ export class PostgresAnnotationRepository implements AnnotationRepositoryPort {
        FROM annotations a
        WHERE a.model_id = $1
          AND ($2::varchar IS NULL OR a.status = $2)
-         AND ($3::timestamptz IS NULL OR a.updated_at > $3::timestamptz)
+         AND ($3::timestamptz IS NULL OR a.updated_at >= $3::timestamptz)
          AND ($4::varchar IS NULL OR a.id > $4)
        ORDER BY a.id ASC
        LIMIT $5`,

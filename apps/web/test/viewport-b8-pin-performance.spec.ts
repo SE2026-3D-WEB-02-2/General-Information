@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { BoxGeometry, Color, Group, InstancedMesh, Matrix4, Mesh, MeshBasicMaterial, PerspectiveCamera, Raycaster, ShaderLib, SphereGeometry, Vector3 } from 'three';
+import { BoxGeometry, BufferGeometry, Color, Group, InstancedMesh, LineBasicMaterial, LineSegments, Matrix4, Mesh, MeshBasicMaterial, PerspectiveCamera, Points, PointsMaterial, Raycaster, ShaderLib, SphereGeometry, Vector3 } from 'three';
 import type { ViewportPinMarker } from '@spriter/shared';
 import { OCCLUSION_CHECKS_PER_FRAME, OcclusionScheduler } from '../src/viewport/occlusion-scheduler.ts';
 import { createPinMaterial, patchPinShader, PIN_OPACITY_ATTRIBUTE } from '../src/viewport/pin-material.ts';
 import { PinInstanceLayout } from '../src/viewport/pin-instances.ts';
+import { surfacePickFromIntersection } from '../src/viewport/surface-pick.ts';
 import { prepareModelForRaycast } from '../src/viewport/three-model.ts';
 
 const pins = (n: number, status: ViewportPinMarker['status'] = 'OPEN'): ViewportPinMarker[] =>
@@ -182,6 +183,39 @@ describe('[B8] 200-500 pins: one instanced buffer pass and throttled occlusion r
     assert.equal(hitsAt(-10), true, 'plain mesh still hit (BVH path)');
     const plain = root.children[1] as Mesh & { geometry: { boundsTree?: unknown } };
     assert.ok(plain.geometry.boundsTree, 'plain meshes keep their BVH');
+  });
+
+  for (const kind of ['LineSegments', 'Points'] as const) {
+    it(`B8-14 ${kind} of the model (CAD edges, point clouds) never occlude a pin or take a surface pick`, () => {
+      // three.js hits lines and points within 1 world unit of the ray, far from where they are drawn.
+      const root = new Group();
+      root.add(new Mesh(new BoxGeometry(1, 1, 1), new MeshBasicMaterial()));
+      const geometry = new BufferGeometry().setFromPoints([new Vector3(0.6, -0.5, 1), new Vector3(0.6, 0.5, 1)]);
+      root.add(kind === 'Points' ? new Points(geometry, new PointsMaterial()) : new LineSegments(geometry, new LineBasicMaterial()));
+      root.updateMatrixWorld(true);
+      prepareModelForRaycast(root);
+
+      const camera = new Vector3(0.1, 0.2, 5);
+      const hit = new Raycaster(camera, new Vector3(0, 0, -1)).intersectObject(root, true)[0]!;
+      const pick = surfacePickFromIntersection(hit, root, { position: [0.1, 0.2, 5], target: [0, 0, 0] });
+      assert.deepEqual(pick?.normal, [0, 0, 1], 'the pick lands on the box face');
+      const pin: ViewportPinMarker = { id: 'p', position: [0.1, 0.2, 0.5], normal: [0, 0, 1], status: 'OPEN', selected: false };
+      assert.deepEqual(new OcclusionScheduler(1).checkBatch([pin], root, camera, 0.01), [{ index: 0, occluded: false }]);
+    });
+  }
+
+  it('B8-15 a mesh without vertices does not stop the rest of the model from being prepared', () => {
+    const root = new Group();
+    root.add(new Mesh(new BufferGeometry(), new MeshBasicMaterial())); // glTF allows a primitive without POSITION
+    const emptyPosition = new BufferGeometry().setFromPoints([]);
+    root.add(new Mesh(emptyPosition, new MeshBasicMaterial()));
+    const box = new Mesh(new BoxGeometry(1, 1, 1), new MeshBasicMaterial());
+    root.add(box);
+    root.updateMatrixWorld(true);
+
+    prepareModelForRaycast(root);
+    const hits = new Raycaster(new Vector3(0, 0, 5), new Vector3(0, 0, -1)).intersectObject(root, true);
+    assert.equal(hits[0]?.object, box);
   });
 
   it('B8-12 occlusion follows the pin, not its slot: after a realtime delete shifts the list, hidden pins are faded again (0.25) on the next check', () => {

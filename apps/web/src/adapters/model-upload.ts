@@ -4,6 +4,13 @@ import type { WorkspaceApiPort } from '../features/annotations/workspace-ports.t
 export type BinaryUploader = (url: string, file: File, onProgress: (percent: number) => void) => Promise<void>;
 export type FileHasher = (file: File) => Promise<string>;
 
+function modelContentType(fileName: string): string {
+  const name = fileName.toLowerCase();
+  if (name.endsWith('.glb')) return 'model/gltf-binary';
+  if (name.endsWith('.gltf')) return 'model/gltf+json';
+  throw new Error('Chỉ hỗ trợ tệp .glb hoặc .gltf.');
+}
+
 export async function sha256File(file: File): Promise<string> {
   const bytes = await file.arrayBuffer();
   const digest = await crypto.subtle.digest('SHA-256', bytes);
@@ -13,7 +20,7 @@ export async function sha256File(file: File): Promise<string> {
 export const uploadBinaryWithProgress: BinaryUploader = (url, file, onProgress) => new Promise((resolve, reject) => {
   const xhr = new XMLHttpRequest();
   xhr.open('PUT', url);
-  xhr.setRequestHeader('Content-Type', 'model/gltf-binary');
+  xhr.setRequestHeader('Content-Type', modelContentType(file.name));
   xhr.upload.onprogress = (event) => {
     if (event.lengthComputable) onProgress(Math.round((event.loaded / event.total) * 100));
   };
@@ -45,9 +52,10 @@ export class ModelUploadService {
   }
 
   async upload(file: File, onProgress: (percent: number) => void): Promise<ModelSummaryDto> {
-    if (!file.name.toLowerCase().endsWith('.glb')) throw new Error('Chỉ hỗ trợ file .glb.');
+    const contentType = modelContentType(file.name);
+    if (file.size === 0) throw new Error('Tệp đã chọn rỗng. Hãy chọn tệp có dữ liệu.');
     const fileHash = await this.hashFile(file);
-    const request = { fileName: file.name, fileSize: file.size, fileHash, contentType: 'model/gltf-binary' };
+    const request = { fileName: file.name, fileSize: file.size, fileHash, contentType };
     const presigned = await this.api.requestUploadUrl(request);
     await this.uploadBinary(presigned.uploadUrl, file, onProgress);
     return this.api.confirmUpload(presigned.modelId, { fileSize: file.size, fileHash });

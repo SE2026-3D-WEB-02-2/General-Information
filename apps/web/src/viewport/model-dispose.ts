@@ -1,4 +1,4 @@
-import type { BufferGeometry, Material, Object3D, Texture } from 'three';
+import type { BufferGeometry, InstancedMesh, Material, Object3D, Skeleton, SkinnedMesh, Texture } from 'three';
 
 /** Decoded image that keeps memory until closed (ImageBitmap, also VideoFrame). */
 interface ClosableImage {
@@ -14,8 +14,8 @@ function closableImageOf(texture: Texture): ClosableImage | null {
 }
 
 /**
- * Issue #15 requirement 3: frees the memory of a model (geometry, material, texture and the
- * ImageBitmap behind a texture), each exactly once even when meshes or textures share them,
+ * Issue #15 requirement 3: frees the memory of a model (geometry, material, texture, the
+ * ImageBitmap behind a texture, per-instance buffers and bone textures), each exactly once even when meshes or textures share them,
  * and detaches the model from its parent. In browsers GLTFLoader decodes textures to
  * ImageBitmap, which texture.dispose() leaves open; only close() frees it.
  */
@@ -23,12 +23,17 @@ export function disposeModel(root: Object3D): { geometries: number; materials: n
   const geometries = new Set<BufferGeometry>();
   const materials = new Set<Material>();
   const textures = new Set<Texture>();
+  const instancedMeshes = new Set<InstancedMesh>();
+  const skeletons = new Set<Skeleton>();
 
   root.traverse((object) => {
     const mesh = object as Object3D & { geometry?: BufferGeometry; material?: Material | Material[] };
     if (mesh.geometry) geometries.add(mesh.geometry);
     const list = Array.isArray(mesh.material) ? mesh.material : mesh.material ? [mesh.material] : [];
     for (const material of list) materials.add(material);
+    // Not part of geometry or material: the instance matrix/colour buffers and the skeleton's bone texture.
+    if ((object as InstancedMesh).isInstancedMesh) instancedMeshes.add(object as InstancedMesh);
+    if ((object as SkinnedMesh).isSkinnedMesh) skeletons.add((object as SkinnedMesh).skeleton);
   });
   for (const material of materials) {
     for (const value of Object.values(material)) {
@@ -46,6 +51,8 @@ export function disposeModel(root: Object3D): { geometries: number; materials: n
   for (const material of materials) material.dispose();
   for (const texture of textures) texture.dispose();
   for (const image of imageBitmaps) image.close();
+  for (const mesh of instancedMeshes) mesh.dispose();
+  for (const skeleton of skeletons) skeleton?.dispose();
   root.removeFromParent();
   return { geometries: geometries.size, materials: materials.size, textures: textures.size, imageBitmaps: imageBitmaps.size };
 }
