@@ -149,6 +149,25 @@ describe('[B7] Dragging a pin on the canvas goes through evaluateAnnotationMutat
     assert.deepEqual(calls, ['up']);
   });
 
+  it('B7-17 touch: a second finger neither moves nor ends the drag of the first one', () => {
+    const element = new EventTarget();
+    const win = new EventTarget();
+    const calls: string[] = [];
+    attachDragPointerListeners(element, win, {
+      onMove: () => calls.push('move'),
+      onUp: () => calls.push('up'),
+      onCancel: () => calls.push('cancel'),
+    }, 1);
+    const from = (type: string, pointerId: number) => Object.assign(new Event(type), { pointerId });
+    element.dispatchEvent(from('pointermove', 2));
+    win.dispatchEvent(from('pointerup', 2));
+    element.dispatchEvent(from('pointercancel', 2));
+    assert.deepEqual(calls, [], 'the other finger is ignored');
+    element.dispatchEvent(from('pointermove', 1));
+    win.dispatchEvent(from('pointerup', 1));
+    assert.deepEqual(calls, ['move', 'up']);
+  });
+
   it('B7-15 a realtime update that moves the pin and locks it (RESOLVED) mid-drag shows the new server position right away', () => {
     const session = new PinDragSession(pin('OPEN'));
     session.move({ position: [2, 0, 0], normal: [0, 1, 0] }, DRAG_PX);
