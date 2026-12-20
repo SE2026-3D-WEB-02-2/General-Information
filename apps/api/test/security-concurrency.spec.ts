@@ -9,7 +9,11 @@ import { SpriterApiApplication } from '../src/http/app-router.ts';
 import { InMemoryAnnotationRepository } from '../src/modules/annotations/adapters/in-memory.repository.ts';
 import { MAX_KNOWN_VERSIONS_KEYS } from '../src/modules/annotations/adapters/socket-realtime.gateway.ts';
 import { AnnotationService } from '../src/modules/annotations/domain/annotation.service.ts';
-import type { AnnotationRepositoryPort } from '../src/modules/annotations/domain/ports.ts';
+import {
+  type AnnotationRepositoryPort,
+  ImportPersistenceValidationError,
+  ImportVersionGuardError,
+} from '../src/modules/annotations/domain/ports.ts';
 import { AnnotationController } from '../src/modules/annotations/http/annotation.controller.ts';
 import { InMemoryUserRepository } from '../src/modules/auth/adapters/in-memory-user.repository.ts';
 import {
@@ -767,12 +771,10 @@ describe('@spriter/api — Security, Concurrency & Hardening Suite (P0-4, P0-5, 
       assert.equal(peerEvents[1].annotation.id, 'ann-brand-new-import');
     }
 
-    // 7. Version-guard error from bulkReplaceOrInsert maps cleanly to 409 CONCURRENCY_CONFLICT (not 500)
+    // 7. Typed ImportVersionGuardError from bulkReplaceOrInsert maps cleanly to 409 CONCURRENCY_CONFLICT (not 500)
     const origBulk = app.annotationRepo.bulkReplaceOrInsert.bind(app.annotationRepo);
     app.annotationRepo.bulkReplaceOrInsert = async () => {
-      throw new Error(
-        'Import aborted: annotation "ann-lead-open" belongs to another model or was modified concurrently (version guard).',
-      );
+      throw new ImportVersionGuardError('ann-lead-open', 'opaque conflict signal');
     };
     try {
       const conflictImport = await app.handleRequest({
@@ -786,6 +788,34 @@ describe('@spriter/api — Security, Concurrency & Hardening Suite (P0-4, P0-5, 
       });
       assert.equal(conflictImport.statusCode, 409);
       assert.equal((conflictImport.body as any).errorCode, 'CONCURRENCY_CONFLICT');
+    } finally {
+      app.annotationRepo.bulkReplaceOrInsert = origBulk;
+    }
+
+    // 8. Typed ImportPersistenceValidationError maps cleanly to 422 IMPORT_VALIDATION_FAILED
+    app.annotationRepo.bulkReplaceOrInsert = async () => {
+      throw new ImportPersistenceValidationError([
+        {
+          index: 0,
+          annotationId: 'ann-lead-open',
+          reasonCode: 'INVALID_SCHEMA',
+          message: 'Persistence constraint check failed.',
+        },
+      ]);
+    };
+    try {
+      const persistenceValidationRes = await app.handleRequest({
+        method: 'POST',
+        path: '/api/v1/models/model-gltf-01/import',
+        headers: { authorization: leadBearer },
+        body: {
+          mode: 'STRICT',
+          payload: baseExport([makeAnn('ann-lead-open', 'user-lead-nekover2')]),
+        },
+      });
+      assert.equal(persistenceValidationRes.statusCode, 422);
+      assert.equal((persistenceValidationRes.body as any).errorCode, 'IMPORT_VALIDATION_FAILED');
+      assert.equal((persistenceValidationRes.body as any).itemErrors[0].annotationId, 'ann-lead-open');
     } finally {
       app.annotationRepo.bulkReplaceOrInsert = origBulk;
     }
@@ -1039,5 +1069,307 @@ describe('@spriter/api — Security, Concurrency & Hardening Suite (P0-4, P0-5, 
     );
     const existingModel = await modelSvc.getModelById('model-gltf-01');
     assert.equal(existingModel.status, 'OK');
+  });
+
+  it('10. [Review Polish] Prevents comment author spoofing on /import for REVIEWER while preserving existing comments and PROJECT_LEAD fidelity', async () => {
+    const app = new SpriterApiApplication();
+    const hieuLogin = await app.handleRequest({
+      method: 'POST',
+      path: '/api/v1/auth/login',
+      body: { email: 'hieu@spriter.local', password: 'SpriterUI#2026' },
+    });
+    const hieuBearer = `Bearer ${(hieuLogin.body as any).accessToken}`;
+    const hieuUser = (hieuLogin.body as any).user;
+
+    const leadLogin = await app.handleRequest({
+      method: 'POST',
+      path: '/api/v1/auth/login',
+      body: { email: 'lead@spriter.local', password: 'SpriterLead#2026' },
+    });
+    const leadBearer = `Bearer ${(leadLogin.body as any).accessToken}`;
+
+    const modelHash = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+
+    // Seed an existing Hieu-authored annotation that already has a comment from Tech Lead
+    app.annotationRepo.seedRecord({
+      id: 'ann-hieu-own',
+      model_id: 'model-gltf-01',
+      author_id: hieuUser.id,
+      author_name: hieuUser.name,
+      status: 'OPEN',
+      version: 1,
+      position: [1, 0, 0],
+      normal: [0, 1, 0],
+      camera_state: { position: [2, 2, 2], target: [1, 0, 0] },
+      comments: [
+        {
+          id: 'cmt-existing-lead',
+          annotationId: 'ann-hieu-own',
+          authorId: 'user-lead-nekover2',
+          authorName: 'Nekover2 (Tech Lead)',
+          content: 'Original lead comment that must stay immutable.',
+          createdAt: '2026-12-20T00:00:00.000Z',
+        },
+      ],
+      updated_at: '2026-12-20T00:00:00.000Z',
+    });
+
+    const wrapExport = (annotations: ExportFileV1['annotations']): ExportFileV1 => ({
+      schemaVersion: '1.0',
+      exportedAt: '2026-12-20T01:00:00.000Z',
+      modelMeta: { name: 'turbine_housing_v1.glb', fileHash: modelHash },
+      annotations,
+    });
+
+    // Case A: REVIEWER imports a NEW annotation with a forged comment claiming to be from Tech Lead
+    const reviewerNewRes = await app.handleRequest({
+      method: 'POST',
+      path: '/api/v1/models/model-gltf-01/import',
+      headers: { authorization: hieuBearer },
+      body: {
+        mode: 'STRICT',
+        payload: wrapExport([
+          {
+            id: 'ann-reviewer-new-cmt',
+            modelId: 'model-gltf-01',
+            authorId: 'user-lead-nekover2',
+            authorName: 'Spoofed Lead',
+            status: 'OPEN',
+            version: 1,
+            position: [0, 1, 0],
+            normal: [0, 1, 0],
+            cameraState: { position: [2, 2, 2], target: [0, 1, 0] },
+            comments: [
+              {
+                id: 'cmt-spoofed-new',
+                authorId: 'user-lead-nekover2',
+                authorName: 'Spoofed Lead Name',
+                content: 'Fake approval signed by Tech Lead.',
+                createdAt: '2026-12-20T01:00:00.000Z',
+              },
+            ],
+            updatedAt: '2026-12-20T01:00:00.000Z',
+          },
+        ]),
+      },
+    });
+    assert.equal(reviewerNewRes.statusCode, 201);
+    const createdAnn = (reviewerNewRes.body as any).annotations[0];
+    assert.equal(createdAnn.comments[0].authorId, hieuUser.id);
+    assert.equal(createdAnn.comments[0].authorName, hieuUser.name);
+
+    // Case B: REVIEWER updates own existing annotation: existing comment stays immutable, new comment binds to actor
+    const reviewerUpdateRes = await app.handleRequest({
+      method: 'POST',
+      path: '/api/v1/models/model-gltf-01/import',
+      headers: { authorization: hieuBearer },
+      body: {
+        mode: 'STRICT',
+        payload: wrapExport([
+          {
+            id: 'ann-hieu-own',
+            modelId: 'model-gltf-01',
+            authorId: hieuUser.id,
+            status: 'IN_PROGRESS',
+            version: 1,
+            position: [1, 0, 0],
+            normal: [0, 1, 0],
+            cameraState: { position: [2, 2, 2], target: [1, 0, 0] },
+            comments: [
+              {
+                id: 'cmt-existing-lead',
+                authorId: 'user-spoofed-someone-else',
+                authorName: 'Tampered Name',
+                content: 'Tampered content attempt.',
+                createdAt: '2026-12-20T02:00:00.000Z',
+              },
+              {
+                id: 'cmt-added-by-reviewer',
+                authorId: 'user-3d-huy',
+                authorName: 'Spoofed Huy',
+                content: 'Newly added comment claiming to be Huy.',
+                createdAt: '2026-12-20T02:05:00.000Z',
+              },
+            ],
+            updatedAt: '2026-12-20T02:05:00.000Z',
+          },
+        ]),
+      },
+    });
+    assert.equal(reviewerUpdateRes.statusCode, 201);
+    const updatedAnn = (reviewerUpdateRes.body as any).annotations[0];
+    // Existing comment must be preserved immutably from storage
+    assert.equal(updatedAnn.comments[0].id, 'cmt-existing-lead');
+    assert.equal(updatedAnn.comments[0].authorId, 'user-lead-nekover2');
+    assert.equal(updatedAnn.comments[0].authorName, 'Nekover2 (Tech Lead)');
+    assert.equal(updatedAnn.comments[0].content, 'Original lead comment that must stay immutable.');
+    // Newly added comment must be bound to actor (Hieu)
+    assert.equal(updatedAnn.comments[1].id, 'cmt-added-by-reviewer');
+    assert.equal(updatedAnn.comments[1].authorId, hieuUser.id);
+    assert.equal(updatedAnn.comments[1].authorName, hieuUser.name);
+
+    // Case C: REVIEWER calling service directly with actorName=undefined strips spoofed authorName completely
+    const directServiceRes = await app.annotationService.importModelAnnotations(
+      'model-gltf-01',
+      hieuUser.id,
+      {
+        mode: 'STRICT',
+        payload: wrapExport([
+          {
+            id: 'ann-reviewer-no-name',
+            modelId: 'model-gltf-01',
+            authorId: 'user-lead-nekover2',
+            authorName: 'Spoofed Lead',
+            status: 'OPEN',
+            version: 1,
+            position: [0, 2, 0],
+            normal: [0, 1, 0],
+            cameraState: { position: [2, 2, 2], target: [0, 2, 0] },
+            comments: [
+              {
+                id: 'cmt-no-actor-name',
+                authorId: 'user-lead-nekover2',
+                authorName: 'Spoofed Lead Name',
+                content: 'Should not retain spoofed authorName when actorName is undefined.',
+                createdAt: '2026-12-20T03:00:00.000Z',
+              },
+            ],
+            updatedAt: '2026-12-20T03:00:00.000Z',
+          },
+        ]),
+      },
+      'REVIEWER',
+      undefined,
+    );
+    assert.equal(directServiceRes.status, 'OK');
+    if (directServiceRes.status === 'OK') {
+      const cmt = directServiceRes.annotations[0]!.comments[0]!;
+      assert.equal(cmt.authorId, hieuUser.id);
+      assert.equal(cmt.authorName, undefined);
+      assert.equal('authorName' in cmt, false);
+    }
+
+    // Case D: PROJECT_LEAD preserves imported comment authors for backup/restore fidelity
+    const leadRestoreRes = await app.handleRequest({
+      method: 'POST',
+      path: '/api/v1/models/model-gltf-01/import',
+      headers: { authorization: leadBearer },
+      body: {
+        mode: 'STRICT',
+        payload: wrapExport([
+          {
+            id: 'ann-lead-restore',
+            modelId: 'model-gltf-01',
+            authorId: 'user-3d-huy',
+            authorName: 'Hoàng Đức Huy (3D Viewport)',
+            status: 'OPEN',
+            version: 1,
+            position: [0, 3, 0],
+            normal: [0, 1, 0],
+            cameraState: { position: [2, 3, 2], target: [0, 3, 0] },
+            comments: [
+              {
+                id: 'cmt-restored-huy',
+                authorId: 'user-3d-huy',
+                authorName: 'Hoàng Đức Huy (3D Viewport)',
+                content: 'Restored comment preserving original author.',
+                createdAt: '2026-12-20T01:00:00.000Z',
+              },
+            ],
+            updatedAt: '2026-12-20T01:00:00.000Z',
+          },
+        ]),
+      },
+    });
+    assert.equal(leadRestoreRes.statusCode, 201);
+    const restoredAnn = (leadRestoreRes.body as any).annotations[0];
+    assert.equal(restoredAnn.comments[0].authorId, 'user-3d-huy');
+    assert.equal(restoredAnn.comments[0].authorName, 'Hoàng Đức Huy (3D Viewport)');
+  });
+
+  it('11. [Review Polish] getRoomJoinSync uses batch findByIds (1 call) instead of N findById calls', async () => {
+    const baseRepo = new InMemoryAnnotationRepository();
+    for (let i = 1; i <= 5; i++) {
+      baseRepo.seedRecord({
+        id: `batch-pin-${i}`,
+        model_id: 'model-gltf-01',
+        author_id: 'user-lead-nekover2',
+        status: 'OPEN',
+        version: 2,
+        position: [i, 0, 0],
+        normal: [0, 1, 0],
+        camera_state: { position: [0, 2, 5], target: [i, 0, 0] },
+        comments: [],
+        updated_at: '2026-12-20T00:00:00.000Z',
+      });
+    }
+
+    let findByIdCalls = 0;
+    let findByIdsCalls = 0;
+    let receivedBatchIds: readonly string[] = [];
+
+    const spyRepo: AnnotationRepositoryPort = {
+      findModelById: (m) => baseRepo.findModelById(m),
+      findById: async (id) => {
+        findByIdCalls++;
+        return baseRepo.findById(id);
+      },
+      findByIds: async (ids) => {
+        findByIdsCalls++;
+        receivedBatchIds = [...ids];
+        // Return in reversed order to verify service restores deterministic order by missedIds
+        const rows = await baseRepo.findByIds(ids);
+        return rows.reverse();
+      },
+      listByModel: (m, opts) => baseRepo.listByModel(m, opts),
+      listVersionIndex: (m) => baseRepo.listVersionIndex(m),
+      insert: (r, a) => baseRepo.insert(r, a),
+      updateIfVersion: (id, v, r, a) => baseRepo.updateIfVersion(id, v, r, a),
+      deleteById: (id, a) => baseRepo.deleteById(id, a),
+      bulkReplaceOrInsert: (m, recs, audits) => baseRepo.bulkReplaceOrInsert(m, recs, audits),
+      appendAuditLog: (a) => baseRepo.appendAuditLog(a),
+      getAuditLogs: () => baseRepo.getAuditLogs(),
+      purgeExpiredAuditLogs: (now) => baseRepo.purgeExpiredAuditLogs(now),
+    };
+
+    const service = new AnnotationService(spyRepo);
+    const syncOutcome = await service.getRoomJoinSync('model-gltf-01', {
+      'batch-pin-1': 1,
+      'batch-pin-2': 2, // up to date -> should not be fetched
+      'batch-pin-3': 1,
+      'batch-pin-deleted': 1,
+    });
+
+    assert.equal(syncOutcome.status, 'OK');
+    if (syncOutcome.status === 'OK') {
+      assert.equal(findByIdsCalls, 1, 'Expected a single batch findByIds call');
+      assert.equal(findByIdCalls, 0, 'Expected zero individual findById calls when findByIds exists');
+      assert.deepEqual(receivedBatchIds, [
+        'batch-pin-1',
+        'batch-pin-3',
+        'batch-pin-4',
+        'batch-pin-5',
+      ]);
+      assert.deepEqual(
+        syncOutcome.missedAnnotations?.map((a) => a.id),
+        ['batch-pin-1', 'batch-pin-3', 'batch-pin-4', 'batch-pin-5'],
+        'Expected deterministic ordering preserved by missedIds',
+      );
+      assert.deepEqual(syncOutcome.deletedAnnotationIds, ['batch-pin-deleted']);
+    }
+
+    // Fallback check when custom repository omits optional findByIds
+    const { findByIds: _omitted, ...legacyRepo } = spyRepo;
+    findByIdCalls = 0;
+    const fallbackService = new AnnotationService(legacyRepo);
+    const fallbackOutcome = await fallbackService.getRoomJoinSync('model-gltf-01', {
+      'batch-pin-1': 1,
+      'batch-pin-2': 2,
+      'batch-pin-3': 2,
+      'batch-pin-4': 2,
+      'batch-pin-5': 2,
+    });
+    assert.equal(fallbackOutcome.status, 'OK');
+    assert.equal(findByIdCalls, 1);
   });
 });

@@ -27,7 +27,11 @@ npm run github:dry-run
 
 Mở địa chỉ Vite in ra terminal, mặc định `http://localhost:5173/`. Bản demo dùng `FakeViewportBridge` và `FakeWorkspaceApi`: bấm **Thêm annotation** rồi **Mô phỏng chọn bề mặt** để thử luồng đặt pin.
 
-Để thử HTTP adapter, đặt `VITE_DATA_MODE=live`, `VITE_API_BASE_URL=http://localhost:4000` và `VITE_MODEL_ID=model-gltf-01` trong `apps/web/.env.local`, rồi chạy `npm run dev:api` và `npm run dev:web`. Backend hiện mặc định dùng kho dữ liệu trong bộ nhớ; Socket.io server và object storage thật cần được nối ở tầng backend trước khi thử realtime/upload end-to-end.
+Để thử chế độ live với HTTP + Socket.io, đặt `VITE_DATA_MODE=live`, `VITE_API_BASE_URL=http://localhost:4000` và `VITE_MODEL_ID=model-gltf-01` trong `apps/web/.env.local`, rồi chạy `npm run dev:api` và `npm run dev:web`.
+
+> **Lưu ý Bảo mật & Hợp đồng API:**
+> - Các endpoint vận hành `/metrics`, `/api/v1/metrics` và `POST /api/v1/internal/audit-logs/purge` yêu cầu Bearer JWT của `PROJECT_LEAD` hoặc header `x-internal-token` khớp `INTERNAL_ADMIN_TOKEN` (`REVIEWER` nhận `403 FORBIDDEN_OPERATION`).
+> - `POST /api/v1/models/upload-url` trả `400 VALIDATION_FAILED` khi tên file/đuôi file (`.glb`/`.gltf`), `fileSize` (`1..500 MiB`), hoặc `fileHash` (SHA-256 hex) không hợp lệ.
 
 ---
 

@@ -65,7 +65,15 @@ export interface AnnotationDomainSnapshot {
 | `/api/v1/annotations/:id/comments` | `POST` | `CreateCommentRequestDto { content }` | `201 Created`: `AnnotationDomainSnapshot` (tự động tăng `version = version + 1`) | Authenticated (trừ khi `ARCHIVED`) |
 | `/api/v1/annotations/:id` | `PATCH` | `PatchAnnotationRequestDto { expectedVersion, status?, position?, normal?, cameraState? }` | `200 OK`: `AnnotationDomainSnapshot` (`version = expectedVersion + 1`) | Authenticated (`ARCHIVED` chỉ dành cho Author hoặc `PROJECT_LEAD`) |
 | `/api/v1/models/:modelId/export` | `GET` | — | `200 OK`: `ExportFileV1` | Authenticated |
-| `/api/v1/models/:modelId/import` | `POST` | `ImportAnnotationsRequestDto { mode?: 'STRICT' \| 'FORCE_HASH_MISMATCH', payload: ExportFileV1 }` | `201 Created`: `ImportAnnotationsResponseDto { importedCount, annotations }` | Authenticated |
+| `/api/v1/models/:modelId/import` | `POST` | `ImportAnnotationsRequestDto { mode?: 'STRICT' \| 'FORCE_HASH_MISMATCH', payload: ExportFileV1 }` | `201 Created`: `ImportAnnotationsResponseDto { importedCount, annotations }` | Authenticated (`REVIEWER` chỉ được ghi đè pin do mình tạo và mọi comment mới được gắn `authorId`/`authorName` của actor; `PROJECT_LEAD` được phép khôi phục nguyên bản) |
+| `/api/v1/models/upload-url` | `POST` | `RequestModelUploadUrlDto { fileName, fileSize, fileHash, contentType? }` | `201 Created`: `PresignedUploadResponseDto` | Authenticated (`400 VALIDATION_FAILED` nếu tên/đuôi file không phải `.glb`/`.gltf`, `fileSize <= 0` hoặc `> 500 MiB`, hoặc `fileHash` không phải SHA-256 64 ký tự hex) |
+| `/api/v1/models/:modelId/confirm` | `POST` | `ConfirmModelUploadDto { fileSize, fileHash }` | `200 OK`: `ModelSummaryDto` (`status = 'READY'`) | Chủ sở hữu upload hoặc `PROJECT_LEAD` (`403 FORBIDDEN_OPERATION` nếu không có quyền) |
+| `/metrics`, `/api/v1/metrics` | `GET` | — | `200 OK`: `OperationalTelemetryDto` | **`PROJECT_LEAD`** (Bearer JWT) hoặc header `x-internal-token` khớp `INTERNAL_ADMIN_TOKEN` (`401 UNAUTHORIZED` / `403 FORBIDDEN_OPERATION`) |
+| `/api/v1/internal/audit-logs/purge` | `POST` | — | `200 OK`: `{ purgedCount, retentionDays, executedAt }` | **`PROJECT_LEAD`** (Bearer JWT) hoặc header `x-internal-token` khớp `INTERNAL_ADMIN_TOKEN` (`401 UNAUTHORIZED` / `403 FORBIDDEN_OPERATION`) |
+
+> **Lưu ý đồng bộ Hợp đồng (Stream A $\leftrightarrow$ Stream C):**
+> - `/metrics`, `/api/v1/metrics` và `POST /api/v1/internal/audit-logs/purge` yêu cầu tài khoản `PROJECT_LEAD` (Bearer JWT) hoặc header `x-internal-token` khớp biến môi trường `INTERNAL_ADMIN_TOKEN` (`REVIEWER` nhận `403 FORBIDDEN_OPERATION`).
+> - `POST /api/v1/models/upload-url` trả `400 VALIDATION_FAILED` khi tên file/đuôi file không hợp lệ, `fileSize` không hợp lệ (`<= 0` hoặc `> 500 MiB`), hoặc `fileHash` không hợp lệ.
 
 ### Định dạng Lỗi Thống nhất (`ApiErrorEnvelope`)
 Mọi phản hồi lỗi (`400`, `401`, `403`, `404`, `409`, `422`) đều tuân theo cấu trúc `ApiErrorEnvelope` trong `packages/shared/src/contracts/api-contracts.ts`:

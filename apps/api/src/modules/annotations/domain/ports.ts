@@ -3,6 +3,7 @@ import {
   type AnnotationStatus,
   type CameraState,
   type CommentSummary,
+  type ImportItemError,
   type ServerRealtimeEvent,
   type Vec3,
 } from '@spriter/shared';
@@ -10,6 +11,32 @@ import {
 export type { AnnotationStatus };
 
 export const OPERATIONAL_LOG_TTL_DAYS = 7;
+
+export class ImportVersionGuardError extends Error {
+  public readonly annotationId: string;
+
+  constructor(annotationId: string, message?: string) {
+    super(
+      message ??
+        `Import aborted: annotation "${annotationId}" belongs to another model or was modified concurrently.`,
+    );
+    this.name = 'ImportVersionGuardError';
+    this.annotationId = annotationId;
+  }
+}
+
+export class ImportPersistenceValidationError extends Error {
+  public readonly itemErrors: ImportItemError[];
+
+  constructor(itemErrors: ImportItemError[], message?: string) {
+    super(
+      message ??
+        `Import aborted: ${itemErrors.length} annotation(s) failed persistence validation.`,
+    );
+    this.name = 'ImportPersistenceValidationError';
+    this.itemErrors = itemErrors;
+  }
+}
 
 export interface OperationalAuditLogEntry {
   eventId: string;
@@ -62,6 +89,10 @@ export interface RealtimePublisherPort {
 export interface AnnotationRepositoryPort {
   findModelById(modelId: string): Promise<ModelMetadataRecord | undefined>;
   findById(id: string): Promise<InternalDbAnnotationRecord | undefined>;
+  /**
+   * Optional batch lookup used by realtime `room:join` catch-up sync to avoid N+1 queries.
+   */
+  findByIds?(ids: readonly string[]): Promise<InternalDbAnnotationRecord[]>;
   listByModel(
     modelId: string,
     options: { status?: AnnotationStatus; cursor?: string; limit: number; updatedAfter?: string },

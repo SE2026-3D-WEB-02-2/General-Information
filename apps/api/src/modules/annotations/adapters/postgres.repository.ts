@@ -1,6 +1,7 @@
 import {
   type AnnotationRepositoryPort,
   type AnnotationStatus,
+  ImportVersionGuardError,
   type InternalDbAnnotationRecord,
   type ModelMetadataRecord,
   type OperationalAuditLogEntry,
@@ -85,6 +86,48 @@ export class PostgresAnnotationRepository implements AnnotationRepositoryPort {
       [id],
     );
     return res.rows[0];
+  }
+
+  public async findByIds(ids: readonly string[]): Promise<InternalDbAnnotationRecord[]> {
+    if (ids.length === 0) {
+      return [];
+    }
+    const res = await this.db.query<InternalDbAnnotationRecord>(
+      `SELECT
+         a.id,
+         a.model_id,
+         a.author_id,
+         u.name AS author_name,
+         a.status,
+         a.version,
+         a.position,
+         a.normal,
+         a.camera_state,
+         a.mesh_name,
+         a.created_at,
+         a.updated_at,
+         COALESCE(
+           (
+             SELECT json_agg(
+               json_build_object(
+                 'id', c.id,
+                 'annotationId', c.annotation_id,
+                 'authorId', c.author_id,
+                 'content', c.content,
+                 'createdAt', c.created_at
+               ) ORDER BY c.created_at ASC
+             )
+             FROM comments c
+             WHERE c.annotation_id = a.id
+           ),
+           '[]'::json
+         ) AS comments
+       FROM annotations a
+       LEFT JOIN users u ON u.id = a.author_id
+       WHERE a.id = ANY($1::uuid[])`,
+      [Array.from(ids)],
+    );
+    return res.rows;
   }
 
   public async listByModel(
@@ -293,7 +336,8 @@ export class PostgresAnnotationRepository implements AnnotationRepositoryPort {
           ],
         );
         if (upsertRes.rowCount !== 1) {
-          throw new Error(
+          throw new ImportVersionGuardError(
+            r.id,
             `Import aborted: annotation "${r.id}" belongs to another model or was modified concurrently (version guard).`,
           );
         }

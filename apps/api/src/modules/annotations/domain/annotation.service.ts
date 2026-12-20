@@ -25,6 +25,8 @@ import {
 import {
   type AnnotationRepositoryPort,
   type ClockPort,
+  ImportPersistenceValidationError,
+  ImportVersionGuardError,
   type InternalDbAnnotationRecord,
   OPERATIONAL_LOG_TTL_DAYS,
   type OperationalAuditLogEntry,
@@ -660,10 +662,28 @@ export class AnnotationService {
     }
 
     const missedAnnotations: AnnotationDomainSnapshot[] = [];
-    for (const missedId of missedIds) {
-      const record = await this.repo.findById(missedId);
-      if (record && record.model_id === modelId) {
-        missedAnnotations.push(this.toDomainSnapshot(record));
+    if (missedIds.length > 0) {
+      if (typeof this.repo.findByIds === 'function') {
+        const fetched = await this.repo.findByIds(missedIds);
+        const byId = new Map<string, InternalDbAnnotationRecord>();
+        for (const record of fetched) {
+          if (record.model_id === modelId) {
+            byId.set(record.id, record);
+          }
+        }
+        for (const missedId of missedIds) {
+          const record = byId.get(missedId);
+          if (record) {
+            missedAnnotations.push(this.toDomainSnapshot(record));
+          }
+        }
+      } else {
+        for (const missedId of missedIds) {
+          const record = await this.repo.findById(missedId);
+          if (record && record.model_id === modelId) {
+            missedAnnotations.push(this.toDomainSnapshot(record));
+          }
+        }
       }
     }
 
@@ -807,6 +827,29 @@ export class AnnotationService {
           ? item.authorName
           : (actorName ?? undefined);
 
+      let resolvedComments: CommentSummary[];
+      if (actorRole === 'PROJECT_LEAD') {
+        resolvedComments = (item.comments ?? []).map((c) => ({ ...c }));
+      } else {
+        const existingCommentsById = new Map(
+          (existing?.comments ?? []).map((c) => [c.id, c] as const),
+        );
+        resolvedComments = (item.comments ?? []).map((c) => {
+          const stored = existingCommentsById.get(c.id);
+          if (stored) {
+            return { ...stored };
+          }
+          return {
+            id: c.id,
+            ...(c.annotationId ? { annotationId: item.id } : {}),
+            authorId: actorId,
+            ...(actorName ? { authorName: actorName } : {}),
+            content: c.content,
+            createdAt: c.createdAt,
+          };
+        });
+      }
+
       records.push({
         id: item.id,
         model_id: modelId,
@@ -821,7 +864,7 @@ export class AnnotationService {
           target: [...item.cameraState.target] as Vec3,
         },
         mesh_name: item.meshName,
-        comments: (item.comments ?? []).map((c) => ({ ...c })),
+        comments: resolvedComments,
         created_at: item.createdAt ?? nowIso,
         updated_at: nowIso,
       });
@@ -835,12 +878,17 @@ export class AnnotationService {
     try {
       await this.repo.bulkReplaceOrInsert(modelId, records, audits);
     } catch (error) {
-      const message = error instanceof Error ? error.message : '';
-      if (message.includes('version guard') || message.includes('modified concurrently')) {
+      if (error instanceof ImportVersionGuardError) {
         return {
           status: 'CONCURRENCY_CONFLICT',
           message:
             'Import aborted because one or more annotations were modified concurrently. Reload and retry.',
+        };
+      }
+      if (error instanceof ImportPersistenceValidationError) {
+        return {
+          status: 'VALIDATION_FAILED',
+          itemErrors: error.itemErrors,
         };
       }
       throw error;

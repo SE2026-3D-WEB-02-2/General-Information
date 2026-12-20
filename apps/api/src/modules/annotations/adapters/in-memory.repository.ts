@@ -2,6 +2,7 @@ import {
   type AnnotationStatus,
   type OperationalAuditLogEntry,
   type AnnotationRepositoryPort,
+  ImportVersionGuardError,
   type InternalDbAnnotationRecord,
   type ModelMetadataRecord,
 } from '../domain/ports.ts';
@@ -34,6 +35,17 @@ export class InMemoryAnnotationRepository implements AnnotationRepositoryPort {
 
   public async findById(id: string): Promise<InternalDbAnnotationRecord | undefined> {
     return this.dbStore.get(id);
+  }
+
+  public async findByIds(ids: readonly string[]): Promise<InternalDbAnnotationRecord[]> {
+    const results: InternalDbAnnotationRecord[] = [];
+    for (const id of ids) {
+      const record = this.dbStore.get(id);
+      if (record) {
+        results.push(record);
+      }
+    }
+    return results;
   }
 
   public async listByModel(
@@ -122,7 +134,8 @@ export class InMemoryAnnotationRepository implements AnnotationRepositoryPort {
     for (const r of records) {
       const current = this.dbStore.get(r.id);
       if (current && (current.model_id !== r.model_id || current.version >= r.version)) {
-        throw new Error(
+        throw new ImportVersionGuardError(
+          r.id,
           `Import aborted: annotation "${r.id}" belongs to another model or was modified concurrently (version guard).`,
         );
       }
