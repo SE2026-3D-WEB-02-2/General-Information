@@ -1,6 +1,6 @@
 import { Canvas, type ThreeEvent, useFrame, useThree } from '@react-three/fiber';
 import CameraControls from 'camera-controls';
-import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react';
 import {
   Box3,
   DynamicDrawUsage,
@@ -43,13 +43,19 @@ export interface ModelViewportProps {
   modelUrl: string;
   /** Called when the presigned URL answered 403 (URL_EXPIRED), so the host can fetch a fresh one. */
   onRequestNewUrl?: () => void;
-  /** Short user-facing messages (a pick that could not be placed, a locked pin). */
+  /** Short user-facing messages (a pick that could not be placed, a locked pin). Without it they are shown in the viewport. */
   onNotice?: (message: string) => void;
   /**
    * [B7] Called after a pin was dragged to an allowed new place. The host saves it (PATCH with
    * expectedVersion); the pin moves when the store applies the server snapshot. Without it a move is not saved.
+   * It may resolve to a message for the user (e.g. a 409/422 from the server), see savePinMove.
    */
-  onPinMoveRequested?: (move: PinMoveRequest) => void;
+  onPinMoveRequested?: (move: PinMoveRequest) => void | Promise<string | null | void>;
+  /**
+   * [B7] Called when a pin is pressed to start a drag. The host records the pin's current version so
+   * the save is based on it (createPinMoveSaver): a concurrent save by someone else then ends in 409.
+   */
+  onPinDragStart?: (annotationId: string) => void;
   /** Test/dev hook to replace fetch. */
   fetchImpl?: typeof fetch;
   className?: string;
@@ -59,11 +65,18 @@ export interface ModelViewportProps {
  * 3D viewport (Stream B). Glue only: every rule and number lives in a tested module
  * (model-load-state, surface-pick, camera-framing, camera-focus, pin-instances, occlusion-scheduler).
  */
-export function ModelViewport({ bridge, modelUrl, onRequestNewUrl, onNotice, onPinMoveRequested, fetchImpl, className }: ModelViewportProps) {
+export function ModelViewport({ bridge, modelUrl, onRequestNewUrl, onNotice, onPinMoveRequested, onPinDragStart, fetchImpl, className }: ModelViewportProps) {
   const [load, dispatch] = useReducer(modelLoadReducer, initialModelLoadState);
   const [model, setModel] = useState<Group | null>(null);
   const holder = useMemo(() => new ModelHolder(), []);
   const loadCounter = useRef(0);
+  const [ownNotice, setOwnNotice] = useState('');
+  const notify = useCallback((message: string) => (onNotice ? onNotice(message) : setOwnNotice(message)), [onNotice]);
+  useEffect(() => {
+    if (!ownNotice) return;
+    const timer = setTimeout(() => setOwnNotice(''), NOTICE_MS);
+    return () => clearTimeout(timer);
+  }, [ownNotice]);
 
   // [B5] Load the model when the URL changes. A load that is aborted (new URL, unmount) disposes
   // what it loaded; a loaded scene that never reached the screen is disposed in the cleanup.
@@ -94,7 +107,7 @@ export function ModelViewport({ bridge, modelUrl, onRequestNewUrl, onNotice, onP
         <color attach="background" args={['#1d1f24']} />
         <hemisphereLight args={['#ffffff', '#444444', 2.2]} />
         <directionalLight position={[5, 10, 7]} intensity={1.6} />
-        {model ? <ViewportScene model={model} bridge={bridge} onNotice={onNotice} onPinMoveRequested={onPinMoveRequested} /> : null}
+        {model ? <ViewportScene model={model} bridge={bridge} onNotice={notify} onPinMoveRequested={onPinMoveRequested} onPinDragStart={onPinDragStart} /> : null}
       </Canvas>
       {load.status === 'LOADING' ? (
         <div role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={load.progressPercent} style={overlayStyle}>
@@ -112,9 +125,16 @@ export function ModelViewport({ bridge, modelUrl, onRequestNewUrl, onNotice, onP
           ) : null}
         </div>
       ) : null}
+      {ownNotice ? (
+        <div role="status" style={{ ...overlayStyle, bottom: 'auto', top: 12 }}>
+          {ownNotice}
+        </div>
+      ) : null}
     </div>
   );
 }
+
+const NOTICE_MS = 4000;
 
 const overlayStyle: React.CSSProperties = {
   position: 'absolute',
@@ -132,9 +152,10 @@ interface SceneProps {
   bridge: ThreeViewportBridge;
   onNotice?: (message: string) => void;
   onPinMoveRequested?: (move: PinMoveRequest) => void;
+  onPinDragStart?: (annotationId: string) => void;
 }
 
-function ViewportScene({ model, bridge, onNotice, onPinMoveRequested }: SceneProps) {
+function ViewportScene({ model, bridge, onNotice, onPinMoveRequested, onPinDragStart }: SceneProps) {
   const camera = useThree((s) => s.camera) as PerspectiveCamera;
   const gl = useThree((s) => s.gl);
   const size = useThree((s) => s.size);
@@ -202,6 +223,7 @@ function ViewportScene({ model, bridge, onNotice, onPinMoveRequested }: ScenePro
         controls={controls}
         onNotice={onNotice}
         onPinMoveRequested={onPinMoveRequested}
+        onPinDragStart={onPinDragStart}
       />
     </>
   );
@@ -216,6 +238,7 @@ interface PinLayerProps {
   controls: CameraControls;
   onNotice?: (message: string) => void;
   onPinMoveRequested?: (move: PinMoveRequest) => void;
+  onPinDragStart?: (annotationId: string) => void;
 }
 
 interface DragState {
@@ -230,7 +253,7 @@ interface DragState {
 }
 
 /** [B3][B7][B8] All pins in one InstancedMesh (one draw call), drawn on top of the model, faded when occluded, draggable. */
-function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNotice, onPinMoveRequested }: PinLayerProps) {
+function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNotice, onPinMoveRequested, onPinDragStart }: PinLayerProps) {
   const camera = useThree((s) => s.camera);
   const gl = useThree((s) => s.gl);
   const raycaster = useThree((s) => s.raycaster);
@@ -311,8 +334,11 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
       setDrag(null);
       const message = describeDragEnd(end, Boolean(onPinMoveRequested));
       if (message) onNotice?.(message);
-      if (end.outcome === 'MOVED') {
-        onPinMoveRequested?.({ annotationId: drag.session.annotationId, position: end.position, normal: end.normal });
+      if (end.outcome === 'MOVED' && onPinMoveRequested) {
+        const saved = onPinMoveRequested({ annotationId: drag.session.annotationId, position: end.position, normal: end.normal });
+        void Promise.resolve(saved).then((reply: string | null | void) => {
+          if (typeof reply === 'string') onNotice?.(reply);
+        });
       }
     };
     const onCancel = () => {
@@ -367,6 +393,7 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
           if (!pin || e.button !== 0 || placementMode || drag) return;
           e.stopPropagation();
           controls.enabled = false;
+          onPinDragStart?.(pin.id); // the save will be based on the version the drag starts from
           setDrag({ index, session: new PinDragSession(pin), preview: pin, downX: e.nativeEvent.clientX, downY: e.nativeEvent.clientY, pointerId: e.nativeEvent.pointerId });
         }}
       />
