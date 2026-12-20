@@ -38,7 +38,7 @@ export class HttpAnnotationApi implements WorkspaceApiPort {
 
   constructor(
     baseUrl = 'http://localhost:4000',
-    fetchImpl: typeof fetch = fetch,
+    fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis),
   ) {
     this.baseUrl = baseUrl;
     this.fetchImpl = fetchImpl;

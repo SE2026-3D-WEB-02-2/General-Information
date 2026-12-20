@@ -47,3 +47,29 @@ export function formatDate(value: string | undefined): string {
   if (!value) return '—';
   return new Intl.DateTimeFormat('vi-VN', { day: '2-digit', month: '2-digit', year: 'numeric' }).format(new Date(value));
 }
+
+export function workspaceShortcut(
+  event: Pick<KeyboardEvent, 'key' | 'defaultPrevented' | 'isComposing' | 'altKey' | 'ctrlKey' | 'metaKey'>,
+  editing: boolean,
+): 'place' | 'cancel' | 'next' | 'previous' | undefined {
+  if (editing || event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+  switch (event.key.toLowerCase()) {
+    case 'n': return 'place';
+    case 'escape': return 'cancel';
+    case 'arrowdown':
+    case 'j': return 'next';
+    case 'arrowup':
+    case 'k': return 'previous';
+    default: return;
+  }
+}
+
+export function annotationListMessage(
+  loading: boolean, error: string, total: number, visible: number,
+): { kind: 'loading' | 'error' | 'empty'; text: string } | null {
+  if (loading) return { kind: 'loading', text: 'Đang tải danh sách pin…' };
+  if (error) return { kind: 'error', text: `Không thể tải danh sách pin. ${error}` };
+  if (total === 0) return { kind: 'empty', text: 'Mô hình này chưa có pin.' };
+  if (visible === 0) return { kind: 'empty', text: 'Không có pin phù hợp với bộ lọc hoặc từ khóa.' };
+  return null;
+}
