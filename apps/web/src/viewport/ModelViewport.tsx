@@ -258,6 +258,8 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
   const gl = useThree((s) => s.gl);
   const raycaster = useThree((s) => s.raycaster);
   const [drag, setDrag] = useState<DragState | null>(null);
+  /** The current press was cancelled (Escape): the click the browser sends on release must not select the pin. */
+  const pressCancelled = useRef(false);
   const meshRef = useRef<InstancedMesh>(null);
   const layout = useMemo(() => new PinInstanceLayout(), []);
   const scheduler = useMemo(() => new OcclusionScheduler(OCCLUSION_CHECKS_PER_FRAME), []);
@@ -342,8 +344,9 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
       }
     };
     const onCancel = () => {
-      // pointercancel (touch scroll, focus loss...): drop the preview, restore cursor and camera, save nothing.
+      // pointercancel (touch scroll, focus loss...) or Escape: drop the preview, restore cursor and camera, save nothing.
       drag.session.cancel();
+      pressCancelled.current = true;
       element.style.cursor = '';
       controls.enabled = true;
       setDrag(null);
@@ -384,10 +387,12 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
           // [B3] A click on a pin selects it and does not fall through to the surface behind it.
           if (e.delta > CLICK_MOVE_TOLERANCE_PX) return;
           e.stopPropagation();
+          if (pressCancelled.current) return;
           const id = e.instanceId === undefined ? undefined : layout.idAt(e.instanceId);
           if (id) bridge.emitPinClick(id);
         }}
         onPointerDown={(e) => {
+          pressCancelled.current = false;
           const index = e.instanceId ?? -1;
           const pin = pins[index];
           if (!pin || e.button !== 0 || placementMode || drag) return;

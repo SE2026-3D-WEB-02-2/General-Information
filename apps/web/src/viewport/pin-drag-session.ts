@@ -88,7 +88,7 @@ export class PinDragSession {
     return this.step(this.current);
   }
 
-  /** pointercancel: the drag is dropped, the preview snaps back and nothing can be proposed any more. */
+  /** pointercancel or Escape: the drag is dropped, the preview snaps back and nothing can be proposed any more. */
   public cancel(): PinDragEnd {
     this.cancelled = true;
     this.current = { position: [...this.anchor.position], normal: [...this.anchor.normal] };
