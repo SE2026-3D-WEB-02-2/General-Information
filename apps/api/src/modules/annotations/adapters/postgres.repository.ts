@@ -2,6 +2,7 @@ import {
   ADR_001_CONFLICT_RATE_THRESHOLD,
   type CameraState,
   type CommentSummary,
+  type ImportItemError,
   type OperationalTelemetryDto,
   type Vec3,
 } from '@spriter/shared';
@@ -11,6 +12,7 @@ import {
   OPERATIONAL_LOG_TTL_DAYS,
   type AnnotationRepositoryPort,
   type AnnotationStatus,
+  ImportPersistenceValidationError,
   ImportVersionGuardError,
   type InternalDbAnnotationRecord,
   type ModelMetadataRecord,
@@ -238,45 +240,25 @@ export class PostgresAnnotationRepository implements AnnotationRepositoryPort {
   }
 
   public async findByIds(ids: readonly string[]): Promise<InternalDbAnnotationRecord[]> {
-    if (ids.length === 0) {
+    const validIds = Array.from(new Set(ids.filter((id) => isValidUuid(id))));
+    if (validIds.length === 0) {
       return [];
     }
-    const res = await this.db.query<InternalDbAnnotationRecord>(
-      `SELECT
-         a.id,
-         a.model_id,
-         a.author_id,
-         u.name AS author_name,
-         a.status,
-         a.version,
-         a.position,
-         a.normal,
-         a.camera_state,
-         a.mesh_name,
-         a.created_at,
-         a.updated_at,
-         COALESCE(
-           (
-             SELECT json_agg(
-               json_build_object(
-                 'id', c.id,
-                 'annotationId', c.annotation_id,
-                 'authorId', c.author_id,
-                 'content', c.content,
-                 'createdAt', c.created_at
-               ) ORDER BY c.created_at ASC
-             )
-             FROM comments c
-             WHERE c.annotation_id = a.id
-           ),
-           '[]'::json
-         ) AS comments
-       FROM annotations a
-       LEFT JOIN users u ON u.id = a.author_id
-       WHERE a.id = ANY($1::uuid[])`,
-      [Array.from(ids)],
-    );
-    return res.rows;
+    try {
+      const res = await this.db.query<RawPgAnnotationRow>(
+        `SELECT ${ANNOTATION_SELECT_COLUMNS}
+         FROM annotations a
+         LEFT JOIN users u ON u.id = a.author_id
+         WHERE a.id = ANY($1::uuid[])`,
+        [validIds],
+      );
+      return res.rows.map(mapAnnotationRow);
+    } catch (err) {
+      if (isPgErrorCode(err, '22P02')) {
+        return [];
+      }
+      throw err;
+    }
   }
 
   public async listByModel(
@@ -479,62 +461,197 @@ export class PostgresAnnotationRepository implements AnnotationRepositoryPort {
   }
 
   public async bulkReplaceOrInsert(
-    _modelId: string,
+    modelId: string,
     records: InternalDbAnnotationRecord[],
     audits: OperationalAuditLogEntry[],
   ): Promise<void> {
-    await this.db.transaction(async (tx) => {
-      for (const r of records) {
-        // Defense in depth for the service-level checks: never let an import touch another model's
-        // row or move a version backwards (also catches a concurrent PATCH between check and write).
-        const upsertRes = await tx.query(
-          `INSERT INTO annotations (
-             id, model_id, author_id, status, version, position, normal, camera_state, mesh_name, created_at, updated_at
-           ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10, $11)
-           ON CONFLICT (id) DO UPDATE SET
-             status = EXCLUDED.status,
-             version = EXCLUDED.version,
-             position = EXCLUDED.position,
-             normal = EXCLUDED.normal,
-             camera_state = EXCLUDED.camera_state,
-             mesh_name = EXCLUDED.mesh_name,
-             updated_at = EXCLUDED.updated_at
-           WHERE annotations.model_id = EXCLUDED.model_id AND annotations.version < EXCLUDED.version`,
-          [
-            r.id,
-            r.model_id,
-            r.author_id,
-            r.status,
-            r.version,
-            JSON.stringify(r.position),
-            JSON.stringify(r.normal),
-            JSON.stringify(r.camera_state ?? defaultCameraState(r.position)),
-            r.mesh_name ?? null,
-            r.created_at ?? r.updated_at,
-            r.updated_at,
-          ],
-        );
-        if (upsertRes.rowCount !== 1) {
-          throw new ImportVersionGuardError(
-            r.id,
-            `Import aborted: annotation "${r.id}" belongs to another model or was modified concurrently (version guard).`,
-          );
+    // 1. Pre-validate UUID syntax across all records and nested comments before touching PostgreSQL
+    // so legacy non-UUID exports (e.g. `ann-1`, `user-ui-hieu`) return clean 422 itemErrors instead of 500 (22P02).
+    const uuidErrors: ImportItemError[] = [];
+    if (records.length > 0 && !isValidUuid(modelId)) {
+      uuidErrors.push({
+        index: -1,
+        annotationId: '',
+        reasonCode: 'INVALID_UUID',
+        message: `Target modelId "${modelId}" is not a valid UUID.`,
+      });
+    }
+    for (const [index, r] of records.entries()) {
+      if (!isValidUuid(r.id)) {
+        uuidErrors.push({
+          index,
+          annotationId: r.id,
+          reasonCode: 'INVALID_UUID',
+          message: `Annotation id "${r.id}" must be a valid UUID for PostgreSQL persistence.`,
+        });
+      }
+      if (!isValidUuid(r.model_id)) {
+        uuidErrors.push({
+          index,
+          annotationId: r.id,
+          reasonCode: 'INVALID_UUID',
+          message: `Annotation modelId "${r.model_id}" must be a valid UUID for PostgreSQL persistence.`,
+        });
+      }
+      if (!isValidUuid(r.author_id)) {
+        uuidErrors.push({
+          index,
+          annotationId: r.id,
+          reasonCode: 'INVALID_UUID',
+          message: `Annotation authorId "${r.author_id}" must be a valid UUID for PostgreSQL persistence.`,
+        });
+      }
+      for (const c of r.comments) {
+        if (!isValidUuid(c.id)) {
+          uuidErrors.push({
+            index,
+            annotationId: r.id,
+            reasonCode: 'INVALID_UUID',
+            message: `Comment id "${c.id}" must be a valid UUID for PostgreSQL persistence.`,
+          });
         }
-
-        for (const c of r.comments) {
-          await tx.query(
-            `INSERT INTO comments (id, annotation_id, author_id, content, created_at)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (id) DO NOTHING`,
-            [c.id, r.id, c.authorId, c.content, c.createdAt],
-          );
+        if (!isValidUuid(c.authorId)) {
+          uuidErrors.push({
+            index,
+            annotationId: r.id,
+            reasonCode: 'INVALID_UUID',
+            message: `Comment "${c.id}" authorId "${c.authorId}" must be a valid UUID for PostgreSQL persistence.`,
+          });
         }
       }
+    }
+    if (uuidErrors.length > 0) {
+      throw new ImportPersistenceValidationError(uuidErrors);
+    }
 
-      for (const audit of audits) {
-        await this.insertAuditWithTx(tx, audit);
+    let currentIndex = -1;
+    let currentAnnotationId = '';
+
+    try {
+      await this.db.transaction(async (tx) => {
+        // 2. Verify every referenced user UUID exists in ONE batch query so missing author FKs
+        // return clean 422 UNKNOWN_AUTHOR_ID itemErrors (rolling back atomically instead of leaking 23503).
+        if (records.length > 0) {
+          const referencedUserIds = new Set<string>();
+          for (const r of records) {
+            referencedUserIds.add(r.author_id);
+            for (const c of r.comments) {
+              referencedUserIds.add(c.authorId);
+            }
+          }
+          const userIdList = Array.from(referencedUserIds);
+          const usersRes = await tx.query<{ id: string }>(
+            `SELECT id FROM users WHERE id = ANY($1::uuid[])`,
+            [userIdList],
+          );
+          const existingUserIds = new Set(usersRes.rows.map((row) => row.id.toLowerCase()));
+
+          const missingAuthorErrors: ImportItemError[] = [];
+          for (const [index, r] of records.entries()) {
+            if (!existingUserIds.has(r.author_id.toLowerCase())) {
+              missingAuthorErrors.push({
+                index,
+                annotationId: r.id,
+                reasonCode: 'UNKNOWN_AUTHOR_ID',
+                message: `Annotation authorId "${r.author_id}" does not exist in users.`,
+              });
+            }
+            for (const c of r.comments) {
+              if (!existingUserIds.has(c.authorId.toLowerCase())) {
+                missingAuthorErrors.push({
+                  index,
+                  annotationId: r.id,
+                  reasonCode: 'UNKNOWN_AUTHOR_ID',
+                  message: `Comment "${c.id}" authorId "${c.authorId}" does not exist in users.`,
+                });
+              }
+            }
+          }
+          if (missingAuthorErrors.length > 0) {
+            throw new ImportPersistenceValidationError(missingAuthorErrors);
+          }
+        }
+
+        for (const [index, r] of records.entries()) {
+          currentIndex = index;
+          currentAnnotationId = r.id;
+          // Defense in depth for the service-level checks: never let an import touch another model's
+          // row or move a version backwards (also catches a concurrent PATCH between check and write).
+          const upsertRes = await tx.query(
+            `INSERT INTO annotations (
+               id, model_id, author_id, status, version, position, normal, camera_state, mesh_name, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10, $11)
+             ON CONFLICT (id) DO UPDATE SET
+               status = EXCLUDED.status,
+               version = EXCLUDED.version,
+               position = EXCLUDED.position,
+               normal = EXCLUDED.normal,
+               camera_state = EXCLUDED.camera_state,
+               mesh_name = EXCLUDED.mesh_name,
+               updated_at = EXCLUDED.updated_at
+             WHERE annotations.model_id = EXCLUDED.model_id AND annotations.version < EXCLUDED.version`,
+            [
+              r.id,
+              r.model_id,
+              r.author_id,
+              r.status,
+              r.version,
+              JSON.stringify(r.position),
+              JSON.stringify(r.normal),
+              JSON.stringify(r.camera_state ?? defaultCameraState(r.position)),
+              r.mesh_name ?? null,
+              r.created_at ?? r.updated_at,
+              r.updated_at,
+            ],
+          );
+          if (upsertRes.rowCount !== 1) {
+            throw new ImportVersionGuardError(
+              r.id,
+              `Import aborted: annotation "${r.id}" belongs to another model or was modified concurrently (version guard).`,
+            );
+          }
+
+          for (const c of r.comments) {
+            await tx.query(
+              `INSERT INTO comments (id, annotation_id, author_id, content, created_at)
+               VALUES ($1, $2, $3, $4, $5)
+               ON CONFLICT (id) DO NOTHING`,
+              [c.id, r.id, c.authorId, c.content, c.createdAt],
+            );
+          }
+        }
+
+        for (const audit of audits) {
+          await this.insertAuditWithTx(tx, audit);
+        }
+      });
+    } catch (err) {
+      if (err instanceof ImportVersionGuardError || err instanceof ImportPersistenceValidationError) {
+        throw err;
       }
-    });
+      // Defense in depth: catch raw PG 22P02 (invalid UUID syntax) or 23503 (FK violation during race)
+      if (isPgErrorCode(err, '22P02')) {
+        throw new ImportPersistenceValidationError([
+          {
+            index: currentIndex,
+            annotationId: currentAnnotationId,
+            reasonCode: 'INVALID_UUID',
+            message: 'Import payload contains an identifier with invalid UUID syntax.',
+          },
+        ]);
+      }
+      if (isPgErrorCode(err, '23503')) {
+        throw new ImportPersistenceValidationError([
+          {
+            index: currentIndex,
+            annotationId: currentAnnotationId,
+            reasonCode: 'UNKNOWN_AUTHOR_ID',
+            message: 'Import references a user or model foreign key that does not exist.',
+          },
+        ]);
+      }
+      throw err;
+    }
   }
 
   public async appendAuditLog(audit: OperationalAuditLogEntry): Promise<void> {

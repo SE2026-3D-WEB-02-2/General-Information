@@ -11,9 +11,10 @@ export const POSTGRES_SEED_MODEL_ID = '00000000-0000-4000-8000-000000000101';
 
 export const POSTGRES_SEED_MODEL_NAME = 'turbine_housing_v1.glb';
 export const POSTGRES_SEED_MODEL_STORAGE_KEY = `models/${POSTGRES_SEED_MODEL_ID}/${POSTGRES_SEED_MODEL_NAME}`;
-export const POSTGRES_SEED_MODEL_FILE_SIZE = 14_520_832;
+/** Matches actual byte length and SHA-256 digest of `infra/seed/turbine_housing_v1.glb`. */
+export const POSTGRES_SEED_MODEL_FILE_SIZE = 1644;
 export const POSTGRES_SEED_MODEL_FILE_HASH =
-  'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+  '1514b022dc01add5f89571701688d00df16819dec1a5fa39891c86a2eaf2e0f8';
 
 const CANONICAL_UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

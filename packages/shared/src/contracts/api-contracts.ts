@@ -178,7 +178,9 @@ export interface ImportItemError {
     | PolicyReasonCode
     | 'INVALID_SCHEMA'
     | 'ANNOTATION_ID_OWNED_BY_OTHER_MODEL'
-    | 'DUPLICATE_ANNOTATION_ID';
+    | 'DUPLICATE_ANNOTATION_ID'
+    | 'INVALID_UUID'
+    | 'UNKNOWN_AUTHOR_ID';
   message: string;
 }
 

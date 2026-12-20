@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
@@ -7,6 +7,7 @@ import { after, before, describe, it } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import {
   ADR_001_CONFLICT_RATE_THRESHOLD,
+  type ExportFileV1,
   type OperationalTelemetryDto,
 } from '@spriter/shared';
 import {
@@ -24,11 +25,15 @@ import {
   POSTGRES_SEED_HIEU_ID,
   POSTGRES_SEED_HUY_ID,
   POSTGRES_SEED_LEAD_ID,
+  POSTGRES_SEED_MODEL_FILE_HASH,
+  POSTGRES_SEED_MODEL_FILE_SIZE,
   POSTGRES_SEED_MODEL_ID,
 } from '../src/db/seed-constants.ts';
 import { SpriterApiApplication } from '../src/http/app-router.ts';
 import { PostgresAnnotationRepository } from '../src/modules/annotations/adapters/postgres.repository.ts';
 import {
+  ImportPersistenceValidationError,
+  ImportVersionGuardError,
   type InternalDbAnnotationRecord,
   type OperationalAuditLogEntry,
 } from '../src/modules/annotations/domain/ports.ts';
@@ -576,6 +581,22 @@ describe('@spriter/api — PostgreSQL Persistence Unit Suite (Part A: Driver & S
     assert.ok(findSql.includes('LEFT JOIN users cu ON cu.id = c.author_id'));
     assert.ok(findSql.includes("'authorName', cu.name"));
 
+    // 4b-ii. findByIds() filters invalid UUIDs, short-circuits on empty, and queries ANY($1::uuid[]) with user joins
+    executed.length = 0;
+    assert.deepEqual(await repo.findByIds([]), []);
+    assert.deepEqual(await repo.findByIds(['not-a-uuid', 'ann-legacy-1']), []);
+    assert.equal(executed.length, 0, 'non-UUID / empty findByIds must issue 0 queries');
+
+    const batchRows = await repo.findByIds([ann1Id, 'not-a-uuid', ann1Id]);
+    assert.equal(executed.length, 1);
+    assert.ok(executed[0]!.sql.includes('WHERE a.id = ANY($1::uuid[])'));
+    assert.ok(executed[0]!.sql.includes('LEFT JOIN users u ON u.id = a.author_id'));
+    assert.ok(executed[0]!.sql.includes('LEFT JOIN users cu ON cu.id = c.author_id'));
+    assert.deepEqual(executed[0]!.params, [[ann1Id]]);
+    assert.equal(batchRows.length, 1);
+    assert.equal(batchRows[0]?.author_name, 'Hồ Trọng Hiếu (Collab UI)');
+    assert.equal(batchRows[0]?.comments[0]?.authorName, 'Hồ Trọng Hiếu (Collab UI)');
+
     // 4c. listByModel() uses BOTH user joins AND ($4::uuid IS NULL OR a.id > $4::uuid) cursor check
     executed.length = 0;
     const page = await repo.listByModel(modelId, { limit: 1, cursor: ann1Id });
@@ -700,6 +721,18 @@ describe('@spriter/api — PostgreSQL Persistence Unit Suite (Part A: Driver & S
     const onDisk = await readFile(seedGlbPath);
 
     assert.equal(Buffer.compare(generated, onDisk), 0, 'infra/seed/turbine_housing_v1.glb must match generator');
+    assert.equal(
+      Buffer.byteLength(onDisk),
+      POSTGRES_SEED_MODEL_FILE_SIZE,
+      'POSTGRES_SEED_MODEL_FILE_SIZE must match actual infra/seed/turbine_housing_v1.glb byte length',
+    );
+    assert.equal(
+      createHash('sha256').update(onDisk).digest('hex'),
+      POSTGRES_SEED_MODEL_FILE_HASH,
+      'POSTGRES_SEED_MODEL_FILE_HASH must match actual infra/seed/turbine_housing_v1.glb SHA-256 digest',
+    );
+    assert.equal(Buffer.byteLength(generated), POSTGRES_SEED_MODEL_FILE_SIZE);
+    assert.equal(createHash('sha256').update(generated).digest('hex'), POSTGRES_SEED_MODEL_FILE_HASH);
     assert.equal(onDisk.readUInt32LE(0), 0x46546c67, 'GLB magic must be glTF');
     assert.equal(onDisk.readUInt32LE(4), 2, 'GLB version must be 2');
     assert.equal(onDisk.readUInt32LE(8), onDisk.length, 'GLB header length must match byte length');
@@ -916,6 +949,12 @@ describe('@spriter/api — PostgreSQL Persistence Unit Suite (Part A: Driver & S
     });
 
     const executor = new PgSqlExecutor(mock.pool);
+    let executorCloseCalls = 0;
+    const origExecutorClose = executor.close.bind(executor);
+    executor.close = async () => {
+      executorCloseCalls += 1;
+      return origExecutorClose();
+    };
     const started = await startSpriterServerWithStorage(0, {
       executor,
       runMigrations: true,
@@ -968,6 +1007,7 @@ describe('@spriter/api — PostgreSQL Persistence Unit Suite (Part A: Driver & S
     }
 
     assert.equal(mock.getEndCalls(), 1, 'server close() must end pg.Pool exactly once');
+    assert.equal(executorCloseCalls, 1, 'server close() must invoke executor.close() exactly once (no double storage.close)');
 
     // Also verify explicit empty databaseUrl falls back cleanly to in-memory storage mode
     const memStarted = await startSpriterServerWithStorage(0, { databaseUrl: '' });
@@ -977,6 +1017,274 @@ describe('@spriter/api — PostgreSQL Persistence Unit Suite (Part A: Driver & S
     } finally {
       await memStarted.close();
     }
+  });
+
+  it('9. PostgresAnnotationRepository.bulkReplaceOrInsert & HTTP /import reject non-UUID IDs (22P02) and unknown user FKs (23503) with 422 IMPORT_VALIDATION_FAILED', async () => {
+    const leadUser = getDefaultPostgresSeedUsers()[0]!;
+    const unknownUserUuid = '00000000-0000-4000-8000-000000009999';
+    const validAnnUuid = '00000000-0000-4000-8000-000000004401';
+    const validCmtUuid = '00000000-0000-4000-8000-000000004402';
+    let forcePgErrorOnInsert: Error | null = null;
+    const executedSql: string[] = [];
+
+    const mock = createFakePool(async (sql, params) => {
+      const normalized = normalizeSql(sql);
+      executedSql.push(normalized);
+
+      if (normalized.startsWith('SELECT id, name, file_hash FROM models')) {
+        if (params?.[0] === POSTGRES_SEED_MODEL_ID) {
+          return {
+            rows: [
+              {
+                id: POSTGRES_SEED_MODEL_ID,
+                name: 'turbine_housing_v1.glb',
+                file_hash: POSTGRES_SEED_MODEL_FILE_HASH,
+              },
+            ],
+            rowCount: 1,
+          };
+        }
+        return { rows: [], rowCount: 0 };
+      }
+
+      if (normalized.startsWith('SELECT id, email, name, avatar_url, role, password_hash, created_at FROM users WHERE LOWER(email)')) {
+        if (params?.[0] === leadUser.email) {
+          return {
+            rows: [
+              {
+                id: leadUser.id,
+                email: leadUser.email,
+                name: leadUser.name,
+                avatar_url: null,
+                role: leadUser.role,
+                password_hash: leadUser.password_hash,
+                created_at: new Date(leadUser.created_at),
+              },
+            ],
+            rowCount: 1,
+          };
+        }
+        return { rows: [], rowCount: 0 };
+      }
+
+      if (normalized.startsWith('SELECT id, email, name, avatar_url, role, password_hash, created_at FROM users WHERE id')) {
+        if (params?.[0] === leadUser.id) {
+          return {
+            rows: [
+              {
+                id: leadUser.id,
+                email: leadUser.email,
+                name: leadUser.name,
+                avatar_url: null,
+                role: leadUser.role,
+                password_hash: leadUser.password_hash,
+                created_at: new Date(leadUser.created_at),
+              },
+            ],
+            rowCount: 1,
+          };
+        }
+        return { rows: [], rowCount: 0 };
+      }
+
+      if (normalized.startsWith('SELECT a.id, a.model_id')) {
+        return { rows: [], rowCount: 0 };
+      }
+
+      if (normalized.startsWith('SELECT id FROM users WHERE id = ANY($1::uuid[])')) {
+        const requested = (params?.[0] as string[]) ?? [];
+        const existing = requested.filter((id) => id.toLowerCase() === leadUser.id.toLowerCase());
+        return { rows: existing.map((id) => ({ id })), rowCount: existing.length };
+      }
+
+      if (normalized.startsWith('INSERT INTO annotations') && forcePgErrorOnInsert) {
+        const err = forcePgErrorOnInsert;
+        forcePgErrorOnInsert = null;
+        throw err;
+      }
+
+      return { rows: [], rowCount: 1 };
+    });
+
+    const executor = new PgSqlExecutor(mock.pool);
+    const storage = await createPostgresStorage({
+      executor,
+      runMigrations: false,
+      seedDefaults: false,
+    });
+
+    const app = new SpriterApiApplication({
+      annotationRepo: storage.annotationRepo,
+      userRepo: storage.userRepo,
+      modelRepo: storage.modelRepo,
+    });
+
+    const loginRes = await app.handleRequest({
+      method: 'POST',
+      path: '/api/v1/auth/login',
+      body: { email: leadUser.email, password: 'SpriterLead#2026' },
+    });
+    assert.equal(loginRes.statusCode, 200);
+    const leadBearer = `Bearer ${(loginRes.body as { accessToken: string }).accessToken}`;
+
+    const makeExportPayload = (annotations: ExportFileV1['annotations']): ExportFileV1 => ({
+      schemaVersion: '1.0',
+      exportedAt: '2026-12-20T04:00:00.000Z',
+      modelMeta: {
+        name: 'turbine_housing_v1.glb',
+        fileHash: POSTGRES_SEED_MODEL_FILE_HASH,
+      },
+      annotations,
+    });
+
+    // 9a. Legacy in-memory non-UUID IDs (`ann-1`, `user-ui-hieu`, `cmt-1`) -> 422 IMPORT_VALIDATION_FAILED (INVALID_UUID) without touching transaction
+    executedSql.length = 0;
+    const legacyImportRes = await app.handleRequest({
+      method: 'POST',
+      path: `/api/v1/models/${POSTGRES_SEED_MODEL_ID}/import`,
+      headers: { authorization: leadBearer },
+      body: {
+        mode: 'STRICT',
+        payload: makeExportPayload([
+          {
+            id: 'ann-1',
+            modelId: POSTGRES_SEED_MODEL_ID,
+            authorId: 'user-ui-hieu',
+            status: 'OPEN',
+            version: 1,
+            position: [0, 1, 0],
+            normal: [0, 1, 0],
+            cameraState: { position: [2, 2, 2], target: [0, 1, 0] },
+            comments: [
+              {
+                id: 'cmt-1',
+                authorId: 'user-ui-hieu',
+                content: 'Legacy in-memory comment id.',
+                createdAt: '2026-12-20T04:00:00.000Z',
+              },
+            ],
+            updatedAt: '2026-12-20T04:00:00.000Z',
+          },
+        ]),
+      },
+    });
+    assert.equal(legacyImportRes.statusCode, 422);
+    assert.equal((legacyImportRes.body as any).errorCode, 'IMPORT_VALIDATION_FAILED');
+    const legacyErrors = (legacyImportRes.body as any).itemErrors as Array<{
+      index: number;
+      annotationId: string;
+      reasonCode: string;
+    }>;
+    assert.ok(legacyErrors.length >= 4);
+    assert.ok(legacyErrors.every((e) => e.reasonCode === 'INVALID_UUID' && e.annotationId === 'ann-1'));
+    assert.equal(
+      executedSql.some((s) => s === 'BEGIN'),
+      false,
+      'UUID pre-validation must abort before opening a DB transaction',
+    );
+
+    // 9b. Valid UUIDs referencing a non-existent user UUID -> 422 IMPORT_VALIDATION_FAILED (UNKNOWN_AUTHOR_ID) + ROLLBACK + 0 INSERTs
+    executedSql.length = 0;
+    const unknownAuthorRes = await app.handleRequest({
+      method: 'POST',
+      path: `/api/v1/models/${POSTGRES_SEED_MODEL_ID}/import`,
+      headers: { authorization: leadBearer },
+      body: {
+        mode: 'STRICT',
+        payload: makeExportPayload([
+          {
+            id: validAnnUuid,
+            modelId: POSTGRES_SEED_MODEL_ID,
+            authorId: unknownUserUuid,
+            status: 'OPEN',
+            version: 1,
+            position: [0, 1, 0],
+            normal: [0, 1, 0],
+            cameraState: { position: [2, 2, 2], target: [0, 1, 0] },
+            comments: [
+              {
+                id: validCmtUuid,
+                authorId: unknownUserUuid,
+                content: 'Comment from unknown author UUID.',
+                createdAt: '2026-12-20T04:00:00.000Z',
+              },
+            ],
+            updatedAt: '2026-12-20T04:00:00.000Z',
+          },
+        ]),
+      },
+    });
+    assert.equal(unknownAuthorRes.statusCode, 422);
+    assert.equal((unknownAuthorRes.body as any).errorCode, 'IMPORT_VALIDATION_FAILED');
+    const fkErrors = (unknownAuthorRes.body as any).itemErrors as Array<{
+      index: number;
+      annotationId: string;
+      reasonCode: string;
+    }>;
+    assert.equal(fkErrors.length, 2);
+    assert.ok(fkErrors.every((e) => e.reasonCode === 'UNKNOWN_AUTHOR_ID' && e.annotationId === validAnnUuid));
+    assert.ok(executedSql.includes('ROLLBACK'), 'missing user FK must roll back transaction');
+    assert.equal(
+      executedSql.some((s) => s.startsWith('INSERT INTO annotations')),
+      false,
+      'must not attempt INSERT INTO annotations when author check fails',
+    );
+
+    // 9c. Defense-in-depth catch: concurrent PG 23503 or 22P02 during INSERT wraps cleanly into ImportPersistenceValidationError -> 422
+    forcePgErrorOnInsert = makePgError('23503', 'insert or update on table "annotations" violates foreign key constraint');
+    const raceFkRes = await app.handleRequest({
+      method: 'POST',
+      path: `/api/v1/models/${POSTGRES_SEED_MODEL_ID}/import`,
+      headers: { authorization: leadBearer },
+      body: {
+        mode: 'STRICT',
+        payload: makeExportPayload([
+          {
+            id: validAnnUuid,
+            modelId: POSTGRES_SEED_MODEL_ID,
+            authorId: leadUser.id,
+            status: 'OPEN',
+            version: 1,
+            position: [0, 1, 0],
+            normal: [0, 1, 0],
+            cameraState: { position: [2, 2, 2], target: [0, 1, 0] },
+            comments: [],
+            updatedAt: '2026-12-20T04:00:00.000Z',
+          },
+        ]),
+      },
+    });
+    assert.equal(raceFkRes.statusCode, 422);
+    assert.equal((raceFkRes.body as any).errorCode, 'IMPORT_VALIDATION_FAILED');
+    assert.equal((raceFkRes.body as any).itemErrors[0].reasonCode, 'UNKNOWN_AUTHOR_ID');
+
+    forcePgErrorOnInsert = makePgError('22P02', 'invalid input syntax for type uuid');
+    await assert.rejects(
+      () =>
+        storage.annotationRepo.bulkReplaceOrInsert(
+          POSTGRES_SEED_MODEL_ID,
+          [
+            {
+              id: validAnnUuid,
+              model_id: POSTGRES_SEED_MODEL_ID,
+              author_id: leadUser.id,
+              status: 'OPEN',
+              version: 1,
+              position: [0, 1, 0],
+              normal: [0, 1, 0],
+              camera_state: { position: [2, 2, 2], target: [0, 1, 0] },
+              comments: [],
+              updated_at: '2026-12-20T04:00:00.000Z',
+            },
+          ],
+          [],
+        ),
+      (err: unknown) =>
+        err instanceof ImportPersistenceValidationError &&
+        err.itemErrors[0]?.reasonCode === 'INVALID_UUID',
+    );
+
+    await storage.close();
   });
 });
 
@@ -1307,6 +1615,17 @@ describe(
       assert.equal(await storage.annotationRepo.findById('not-a-uuid'), undefined);
       assert.equal(await storage.annotationRepo.findModelById('not-a-uuid'), undefined);
       assert.deepEqual(await storage.annotationRepo.listVersionIndex('not-a-uuid'), []);
+      assert.deepEqual(await storage.annotationRepo.findByIds(['not-a-uuid']), []);
+      const liveBatch = await storage.annotationRepo.findByIds([
+        hotspotId,
+        extraIds[0]!,
+        'not-a-uuid',
+      ]);
+      assert.equal(liveBatch.length, 2);
+      const liveBatchHotspot = liveBatch.find((r) => r.id === hotspotId);
+      assert.equal(liveBatchHotspot?.author_name, 'Hồ Trọng Hiếu (Collab UI)');
+      assert.equal(liveBatchHotspot?.comments[0]?.authorName, 'Hồ Trọng Hiếu (Collab UI)');
+      assert.equal(liveBatchHotspot?.comments[1]?.authorName, 'Hoàng Đức Huy (3D Viewport)');
       assert.deepEqual(await storage.annotationRepo.listByModel('not-a-uuid', { limit: 10 }), {
         rows: [],
         nextCursor: null,
@@ -1317,7 +1636,7 @@ describe(
         { rows: [], nextCursor: null, totalCount: 0 },
       );
 
-      // 3d. bulkReplaceOrInsert version guard + cross-model guard + rollback
+      // 3d. bulkReplaceOrInsert version guard + cross-model guard + UUID/FK guards + rollback
       const rolledBackSiblingId = randomUUID();
       await assert.rejects(
         () =>
@@ -1344,12 +1663,64 @@ describe(
             ],
             [],
           ),
-        /version guard/,
+        (err: unknown) => err instanceof ImportVersionGuardError && /version guard/.test(err.message),
       );
       assert.equal(
         await storage.annotationRepo.findById(rolledBackSiblingId),
         undefined,
         'failed bulkReplaceOrInsert must roll back entire transaction',
+      );
+
+      // Legacy non-UUID IDs & unknown author UUIDs throw ImportPersistenceValidationError (never raw 22P02/23503)
+      await assert.rejects(
+        () =>
+          storage.annotationRepo.bulkReplaceOrInsert(
+            modelId,
+            [
+              {
+                id: 'ann-1',
+                model_id: modelId,
+                author_id: 'user-ui-hieu',
+                status: 'OPEN',
+                version: 1,
+                position: [0, 0, 0],
+                normal: [0, 1, 0],
+                camera_state: { position: [0, 1, 3], target: [0, 0, 0] },
+                comments: [],
+                updated_at: '2026-12-20T02:03:00.000Z',
+              },
+            ],
+            [],
+          ),
+        (err: unknown) =>
+          err instanceof ImportPersistenceValidationError &&
+          err.itemErrors.every((e) => e.reasonCode === 'INVALID_UUID'),
+      );
+
+      const unknownAuthorLiveId = randomUUID();
+      await assert.rejects(
+        () =>
+          storage.annotationRepo.bulkReplaceOrInsert(
+            modelId,
+            [
+              {
+                id: randomUUID(),
+                model_id: modelId,
+                author_id: unknownAuthorLiveId,
+                status: 'OPEN',
+                version: 1,
+                position: [0, 0, 0],
+                normal: [0, 1, 0],
+                camera_state: { position: [0, 1, 3], target: [0, 0, 0] },
+                comments: [],
+                updated_at: '2026-12-20T02:03:00.000Z',
+              },
+            ],
+            [],
+          ),
+        (err: unknown) =>
+          err instanceof ImportPersistenceValidationError &&
+          err.itemErrors[0]?.reasonCode === 'UNKNOWN_AUTHOR_ID',
       );
 
       // Cross-model hijack attempt also rejected
@@ -1367,7 +1738,7 @@ describe(
             ],
             [],
           ),
-        /version guard/,
+        (err: unknown) => err instanceof ImportVersionGuardError && /version guard/.test(err.message),
       );
 
       // Valid forward bulkReplaceOrInsert succeeds
@@ -1471,6 +1842,83 @@ describe(
       const metricsBody = metricsRes.body as OperationalTelemetryDto;
       assert.equal(metricsBody.windowDays, 7);
       assert.equal(typeof metricsBody.conflictRatePercent, 'number');
+
+      // Live HTTP POST /import with legacy non-UUID IDs & unknown user UUID -> 422 (never 500)
+      const leadLoginRes = await app.handleRequest({
+        method: 'POST',
+        path: '/api/v1/auth/login',
+        body: { email: 'lead@spriter.local', password: 'SpriterLead#2026' },
+      });
+      assert.equal(leadLoginRes.statusCode, 200);
+      const leadBearer = `Bearer ${(leadLoginRes.body as { accessToken: string }).accessToken}`;
+
+      const liveInvalidUuidImport = await app.handleRequest({
+        method: 'POST',
+        path: `/api/v1/models/${POSTGRES_SEED_MODEL_ID}/import`,
+        headers: { authorization: leadBearer },
+        body: {
+          mode: 'STRICT',
+          payload: {
+            schemaVersion: '1.0',
+            exportedAt: '2026-12-20T04:00:00.000Z',
+            modelMeta: {
+              name: 'turbine_housing_v1.glb',
+              fileHash: POSTGRES_SEED_MODEL_FILE_HASH,
+            },
+            annotations: [
+              {
+                id: 'ann-1',
+                modelId: POSTGRES_SEED_MODEL_ID,
+                authorId: 'user-ui-hieu',
+                status: 'OPEN',
+                version: 1,
+                position: [0, 1, 0],
+                normal: [0, 1, 0],
+                cameraState: { position: [2, 2, 2], target: [0, 1, 0] },
+                comments: [],
+                updatedAt: '2026-12-20T04:00:00.000Z',
+              },
+            ],
+          },
+        },
+      });
+      assert.equal(liveInvalidUuidImport.statusCode, 422);
+      assert.equal((liveInvalidUuidImport.body as any).errorCode, 'IMPORT_VALIDATION_FAILED');
+      assert.equal((liveInvalidUuidImport.body as any).itemErrors[0].reasonCode, 'INVALID_UUID');
+
+      const liveUnknownAuthorImport = await app.handleRequest({
+        method: 'POST',
+        path: `/api/v1/models/${POSTGRES_SEED_MODEL_ID}/import`,
+        headers: { authorization: leadBearer },
+        body: {
+          mode: 'STRICT',
+          payload: {
+            schemaVersion: '1.0',
+            exportedAt: '2026-12-20T04:00:00.000Z',
+            modelMeta: {
+              name: 'turbine_housing_v1.glb',
+              fileHash: POSTGRES_SEED_MODEL_FILE_HASH,
+            },
+            annotations: [
+              {
+                id: randomUUID(),
+                modelId: POSTGRES_SEED_MODEL_ID,
+                authorId: randomUUID(),
+                status: 'OPEN',
+                version: 1,
+                position: [0, 1, 0],
+                normal: [0, 1, 0],
+                cameraState: { position: [2, 2, 2], target: [0, 1, 0] },
+                comments: [],
+                updatedAt: '2026-12-20T04:00:00.000Z',
+              },
+            ],
+          },
+        },
+      });
+      assert.equal(liveUnknownAuthorImport.statusCode, 422);
+      assert.equal((liveUnknownAuthorImport.body as any).errorCode, 'IMPORT_VALIDATION_FAILED');
+      assert.equal((liveUnknownAuthorImport.body as any).itemErrors[0].reasonCode, 'UNKNOWN_AUTHOR_ID');
     });
   },
 );

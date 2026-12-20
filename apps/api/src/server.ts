@@ -377,10 +377,8 @@ export async function startSpriterServerWithStorage(
 
   const close = async (): Promise<void> => {
     removeSignalHandlers();
+    // `started.close()` awaits `app.close()`, which invokes `onClose -> storage.close()` exactly once.
     await started.close();
-    if (storage) {
-      await storage.close();
-    }
   };
 
   if (options?.registerSignalHandlers) {
