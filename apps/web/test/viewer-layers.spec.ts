@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import { describe, it } from 'node:test';
 
 const read = (path: string) => fs.readFileSync(new URL(path, import.meta.url), 'utf8');
-const css = read('../src/features/annotations/collaboration.css');
+const css = read('../src/features/annotations/collaboration.css').replace(/\/\*[\s\S]*?\*\//g, '');
 const workspace = read('../src/features/annotations/CollaborationWorkspace.tsx');
 const modelViewport = read('../src/viewport/ModelViewport.tsx');
 

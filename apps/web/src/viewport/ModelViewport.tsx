@@ -128,7 +128,7 @@ export function ModelViewport({ bridge, modelUrl, onRequestNewUrl, onNotice, onP
         </div>
       ) : null}
       {ownNotice ? (
-        <div role="status" style={{ ...overlayStyle, bottom: 'auto', top: 12 }}>
+        <div role="status" style={{ ...overlayStyle, bottom: 'auto', top: 'var(--viewport-inset-top, 12px)' }}>
           {ownNotice}
         </div>
       ) : null}
@@ -141,7 +141,8 @@ const NOTICE_MS = 4000;
 const overlayStyle: React.CSSProperties = {
   position: 'absolute',
   left: 12,
-  bottom: 12,
+  // The host sets these when it draws its own bars over the top and bottom of the viewport.
+  bottom: 'var(--viewport-inset-bottom, 12px)',
   padding: '6px 10px',
   borderRadius: 6,
   background: 'rgba(0,0,0,0.65)',
