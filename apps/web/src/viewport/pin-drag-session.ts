@@ -1,5 +1,5 @@
 import type { PolicyReasonCode, Vec3 } from '@spriter/shared';
-import type { ViewportPinMarker } from './bridge.ts';
+import type { CameraState, ViewportPinMarker } from './bridge.ts';
 import { type PinDragDecision, evaluatePinDrag } from './pin-drag-guard.ts';
 import { CLICK_MOVE_TOLERANCE_PX } from './surface-pick.ts';
 
@@ -15,6 +15,8 @@ export interface PinMoveRequest {
   annotationId: string;
   position: Vec3;
   normal: Vec3;
+  /** Model-local view the pin was dropped from; saved too, so selecting the pin does not fly back to a view that hides it. */
+  cameraState?: CameraState;
 }
 
 function sameVec(a: Vec3, b: Vec3): boolean {

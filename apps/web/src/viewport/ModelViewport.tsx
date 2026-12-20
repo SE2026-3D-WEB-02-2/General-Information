@@ -33,7 +33,7 @@ import { PinInstanceLayout } from './pin-instances.ts';
 import { createPinMaterial, PIN_OPACITY_ATTRIBUTE } from './pin-material.ts';
 import { pinMarkerSize, pinSurfaceOffset } from './pin-presentation.ts';
 import { retainDisposable } from './retain-disposable.ts';
-import { CLICK_MOVE_TOLERANCE_PX, cameraStateToWorld, placementPickFromClick, surfacePickFromIntersection } from './surface-pick.ts';
+import { CLICK_MOVE_TOLERANCE_PX, cameraStateToModel, cameraStateToWorld, placementPickFromClick, surfacePickFromIntersection } from './surface-pick.ts';
 import { boundsFromObject, prepareModelForRaycast } from './three-model.ts';
 import type { ThreeViewportBridge } from './ThreeViewportBridge.ts';
 
@@ -350,7 +350,13 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
       const message = describeDragEnd(end, Boolean(onPinMoveRequested));
       if (message) onNotice?.(message);
       if (end.outcome === 'MOVED' && onPinMoveRequested) {
-        const saved = onPinMoveRequested({ annotationId: drag.session.annotationId, position: end.position, normal: end.normal });
+        const view = { position: camera.position.toArray(), target: controls.getTarget(new Vector3()).toArray() };
+        const saved = onPinMoveRequested({
+          annotationId: drag.session.annotationId,
+          position: end.position,
+          normal: end.normal,
+          cameraState: cameraStateToModel(view, model),
+        });
         void Promise.resolve(saved).then((reply: string | null | void) => {
           if (typeof reply === 'string') onNotice?.(reply);
         });
