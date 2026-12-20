@@ -33,6 +33,7 @@ export class ApiClientError extends Error {
 
 export class HttpAnnotationApi implements WorkspaceApiPort {
   private token: string | null = null;
+  private sessionRequests = new AbortController();
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
 
@@ -45,15 +46,21 @@ export class HttpAnnotationApi implements WorkspaceApiPort {
   }
 
   setAccessToken(token: string | null): void {
+    if (token === this.token) return;
+    this.sessionRequests.abort();
+    this.sessionRequests = new AbortController();
     this.token = token;
   }
 
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const { signal } = this.sessionRequests;
     const headers = new Headers(init.headers);
     if (init.body !== undefined) headers.set('Content-Type', 'application/json');
     if (this.token) headers.set('Authorization', `Bearer ${this.token}`);
-    const response = await this.fetchImpl(`${this.baseUrl}${path}`, { ...init, headers });
+    const response = await this.fetchImpl(`${this.baseUrl}${path}`, { ...init, headers, signal });
+    signal.throwIfAborted();
     const body: unknown = await response.json();
+    signal.throwIfAborted();
     if (!response.ok) throw new ApiClientError(response.status, body as ApiErrorEnvelope);
     return body as T;
   }
