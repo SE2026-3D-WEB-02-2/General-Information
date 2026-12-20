@@ -112,18 +112,33 @@ describe('Stream C — collaboration workflow', () => {
     const keyEvent = (key: string) => ({
       key, defaultPrevented: false, isComposing: false, altKey: false, ctrlKey: false, metaKey: false,
     });
+    const context = { editing: false, listFocused: true, placingPin: false };
     const shortcuts = [
       ['n', 'place'], ['N', 'place'], ['Escape', 'cancel'], ['ArrowDown', 'next'],
       ['ArrowUp', 'previous'], ['j', 'next'], ['k', 'previous'],
     ];
     for (const [key, command] of shortcuts) {
-      assert.equal(workspaceShortcut(keyEvent(key!), false), command);
-      assert.equal(workspaceShortcut(keyEvent(key!), true), undefined);
+      assert.equal(workspaceShortcut(keyEvent(key!), context), command);
+      assert.equal(workspaceShortcut(keyEvent(key!), { ...context, editing: true }), undefined);
     }
     for (const modifier of ['defaultPrevented', 'isComposing', 'altKey', 'ctrlKey', 'metaKey']) {
-      assert.equal(workspaceShortcut({ ...keyEvent('n'), [modifier]: true }, false), undefined);
+      assert.equal(workspaceShortcut({ ...keyEvent('n'), [modifier]: true }, context), undefined);
     }
-    assert.equal(workspaceShortcut(keyEvent('Enter'), false), undefined);
+    assert.equal(workspaceShortcut(keyEvent('Enter'), context), undefined);
+  });
+
+  it('UI-10: only moves the pin list with arrows from inside it and preserves pending placement', () => {
+    const event = { key: 'ArrowDown', defaultPrevented: false, isComposing: false, altKey: false, ctrlKey: false, metaKey: false };
+    const context = { editing: false, listFocused: false, placingPin: false };
+    assert.equal(workspaceShortcut(event, context), undefined);
+    assert.equal(workspaceShortcut(event, { ...context, listFocused: true }), 'next');
+    assert.equal(workspaceShortcut({ ...event, key: 'j' }, context), 'next');
+
+    const placing = { ...context, listFocused: true, placingPin: true };
+    for (const key of ['ArrowDown', 'ArrowUp', 'j', 'K']) {
+      assert.equal(workspaceShortcut({ ...event, key }, placing), undefined);
+    }
+    assert.equal(workspaceShortcut({ ...event, key: 'Escape' }, placing), 'cancel');
   });
 
   it('C9: distinguishes loading, fetch errors, an empty model and an empty filter', () => {
@@ -179,6 +194,35 @@ describe('Stream C — collaboration workflow', () => {
     assert.equal(blocked.getConflictState()?.version, 5, 'invalid retry must retain conflict details');
     assert.equal(blocked.acceptServerConflictSnapshot().status, 'ARCHIVED');
     assert.equal(blocked.getPendingStatusAttempt(), null);
+  });
+
+  it('UI-07: retries on the newest observed version and preserves the intent after another 409 or a network failure', async () => {
+    const patchedVersions: number[] = [];
+    const controller = new AnnotationThreadPanelController(base, {
+      async patchAnnotation(_id, { expectedVersion }) {
+        patchedVersions.push(expectedVersion);
+        switch (patchedVersions.length) {
+          case 1:
+            return { ok: false, statusCode: 409, errorCode: 'CONCURRENCY_CONFLICT', serverSnapshot: { ...base, version: 5 } };
+          case 2:
+            return { ok: false, statusCode: 409, errorCode: 'CONCURRENCY_CONFLICT', serverSnapshot: { ...base, version: 8 } };
+          case 3:
+            throw new TypeError('Network unavailable');
+          default:
+            return { ok: true, data: { ...base, status: 'RESOLVED', version: 9 } };
+        }
+      },
+    }, { onAnnotationUpdated: () => {} });
+
+    await assert.rejects(controller.updateStatus('RESOLVED'), /CONCURRENCY_CONFLICT:v5/);
+    await assert.rejects(controller.retryPendingStatusOnLatestVersion({ ...base, version: 7 }), /CONCURRENCY_CONFLICT:v8/);
+    await assert.rejects(controller.retryPendingStatusOnLatestVersion({ ...base, version: 6 }), /Network unavailable/);
+    assert.equal(controller.getConflictState()?.version, 8);
+    assert.equal(controller.getPendingStatusAttempt(), 'RESOLVED');
+    await controller.retryPendingStatusOnLatestVersion();
+    assert.deepEqual(patchedVersions, [4, 7, 8, 8]);
+    assert.equal(controller.getSnapshot().status, 'RESOLVED');
+    assert.equal(controller.getConflictState(), null);
   });
 
   it('C4: import checks file hash and reports invalid items before changing the mock workspace', async () => {
