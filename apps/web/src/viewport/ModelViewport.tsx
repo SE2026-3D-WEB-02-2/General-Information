@@ -26,11 +26,13 @@ import { disposeModel, ModelHolder } from './model-dispose.ts';
 import { initialModelLoadState, modelLoadReducer } from './model-load-state.ts';
 import { loadModelWithState } from './model-loader.ts';
 import { OCCLUSION_CHECKS_PER_FRAME, OcclusionScheduler } from './occlusion-scheduler.ts';
+import { DragInteraction } from './drag-interaction.ts';
 import { attachDragPointerListeners } from './drag-pointer-listeners.ts';
 import { describeDragEnd, PinDragSession, type PinMoveRequest } from './pin-drag-session.ts';
 import { PinInstanceLayout } from './pin-instances.ts';
 import { createPinMaterial, PIN_OPACITY_ATTRIBUTE } from './pin-material.ts';
 import { pinMarkerSize, pinSurfaceOffset } from './pin-presentation.ts';
+import { retainDisposable } from './retain-disposable.ts';
 import { CLICK_MOVE_TOLERANCE_PX, cameraStateToWorld, placementPickFromClick, surfacePickFromIntersection } from './surface-pick.ts';
 import { boundsFromObject, prepareModelForRaycast } from './three-model.ts';
 import type { ThreeViewportBridge } from './ThreeViewportBridge.ts';
@@ -193,7 +195,7 @@ function ViewportScene({ model, bridge, onNotice, onPinMoveRequested, onPinDragS
   );
 
   useEffect(() => {
-    gl.domElement.style.cursor = snapshot.placementMode ? 'crosshair' : '';
+    gl.domElement.style.cursor = restCursor(snapshot.placementMode);
   }, [gl, snapshot.placementMode]);
 
   // [B2] A real click (not an orbit drag) on the mesh in placement mode -> SurfacePick in model-local space.
@@ -227,6 +229,10 @@ function ViewportScene({ model, bridge, onNotice, onPinMoveRequested, onPinDragS
       />
     </>
   );
+}
+
+function restCursor(placementMode: boolean): string {
+  return placementMode ? 'crosshair' : '';
 }
 
 interface PinLayerProps {
@@ -273,8 +279,15 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
   const offset = pinSurfaceOffset(radius);
   const size = pinMarkerSize(radius);
 
-  useEffect(() => () => geometry.dispose(), [geometry]);
-  useEffect(() => () => material.dispose(), [material]);
+  // Not dispose() in the cleanup: StrictMode cleans up and mounts again with the same geometry and material.
+  useEffect(() => retainDisposable(geometry), [geometry]);
+  useEffect(() => retainDisposable(material), [material]);
+  const interaction = useMemo(
+    () => new DragInteraction(controls, gl.domElement, () => restCursor(bridge.getSnapshot().placementMode)),
+    [controls, gl, bridge],
+  );
+  // Unmounted mid-drag (logout, another model): give the camera controls and the cursor back.
+  useEffect(() => () => interaction.end(), [interaction]);
   if (pins.length > capacity) setCapacity(Math.max(pins.length, capacity * 2));
 
   // While dragging, the dragged pin is drawn at its preview position (which stays put when the guard blocks).
@@ -325,14 +338,13 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
       const travel = Math.hypot(e.clientX - drag.downX, e.clientY - drag.downY);
       const decision = drag.session.move({ position: pick.position, normal: pick.normal }, travel);
       if (!decision) return; // still a click (<= 5 px), or the pin was removed
-      element.style.cursor = decision.cursor === 'not-allowed' ? 'not-allowed' : 'grabbing';
+      interaction.showDecision(drag.session, decision);
       const preview = drag.session.preview();
       setDrag((d) => (d ? { ...d, preview: { ...d.preview, ...preview } } : d));
     };
     const onUp = () => {
       const end = drag.session.release();
-      element.style.cursor = '';
-      controls.enabled = true;
+      interaction.end();
       setDrag(null);
       const message = describeDragEnd(end, Boolean(onPinMoveRequested));
       if (message) onNotice?.(message);
@@ -347,12 +359,11 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
       // pointercancel (touch scroll, focus loss...) or Escape: drop the preview, restore cursor and camera, save nothing.
       drag.session.cancel();
       pressCancelled.current = true;
-      element.style.cursor = '';
-      controls.enabled = true;
+      interaction.end();
       setDrag(null);
     };
     return attachDragPointerListeners(element, window, { onMove: onMove as (e: Event) => void, onUp, onCancel }, drag.pointerId);
-  }, [drag?.session, gl, camera, raycaster, model, controls, onNotice, onPinMoveRequested]);
+  }, [drag?.session, gl, camera, raycaster, model, controls, interaction, onNotice, onPinMoveRequested]);
 
   // [B7] A realtime update during the drag (e.g. someone resolves the pin) re-checks the guard.
   useEffect(() => {
@@ -363,14 +374,13 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
       // Deleted by someone else mid-drag: end the drag now, nothing is saved.
       drag.session.revalidate(undefined);
       const message = describeDragEnd(drag.session.release(), Boolean(onPinMoveRequested));
-      gl.domElement.style.cursor = '';
-      controls.enabled = true;
+      interaction.end();
       setDrag(null);
       if (message) onNotice?.(message);
       return;
     }
     const decision = drag.session.revalidate(latest);
-    gl.domElement.style.cursor = decision.allowed ? 'grabbing' : 'not-allowed';
+    interaction.showDecision(drag.session, decision);
     setDrag((d) => (d ? { ...d, index, preview: { ...latest, ...d.session.preview() } } : d));
     // eslint-disable-next-line react-hooks/exhaustive-deps -- only when pins change during a drag
   }, [pins]);
@@ -397,7 +407,7 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
           const pin = pins[index];
           if (!pin || e.button !== 0 || placementMode || drag) return;
           e.stopPropagation();
-          controls.enabled = false;
+          interaction.press();
           onPinDragStart?.(pin.id); // the save will be based on the version the drag starts from
           setDrag({ index, session: new PinDragSession(pin), preview: pin, downX: e.nativeEvent.clientX, downY: e.nativeEvent.clientY, pointerId: e.nativeEvent.pointerId });
         }}

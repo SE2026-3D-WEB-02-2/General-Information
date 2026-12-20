@@ -51,6 +51,11 @@ export class PinDragSession {
     return this.pin.id;
   }
 
+  /** True once the press travelled more than 5 px, i.e. it is a drag and no longer a click. */
+  public get hasStarted(): boolean {
+    return this.started;
+  }
+
   /**
    * One pointer move. `pointerTravelPx` is the distance from the pointer-down point. Returns null while
    * the press is still a click (travel <= 5 px and the drag has not started) or after the pin was removed.
