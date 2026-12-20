@@ -145,7 +145,11 @@ export class FakeWorkspaceApi implements WorkspaceApiPort {
     }
     const check = validateExportPayload(body.payload);
     if (!check.valid) throw clientError(422, 'IMPORT_VALIDATION_FAILED', 'Dữ liệu import không hợp lệ.', { itemErrors: check.itemErrors });
-    const annotations = body.payload.annotations.map((item) => ({ ...structuredClone(item), modelId }));
+    const annotations = body.payload.annotations.map((item) => {
+      const current = this.annotations.get(item.id);
+      const version = current?.modelId === modelId ? current.version + 1 : item.version;
+      return { ...structuredClone(item), modelId, version };
+    });
     for (const item of annotations) this.annotations.set(item.id, item);
     return { importedCount: annotations.length, annotations };
   }

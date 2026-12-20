@@ -398,4 +398,85 @@ describe('Stream C — collaboration workflow', () => {
     adapter.stop();
     assert.equal(handlers.size, 0);
   });
+
+  it('#51: an import updates existing demo pins on a new version and leaves unlisted pins intact', async () => {
+    const api = new FakeWorkspaceApi();
+    const payload = await api.exportAnnotations(base.modelId);
+    const previous = payload.annotations.at(-1)!;
+    const added = { ...base, id: 'imported-only' };
+    const result = await api.importAnnotations(base.modelId, {
+      payload: { ...payload, annotations: [{ ...previous, version: 1, position: [4, 0, 2] }, added] },
+    });
+    assert.equal(result.annotations[0]?.version, previous.version + 1);
+    assert.deepEqual(result.annotations[0]?.position, [4, 0, 2]);
+    assert.equal(result.annotations[1]?.version, added.version);
+    const reloaded = await api.listAnnotations(base.modelId);
+    assert.equal(reloaded.totalCount, payload.annotations.length + 1);
+    assert.ok(reloaded.items.some((pin) => pin.id === payload.annotations[0]?.id));
+  });
+
+  it('#51: switching credentials aborts outstanding API work without cancelling the new session', async () => {
+    const pending = Promise.withResolvers<Response>();
+    const calls: Array<{ token: string | null; signal?: AbortSignal | null }> = [];
+    const newPage = { items: [], nextCursor: null, totalCount: 0, serverTime: base.updatedAt };
+    const api = new HttpAnnotationApi('http://api.local', async (_url, request) => {
+      calls.push({ token: new Headers(request?.headers).get('Authorization'), signal: request?.signal });
+      return calls.length === 1 ? pending.promise : Response.json(newPage);
+    });
+    api.setAccessToken('session-a');
+    const stale = api.listAnnotations(base.modelId);
+    api.setAccessToken('session-a');
+    assert.equal(calls[0]?.signal?.aborted, false);
+    api.setAccessToken(null);
+    api.setAccessToken('session-b');
+    assert.equal(calls[0]?.signal?.aborted, true);
+    assert.deepEqual(await api.listAnnotations(base.modelId), newPage);
+    pending.resolve(Response.json({ ...newPage, items: [base], totalCount: 1 }));
+    await assert.rejects(stale, { name: 'AbortError' });
+    assert.deepEqual(calls.map(({ token }) => token), ['Bearer session-a', 'Bearer session-b']);
+  });
+
+  it('#51: logging out while an upload is pending prevents confirmation under the next session', async (t) => {
+    const api = new FakeWorkspaceApi();
+    const confirm = t.mock.method(api, 'confirmUpload');
+    const putStarted = Promise.withResolvers<void>();
+    const releasePut = Promise.withResolvers<void>();
+    const lifetime = new AbortController();
+    const uploader = new ModelUploadService(api, async () => {
+      putStarted.resolve();
+      return releasePut.promise;
+    }, async () => 'review-hash');
+    const uploading = uploader.upload(new File(['model'], 'scene.glb'), () => {}, lifetime.signal);
+    await putStarted.promise;
+    lifetime.abort();
+    releasePut.resolve();
+    await assert.rejects(uploading, { name: 'AbortError' });
+    assert.equal(confirm.mock.callCount(), 0);
+  });
+
+  it('#51: stopping realtime drops a late room acknowledgement and late catch-up page', async () => {
+    const joined = Promise.withResolvers<(ack: RoomJoinAck) => void>();
+    const pending = Promise.withResolvers<Awaited<ReturnType<FakeWorkspaceApi['listAnnotations']>>>();
+    const socket: SocketLike = {
+      on() {},
+      off() {},
+      emit(_event, _payload, ack) { joined.resolve(ack); },
+    };
+    const store = new AnnotationWorkspaceStore(new FakeViewportBridge());
+    const api = new FakeWorkspaceApi();
+    api.listAnnotations = () => pending.promise;
+    const adapter = new SocketRealtimeAdapter(socket, base.modelId, store, api);
+    adapter.start();
+    const lateAck = await joined.promise;
+    const catchUp = adapter.catchUp();
+    adapter.stop();
+    store.clearAll();
+    const nextSessionPin = { ...base, id: 'next-session' };
+    store.upsertSnapshot(nextSessionPin);
+    lateAck({ ok: true, room: 'model:' + base.modelId, serverTime: base.updatedAt, missedAnnotations: [base] });
+    pending.resolve({ items: [base], nextCursor: 'another-page', totalCount: 1, serverTime: base.updatedAt });
+    await catchUp;
+    assert.deepEqual(store.getAnnotations(), [nextSessionPin]);
+  });
+
 });

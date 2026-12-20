@@ -19,7 +19,7 @@ export class SocketRealtimeAdapter {
   private readonly handlers = new Map<string, (...args: unknown[]) => void>();
   private lastSyncIso = new Date(0).toISOString();
   private syncing: Promise<void> | null = null;
-  private generation = 0;
+  private lifetime = new AbortController();
   private readonly socket: SocketLike;
   private readonly modelId: string;
   private readonly store: AnnotationWorkspaceStore;
@@ -42,45 +42,47 @@ export class SocketRealtimeAdapter {
 
   start(): void {
     if (this.handlers.size) return;
-    const generation = this.generation;
-    const reportError = (error: unknown) => {
-      if (generation === this.generation) this.onError?.(error);
-    };
+    if (this.lifetime.signal.aborted) this.lifetime = new AbortController();
+    const { signal } = this.lifetime;
+    const onError = (error: unknown) => { if (!signal.aborted) this.onError?.(error); };
     for (const type of ['annotation:created', 'annotation:updated', 'annotation:deleted', 'comment:created']) {
-      const handler = (...args: unknown[]) => { void this.handleEvent(args[0] as ServerRealtimeEvent).catch(reportError); };
+      const handler = (...args: unknown[]) => {
+        if (!signal.aborted) void this.handleEvent(args[0] as ServerRealtimeEvent).catch(onError);
+      };
       this.handlers.set(type, handler);
       this.socket.on(type, handler);
     }
     // Socket.io fires `connect` on both the first connection and every reconnect.
     const connect = () => {
       void this.join().then(() => {
-        if (generation === this.generation) return this.catchUp();
-      }).catch(reportError);
+        if (!signal.aborted) return this.catchUp();
+      }).catch(onError);
     };
     this.handlers.set('connect', connect);
     this.socket.on('connect', connect);
-    const connectError = (...args: unknown[]) => reportError(args[0]);
+    const connectError = (...args: unknown[]) => onError(args[0]);
     this.handlers.set('connect_error', connectError);
     this.socket.on('connect_error', connectError);
     if (this.socket.connected !== false) connect();
   }
 
   stop(): void {
-    this.generation += 1;
+    this.lifetime.abort();
     this.syncing = null;
     for (const [type, handler] of this.handlers) this.socket.off(type, handler);
     this.handlers.clear();
   }
 
   async join(): Promise<void> {
-    const generation = this.generation;
+    const { signal } = this.lifetime;
+    if (signal.aborted) return;
     const knownVersions = Object.fromEntries(this.store.getAnnotations().map((item) => [item.id, item.version]));
     const ack = await new Promise<RoomJoinAck>((resolve) => {
       this.socket.emit('room:join', { modelId: this.modelId, knownVersions }, resolve);
     });
-    if (generation !== this.generation) return;
+    if (signal.aborted) return;
     if (!ack.ok) throw new Error(ack.errorCode ?? 'Không thể vào phòng review.');
-    for (const item of ack.missedAnnotations ?? []) this.store.upsertSnapshot(item);
+    this.store.upsertMany(ack.missedAnnotations ?? []);
   }
 
   private async handleEvent(event: ServerRealtimeEvent): Promise<void> {
@@ -105,21 +107,22 @@ export class SocketRealtimeAdapter {
   }
 
   async catchUp(): Promise<void> {
+    if (this.lifetime.signal.aborted) return;
     if (this.syncing) return this.syncing;
-    const generation = this.generation;
-    this.syncing = this.fetchPages(generation).finally(() => {
-      if (generation === this.generation) this.syncing = null;
+    const syncing = this.fetchPages(this.lifetime.signal).finally(() => {
+      if (this.syncing === syncing) this.syncing = null;
     });
-    return this.syncing;
+    this.syncing = syncing;
+    return syncing;
   }
 
-  private async fetchPages(generation: number): Promise<void> {
+  private async fetchPages(signal: AbortSignal): Promise<void> {
     let cursor: string | undefined;
     let serverTime = this.lastSyncIso;
     do {
       const page = await this.api.listAnnotations(this.modelId, { updatedAfter: this.lastSyncIso, cursor, limit: 50 });
-      if (generation !== this.generation) return;
-      for (const item of page.items) this.store.upsertSnapshot(item);
+      if (signal.aborted) return;
+      this.store.upsertMany(page.items);
       serverTime = page.serverTime;
       cursor = page.nextCursor ?? undefined;
     } while (cursor);
