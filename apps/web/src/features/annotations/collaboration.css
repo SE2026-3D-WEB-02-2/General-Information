@@ -142,6 +142,10 @@ button:disabled{cursor:not-allowed;opacity:.48}
 .comment-form{margin-top:20px;padding-top:17px;border-top:1px solid #303c4b}
 .comment-form>.primary-button{width:100%}
 .notice{display:flex;align-items:flex-start;gap:8px;justify-content:space-between;margin:0 20px 10px;padding:10px 12px;border:1px solid #4d644f;background:#243a34;border-radius:8px;color:#b4edc6;font-size:11px;line-height:1.4}
+.notice--error{border-color:#80524d;background:#392928;color:#ffd0c6}
+.list-message--error{color:#ffd0c6}
+.list-message--error p{margin:0 0 10px}
+.comment-progress{margin:0 0 8px;color:#b4edc6;font-size:12px}
 .notice button{border:0;background:transparent;color:inherit;font-size:18px;line-height:1}
 .notice .notice-link{display:block;margin-top:7px;padding:0;font-size:11px;font-weight:700;text-decoration:underline;text-align:left}
 .placement-banner{position:fixed;z-index:5;bottom:22px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:16px;padding:10px 15px;border:1px solid #789f8a;border-radius:10px;background:#1c342d;box-shadow:0 12px 35px #0006;color:#d7f1df;font-size:12px}
