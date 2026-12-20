@@ -114,4 +114,66 @@ describe('@spriter/shared — Pure Domain Policy & Unified Contracts', () => {
       true,
     );
   });
+
+  it('5. validateExportPayload defensively rejects null, primitives, malformed annotations/cameraState/comments without throwing', () => {
+    for (const badTopLevel of [
+      null,
+      undefined,
+      42,
+      'not-an-object',
+      [],
+      {},
+      { schemaVersion: '2.0', annotations: [] },
+      { schemaVersion: '1.0', annotations: 'not-an-array' },
+    ]) {
+      const result = validateExportPayload(badTopLevel);
+      assert.equal(result.valid, false);
+      if (!result.valid) {
+        assert.equal(result.itemErrors[0]?.reasonCode, 'INVALID_SCHEMA');
+      }
+    }
+
+    const baseValid = {
+      id: 'ann-valid-1',
+      modelId: 'model-gltf-01',
+      authorId: 'user-1',
+      status: 'OPEN',
+      version: 1,
+      position: [1, 2, 3],
+      normal: [0, 1, 0],
+      cameraState: { position: [2, 3, 4], target: [1, 2, 3] },
+      comments: [
+        {
+          id: 'cmt-1',
+          authorId: 'user-1',
+          content: 'Valid comment content',
+          createdAt: '2026-10-25T00:00:00.000Z',
+        },
+      ],
+      updatedAt: '2026-10-25T00:00:00.000Z',
+    };
+
+    const malformedItems = validateExportPayload({
+      schemaVersion: '1.0',
+      exportedAt: '2026-10-25T00:00:00.000Z',
+      modelMeta: { name: 'a.glb', fileHash: 'a'.repeat(64) },
+      annotations: [
+        null,
+        { ...baseValid, id: '' },
+        { ...baseValid, id: 'ann-no-author', authorId: '' },
+        { ...baseValid, id: 'ann-bad-status', status: 'DELETED_FAKE' },
+        { ...baseValid, id: 'ann-bad-cam', cameraState: { position: [1, 2], target: [0, 0, 0] } },
+        { ...baseValid, id: 'ann-bad-comments-type', comments: 'oops' },
+        { ...baseValid, id: 'ann-bad-comment-item', comments: [{ id: '', authorId: 'u', content: 'x', createdAt: 't' }] },
+      ],
+    });
+
+    assert.equal(malformedItems.valid, false);
+    if (!malformedItems.valid) {
+      assert.equal(malformedItems.itemErrors.length, 7);
+      for (const err of malformedItems.itemErrors) {
+        assert.equal(err.reasonCode, 'INVALID_SCHEMA');
+      }
+    }
+  });
 });

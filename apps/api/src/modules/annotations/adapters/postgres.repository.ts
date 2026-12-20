@@ -147,6 +147,16 @@ export class PostgresAnnotationRepository implements AnnotationRepositoryPort {
     return { rows, nextCursor, totalCount };
   }
 
+  public async listVersionIndex(
+    modelId: string,
+  ): Promise<Array<{ id: string; version: number }>> {
+    const res = await this.db.query<{ id: string; version: number }>(
+      `SELECT id, version FROM annotations WHERE model_id = $1 ORDER BY id ASC`,
+      [modelId],
+    );
+    return res.rows;
+  }
+
   public async insert(
     record: InternalDbAnnotationRecord,
     audit: OperationalAuditLogEntry,

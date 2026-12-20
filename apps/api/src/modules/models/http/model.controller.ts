@@ -2,14 +2,15 @@ import {
   type ConfirmModelUploadDto,
   MAX_API_JSON_BODY_BYTES,
   type RequestModelUploadUrlDto,
+  type UserRole,
 } from '@spriter/shared';
 import { ModelService } from '../domain/model.service.ts';
 
 export class ModelController {
   private readonly modelService: ModelService;
 
-  constructor(modelService?: ModelService) {
-    this.modelService = modelService ?? new ModelService();
+  constructor(modelService: ModelService) {
+    this.modelService = modelService;
   }
 
   /**
@@ -19,7 +20,9 @@ export class ModelController {
   public checkDirectUploadGuard(headers?: {
     contentType?: string;
     contentLength?: number;
-  }): { allowed: true } | { allowed: false; statusCode: 413; body: { errorCode: 'PAYLOAD_TOO_LARGE'; message: string } } {
+  }):
+    | { allowed: true }
+    | { allowed: false; statusCode: 413; body: { errorCode: 'PAYLOAD_TOO_LARGE'; message: string } } {
     const contentType = headers?.contentType?.toLowerCase() ?? '';
     const contentLength = headers?.contentLength ?? 0;
 
@@ -54,7 +57,7 @@ export class ModelController {
     const result = await this.modelService.requestPresignedUpload(req.actorId, req.body);
     if (result.status === 'INVALID_INPUT') {
       return {
-        statusCode: 422 as const,
+        statusCode: 400 as const,
         body: { errorCode: 'VALIDATION_FAILED' as const, message: result.message },
       };
     }
@@ -67,19 +70,36 @@ export class ModelController {
 
   public async confirmUpload(req: {
     params: { id: string };
+    actorId: string;
+    actorRole?: UserRole;
     body: ConfirmModelUploadDto;
   }) {
-    const result = await this.modelService.confirmModelUpload(req.params.id, req.body);
+    const result = await this.modelService.confirmModelUpload(
+      req.params.id,
+      req.body,
+      req.actorId,
+      req.actorRole ?? 'REVIEWER',
+    );
     switch (result.status) {
       case 'NOT_FOUND':
         return {
           statusCode: 404 as const,
           body: { errorCode: 'MODEL_NOT_FOUND' as const, message: 'Model upload record not found.' },
         };
+      case 'FORBIDDEN':
+        return {
+          statusCode: 403 as const,
+          body: { errorCode: 'FORBIDDEN_OPERATION' as const, message: result.message },
+        };
       case 'HASH_OR_SIZE_MISMATCH':
         return {
           statusCode: 422 as const,
           body: { errorCode: 'VALIDATION_FAILED' as const, message: result.message },
+        };
+      case 'UPLOAD_NOT_VERIFIED':
+        return {
+          statusCode: 422 as const,
+          body: { errorCode: result.errorCode, message: result.message },
         };
       case 'OK':
         return {

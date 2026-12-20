@@ -15,7 +15,13 @@ export interface OperationalAuditLogEntry {
   eventId: string;
   annotationId: string;
   actorId: string;
-  outcome: 'CREATED' | 'UPDATED' | 'COMMENTED' | 'CONCURRENCY_CONFLICT' | 'INVARIANT_VIOLATION';
+  outcome:
+    | 'CREATED'
+    | 'UPDATED'
+    | 'DELETED'
+    | 'COMMENTED'
+    | 'CONCURRENCY_CONFLICT'
+    | 'INVARIANT_VIOLATION';
   expectedVersion: number;
   actualVersion: number;
   createdAt: string;
@@ -60,6 +66,11 @@ export interface AnnotationRepositoryPort {
     modelId: string,
     options: { status?: AnnotationStatus; cursor?: string; limit: number; updatedAfter?: string },
   ): Promise<{ rows: InternalDbAnnotationRecord[]; nextCursor: string | null; totalCount: number }>;
+  /**
+   * Lightweight full-model version index (no 1,000-row cap) used by realtime `room:join` catch-up sync
+   * to diff client `knownVersions` without falsely marking pins >1,000 as deleted.
+   */
+  listVersionIndex(modelId: string): Promise<Array<{ id: string; version: number }>>;
   insert(record: InternalDbAnnotationRecord, audit: OperationalAuditLogEntry): Promise<void>;
   /**
    * Atomic Compare-And-Swap (equivalent to SQL: UPDATE annotations SET ..., version = version + 1 WHERE id = $1 AND version = $2).

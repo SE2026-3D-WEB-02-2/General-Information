@@ -68,6 +68,19 @@ export class InMemoryAnnotationRepository implements AnnotationRepositoryPort {
     return { rows: slice, nextCursor, totalCount };
   }
 
+  public async listVersionIndex(
+    modelId: string,
+  ): Promise<Array<{ id: string; version: number }>> {
+    const entries: Array<{ id: string; version: number }> = [];
+    for (const record of this.dbStore.values()) {
+      if (record.model_id === modelId) {
+        entries.push({ id: record.id, version: record.version });
+      }
+    }
+    entries.sort((a, b) => a.id.localeCompare(b.id));
+    return entries;
+  }
+
   public async insert(
     record: InternalDbAnnotationRecord,
     audit: OperationalAuditLogEntry,
