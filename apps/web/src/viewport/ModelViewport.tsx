@@ -1,0 +1,267 @@
+import { Canvas, type ThreeEvent, useFrame, useThree } from '@react-three/fiber';
+import CameraControls from 'camera-controls';
+import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  Box3,
+  DynamicDrawUsage,
+  type Group,
+  InstancedBufferAttribute,
+  type InstancedMesh,
+  type Intersection,
+  Matrix4,
+  type PerspectiveCamera,
+  Quaternion,
+  Raycaster,
+  Sphere,
+  SphereGeometry,
+  Spherical,
+  Vector2,
+  Vector3,
+  Vector4,
+} from 'three';
+import type { ViewportPinMarker } from './bridge.ts';
+import { computeCameraFraming } from './camera-framing.ts';
+import { focusCameraWithControls } from './camera-focus.ts';
+import { disposeModel, ModelHolder } from './model-dispose.ts';
+import { initialModelLoadState, modelLoadReducer } from './model-load-state.ts';
+import { loadModelWithState } from './model-loader.ts';
+import { OCCLUSION_CHECKS_PER_FRAME, OcclusionScheduler } from './occlusion-scheduler.ts';
+import { PinInstanceLayout } from './pin-instances.ts';
+import { createPinMaterial, PIN_OPACITY_ATTRIBUTE } from './pin-material.ts';
+import { pinMarkerSize, pinSurfaceOffset } from './pin-presentation.ts';
+import { CLICK_MOVE_TOLERANCE_PX, cameraStateToWorld, placementPickFromClick } from './surface-pick.ts';
+import { boundsFromObject, prepareModelForRaycast } from './three-model.ts';
+import type { ThreeViewportBridge } from './ThreeViewportBridge.ts';
+
+CameraControls.install({ THREE: { Vector2, Vector3, Vector4, Quaternion, Matrix4, Spherical, Box3, Sphere, Raycaster } });
+
+export interface ModelViewportProps {
+  bridge: ThreeViewportBridge;
+  /** .glb URL, e.g. the presigned GET URL (`downloadUrl`) from GET /api/v1/models/:id. */
+  modelUrl: string;
+  /** Called when the presigned URL answered 403 (URL_EXPIRED), so the host can fetch a fresh one. */
+  onRequestNewUrl?: () => void;
+  /** Short user-facing messages (e.g. a pick that could not be placed). */
+  onNotice?: (message: string) => void;
+  /** Test/dev hook to replace fetch. */
+  fetchImpl?: typeof fetch;
+  className?: string;
+}
+
+/**
+ * 3D viewport (Stream B). Glue only: every rule and number lives in a tested module
+ * (model-load-state, surface-pick, camera-framing, camera-focus, pin-instances, occlusion-scheduler).
+ */
+export function ModelViewport({ bridge, modelUrl, onRequestNewUrl, onNotice, fetchImpl, className }: ModelViewportProps) {
+  const [load, dispatch] = useReducer(modelLoadReducer, initialModelLoadState);
+  const [model, setModel] = useState<Group | null>(null);
+  const holder = useMemo(() => new ModelHolder(), []);
+  const loadCounter = useRef(0);
+
+  // [B5] Load the model when the URL changes. A load that is aborted (new URL, unmount) disposes
+  // what it loaded; a loaded scene that never reached the screen is disposed in the cleanup.
+  useEffect(() => {
+    const loadId = ++loadCounter.current;
+    const controller = new AbortController();
+    let loaded: Group | null = null;
+    setModel(null);
+    void loadModelWithState(modelUrl, loadId, dispatch, { signal: controller.signal, fetchImpl }).then((scene) => {
+      if (!scene || controller.signal.aborted) return;
+      prepareModelForRaycast(scene);
+      loaded = scene;
+      setModel(scene);
+    });
+    return () => {
+      controller.abort();
+      if (loaded && loaded !== holder.current) disposeModel(loaded);
+    };
+  }, [modelUrl, fetchImpl, holder]);
+  // [B5] Dispose the previous model only after React has removed it from the scene, so the render
+  // loop never draws (and re-uploads to the GPU) a disposed model. Also on unmount.
+  useEffect(() => holder.set(model), [model, holder]);
+  useEffect(() => () => holder.clear(), [holder]);
+
+  return (
+    <div className={className} style={{ position: 'relative', width: '100%', height: '100%', minHeight: 320 }} data-testid="model-viewport">
+      <Canvas camera={{ fov: 50, near: 0.01, far: 1000, position: [3, 3, 3] }} dpr={[1, 2]} gl={{ antialias: true }}>
+        <color attach="background" args={['#1d1f24']} />
+        <hemisphereLight args={['#ffffff', '#444444', 2.2]} />
+        <directionalLight position={[5, 10, 7]} intensity={1.6} />
+        {model ? <ViewportScene model={model} bridge={bridge} onNotice={onNotice} /> : null}
+      </Canvas>
+      {load.status === 'LOADING' ? (
+        <div role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={load.progressPercent} style={overlayStyle}>
+          Đang tải model{' '}
+          {load.totalBytes === null ? `${(load.loadedBytes / 1048576).toFixed(1)} MB` : `${load.progressPercent}%`}
+        </div>
+      ) : null}
+      {load.status === 'ERROR' ? (
+        <div role="alert" data-reason={load.reasonCode} style={{ ...overlayStyle, background: '#4a1d1f' }}>
+          {load.message}
+          {load.reasonCode === 'URL_EXPIRED' && onRequestNewUrl ? (
+            <button type="button" onClick={onRequestNewUrl} style={{ marginLeft: 8 }}>
+              Lấy đường dẫn mới
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+const overlayStyle: React.CSSProperties = {
+  position: 'absolute',
+  left: 12,
+  bottom: 12,
+  padding: '6px 10px',
+  borderRadius: 6,
+  background: 'rgba(0,0,0,0.65)',
+  color: '#fff',
+  font: '13px system-ui, sans-serif',
+};
+
+interface SceneProps {
+  model: Group;
+  bridge: ThreeViewportBridge;
+  onNotice?: (message: string) => void;
+}
+
+function ViewportScene({ model, bridge, onNotice }: SceneProps) {
+  const camera = useThree((s) => s.camera) as PerspectiveCamera;
+  const gl = useThree((s) => s.gl);
+  const size = useThree((s) => s.size);
+  // Created without a DOM element and connected in an effect: under StrictMode React runs effect
+  // cleanups once after mount, and dispose() in a cleanup would leave the controls disconnected.
+  const controls = useMemo(() => new CameraControls(camera), [camera]);
+  const [radius, setRadius] = useState(1);
+  const snapshot = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot);
+
+  useEffect(() => {
+    controls.connect(gl.domElement);
+    return () => controls.disconnect();
+  }, [controls, gl]);
+  useFrame((_, delta) => {
+    controls.update(delta);
+  });
+
+  // [B1] Frame once per model. Pin updates and resizes never re-frame (B6: no camera reset).
+  useLayoutEffect(() => {
+    const framing = computeCameraFraming(boundsFromObject(model), { fovDeg: camera.fov, aspect: size.width / Math.max(size.height, 1) });
+    camera.near = framing.near;
+    camera.far = framing.far;
+    camera.updateProjectionMatrix();
+    controls.minDistance = framing.minDistance;
+    controls.maxDistance = framing.maxDistance;
+    void controls.setLookAt(...framing.position, ...framing.target, false);
+    setRadius(framing.radius);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- intentionally only when the model changes
+  }, [model, controls]);
+
+  // [B4] focusCamera(cameraState) -> setLookAt(..., true); cameraState is model-local.
+  useEffect(
+    () => bridge.attachCameraDriver((state) => void focusCameraWithControls(controls, cameraStateToWorld(state, model))),
+    [bridge, controls, model],
+  );
+
+  useEffect(() => {
+    gl.domElement.style.cursor = snapshot.placementMode ? 'crosshair' : '';
+  }, [gl, snapshot.placementMode]);
+
+  // [B2] A real click (not an orbit drag) on the mesh in placement mode -> SurfacePick in model-local space.
+  const onModelClick = (event: ThreeEvent<MouseEvent>) => {
+    if (!snapshot.placementMode) return;
+    event.stopPropagation();
+    const pick = placementPickFromClick({
+      placementMode: snapshot.placementMode,
+      pointerMovePx: event.delta,
+      hit: event as unknown as Intersection,
+      modelRoot: model,
+      camera: { position: camera.position.toArray(), target: controls.getTarget(new Vector3()).toArray() },
+    });
+    if (!pick) return; // orbit drag, not a click
+    if (!bridge.emitSurfacePick(pick)) onNotice?.('Không đặt được pin tại điểm này.');
+  };
+
+  return (
+    <>
+      <primitive object={model} onClick={onModelClick} />
+      <PinLayer model={model} bridge={bridge} pins={snapshot.pins} radius={radius} />
+    </>
+  );
+}
+
+interface PinLayerProps {
+  model: Group;
+  bridge: ThreeViewportBridge;
+  pins: ReadonlyArray<ViewportPinMarker>;
+  radius: number;
+}
+
+/** [B3][B8] All pins in one InstancedMesh (one draw call), drawn on top of the model, faded when occluded. */
+function PinLayer({ model, bridge, pins, radius }: PinLayerProps) {
+  const camera = useThree((s) => s.camera);
+  const meshRef = useRef<InstancedMesh>(null);
+  const layout = useMemo(() => new PinInstanceLayout(), []);
+  const scheduler = useMemo(() => new OcclusionScheduler(OCCLUSION_CHECKS_PER_FRAME), []);
+  const [capacity, setCapacity] = useState(512);
+  const material = useMemo(() => createPinMaterial(), []);
+  const geometry = useMemo(() => {
+    const sphere = new SphereGeometry(1, 16, 12);
+    sphere.setAttribute(PIN_OPACITY_ATTRIBUTE, new InstancedBufferAttribute(new Float32Array(capacity).fill(1), 1).setUsage(DynamicDrawUsage));
+    return sphere;
+  }, [capacity]);
+  const offset = pinSurfaceOffset(radius);
+  const size = pinMarkerSize(radius);
+
+  useEffect(() => () => geometry.dispose(), [geometry]);
+  useEffect(() => () => material.dispose(), [material]);
+  if (pins.length > capacity) setCapacity(Math.max(pins.length, capacity * 2));
+
+  useLayoutEffect(() => {
+    const mesh = meshRef.current;
+    if (!mesh) return;
+    if (!mesh.instanceColor || mesh.instanceColor.count < capacity) {
+      mesh.instanceColor = new InstancedBufferAttribute(new Float32Array(capacity * 3), 3).setUsage(DynamicDrawUsage);
+    }
+    const { count, dirtyIndices } = layout.sync(pins, { offset, size });
+    if (dirtyIndices.length > 0) {
+      mesh.instanceMatrix.array.set(layout.matrices.subarray(0, count * 16));
+      mesh.instanceColor.array.set(layout.colors.subarray(0, count * 3));
+      const opacity = geometry.getAttribute(PIN_OPACITY_ATTRIBUTE) as InstancedBufferAttribute;
+      opacity.array.set(layout.opacities.subarray(0, count));
+      mesh.instanceMatrix.needsUpdate = true;
+      mesh.instanceColor.needsUpdate = true;
+      opacity.needsUpdate = true;
+    }
+    mesh.count = count;
+    mesh.computeBoundingSphere();
+  }, [pins, offset, size, capacity, layout, geometry]);
+
+  // [B8] At most OCCLUSION_CHECKS_PER_FRAME raycasts per frame, round-robin over all pins.
+  useFrame(() => {
+    if (pins.length === 0) return;
+    if (!layout.applyOcclusion(scheduler.checkBatch(pins, model, camera.position, offset))) return;
+    const opacity = geometry.getAttribute(PIN_OPACITY_ATTRIBUTE) as InstancedBufferAttribute;
+    opacity.array.set(layout.opacities.subarray(0, pins.length));
+    opacity.needsUpdate = true;
+  });
+
+  return (
+    <group matrixAutoUpdate={false} matrix={model.matrixWorld}>
+      <instancedMesh
+        key={capacity}
+        ref={meshRef}
+        args={[geometry, material, capacity]}
+        renderOrder={10}
+        frustumCulled={false}
+        onClick={(e) => {
+          // [B3] A click on a pin selects it and does not fall through to the surface behind it.
+          if (e.delta > CLICK_MOVE_TOLERANCE_PX) return;
+          e.stopPropagation();
+          const id = e.instanceId === undefined ? undefined : layout.idAt(e.instanceId);
+          if (id) bridge.emitPinClick(id);
+        }}
+      />
+    </group>
+  );
+}
