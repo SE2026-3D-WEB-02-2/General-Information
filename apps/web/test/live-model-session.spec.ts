@@ -137,11 +137,12 @@ describe('@spriter/web — LiveModelSessionController (Track 3B: Live 3D Lifecyc
     assert.equal(liveController.getSnapshot().modelUrl, '/assets/demo-model.glb');
     assert.equal(liveController.getSnapshot().urlError, null);
 
-    // Demo mode never calls resolver.getModel and uses fallbackModelUrl
+    // Demo mode never calls resolver.getModel, uses fallbackModelUrl, and never carries stale modelName
     let demoResolverCalls = 0;
     const demoController = new LiveModelSessionController({
       mode: 'demo',
       initialModelId: 'model-gltf-01',
+      initialModelName: 'turbine_housing_v1.glb',
       fallbackModelUrl: '/assets/demo-model.glb',
       resolver: {
         async getModel(id: string) {
@@ -151,11 +152,33 @@ describe('@spriter/web — LiveModelSessionController (Track 3B: Live 3D Lifecyc
       },
     });
 
-    await demoController.loadModel('model-demo-custom');
+    // Simulate an uploaded model setting a custom modelName in demo mode
+    demoController.handleModelUploaded(
+      makeModel({
+        id: 'model-uploaded-demo',
+        name: 'uploaded_bracket_v9.glb',
+        downloadUrl: undefined,
+      }),
+    );
+    assert.equal(demoController.getSnapshot().modelName, 'uploaded_bracket_v9.glb');
+
+    // Switching to another model ID resets modelName to normalizedId (not the old uploaded filename)
+    await demoController.loadModel('model-2');
     assert.equal(demoResolverCalls, 0);
-    assert.equal(demoController.getSnapshot().activeModelId, 'model-demo-custom');
+    assert.equal(demoController.getSnapshot().activeModelId, 'model-2');
+    assert.equal(demoController.getSnapshot().modelName, 'model-2');
     assert.equal(demoController.getSnapshot().modelUrl, '/assets/demo-model.glb');
     assert.equal(demoController.getSnapshot().urlError, null);
+
+    // Explicit fallbackName is applied cleanly when provided
+    await demoController.loadModel('model-3', '  pump_housing_rev3.glb  ');
+    assert.equal(demoController.getSnapshot().activeModelId, 'model-3');
+    assert.equal(demoController.getSnapshot().modelName, 'pump_housing_rev3.glb');
+
+    // Switching back to the initial default model ID restores defaultModelName when fallbackName is omitted
+    await demoController.loadModel('model-gltf-01');
+    assert.equal(demoController.getSnapshot().activeModelId, 'model-gltf-01');
+    assert.equal(demoController.getSnapshot().modelName, 'turbine_housing_v1.glb');
   });
 
   it('2. Out-of-order async loadModel() calls are race-safe (newer load or upload wins; stale resolve/reject ignored)', async () => {
@@ -300,7 +323,35 @@ describe('@spriter/web — LiveModelSessionController (Track 3B: Live 3D Lifecyc
       'blob:https://app.spriter.local/preview-2',
     ]);
 
-    // 5) dispose() revokes active owned blob URL once (idempotent) and clears dangling blob URL
+    // 5) Upload with BOTH downloadUrl and a distinct blob: localObjectUrl immediately revokes the unused blob URL
+    controller.handleModelUploaded(
+      makeModel({
+        id: 'model-both-urls',
+        name: 'server_wins.glb',
+        downloadUrl: 'https://minio.local/server_wins.glb?sig=2',
+      }),
+      'blob:https://app.spriter.local/unused-superseded-preview',
+    );
+    assert.equal(controller.getSnapshot().activeModelId, 'model-both-urls');
+    assert.equal(controller.getSnapshot().modelUrl, 'https://minio.local/server_wins.glb?sig=2');
+    assert.deepEqual(revokedUrls, [
+      'blob:https://app.spriter.local/preview-1',
+      'blob:https://app.spriter.local/preview-2',
+      'blob:https://app.spriter.local/unused-superseded-preview',
+    ]);
+
+    // Non-blob localObjectUrl is not passed to revokeObjectUrl when downloadUrl takes precedence
+    controller.handleModelUploaded(
+      makeModel({
+        id: 'model-both-nonblob',
+        name: 'server_wins_2.glb',
+        downloadUrl: 'https://minio.local/server_wins_2.glb?sig=3',
+      }),
+      '/assets/not-a-blob.glb',
+    );
+    assert.equal(revokedUrls.length, 3);
+
+    // 6) Active owned blob + upload with BOTH downloadUrl and a distinct blob: localObjectUrl revokes both
     controller.handleModelUploaded(
       makeModel({
         id: 'model-local-3',
@@ -309,13 +360,41 @@ describe('@spriter/web — LiveModelSessionController (Track 3B: Live 3D Lifecyc
       }),
       'blob:https://app.spriter.local/preview-3',
     );
+    controller.handleModelUploaded(
+      makeModel({
+        id: 'model-server-replaces-both',
+        name: 'server_replaces_both.glb',
+        downloadUrl: 'https://minio.local/server_replaces_both.glb?sig=4',
+      }),
+      'blob:https://app.spriter.local/unused-preview-4',
+    );
+    assert.deepEqual(revokedUrls, [
+      'blob:https://app.spriter.local/preview-1',
+      'blob:https://app.spriter.local/preview-2',
+      'blob:https://app.spriter.local/unused-superseded-preview',
+      'blob:https://app.spriter.local/preview-3',
+      'blob:https://app.spriter.local/unused-preview-4',
+    ]);
+
+    // 7) dispose() revokes active owned blob URL once (idempotent) and clears dangling blob URL
+    controller.handleModelUploaded(
+      makeModel({
+        id: 'model-local-5',
+        name: 'local_preview_5.glb',
+        downloadUrl: undefined,
+      }),
+      'blob:https://app.spriter.local/preview-5',
+    );
     controller.dispose();
     controller.dispose();
 
     assert.deepEqual(revokedUrls, [
       'blob:https://app.spriter.local/preview-1',
       'blob:https://app.spriter.local/preview-2',
+      'blob:https://app.spriter.local/unused-superseded-preview',
       'blob:https://app.spriter.local/preview-3',
+      'blob:https://app.spriter.local/unused-preview-4',
+      'blob:https://app.spriter.local/preview-5',
     ]);
     assert.equal(controller.getSnapshot().modelUrl, '/assets/demo-model.glb');
   });
@@ -415,7 +494,7 @@ describe('@spriter/web — LiveModelSessionController (Track 3B: Live 3D Lifecyc
     assert.match(noResolverController.getSnapshot().urlError ?? '', /resolver is unavailable/i);
   });
 
-  it('5. reportViewportNotice, clearViewportNotice & handleDragConflict forward cleanly into AnnotationWorkspaceStore.recordConflict() (UI-12)', () => {
+  it('5. reportViewportNotice, clearViewportNotice & handleDragConflict surface notice by default and opt-in recordConflict() when requested (UI-12)', () => {
     const bridge = new FakeViewportBridge();
     const store = new AnnotationWorkspaceStore(bridge);
     const localSnapshot = makeAnnotation({ version: 2, position: [0, 0, 0] });
@@ -444,7 +523,7 @@ describe('@spriter/web — LiveModelSessionController (Track 3B: Live 3D Lifecyc
     controller.reportViewportNotice('   ');
     assert.equal(controller.getSnapshot().viewportNotice, null);
 
-    // 409 drag conflict forwarding into AnnotationWorkspaceStore
+    // 409 drag conflict: by default surfaces viewportNotice WITHOUT leaving stale activeConflict in store
     const serverSnapshot = makeAnnotation({
       version: 3,
       position: [2.5, 1.0, 0.5],
@@ -456,13 +535,24 @@ describe('@spriter/web — LiveModelSessionController (Track 3B: Live 3D Lifecyc
     };
 
     controller.handleDragConflict(serverSnapshot, attemptedPatch);
+    assert.equal(
+      store.getActiveConflict(),
+      null,
+      'Default handleDragConflict must not leave an unconsumed activeConflict in store',
+    );
+    assert.match(controller.getSnapshot().viewportNotice ?? '', /v3/);
+
+    // Explicit opt-in ({ recordInStore: true }) forwards defensively cloned conflict into store
+    controller.handleDragConflict(serverSnapshot, attemptedPatch, undefined, {
+      recordInStore: true,
+    });
 
     // Mutate caller references to confirm defensive cloning
     serverSnapshot.position[0] = 999;
     attemptedPatch.position[0] = -999;
 
     const recorded = store.getActiveConflict();
-    assert.ok(recorded, 'Expected AnnotationWorkspaceStore to record activeConflict');
+    assert.ok(recorded, 'Expected AnnotationWorkspaceStore to record activeConflict when recordInStore: true');
     assert.equal(recorded.annotationId, 'ann-drag-1');
     assert.equal(recorded.serverSnapshot.version, 3);
     assert.deepEqual(recorded.serverSnapshot.position, [2.5, 1.0, 0.5]);
@@ -476,13 +566,18 @@ describe('@spriter/web — LiveModelSessionController (Track 3B: Live 3D Lifecyc
     assert.equal(store.getActiveConflict(), null);
     assert.deepEqual(store.getAnnotations()[0]?.position, [2.5, 1.0, 0.5]);
 
-    // Also works without attached store (graceful degradation)
+    // Also works without attached store (graceful degradation even with recordInStore: true)
     const standalone = new LiveModelSessionController({
       mode: 'demo',
       initialModelId: 'model-gltf-01',
       fallbackModelUrl: '/assets/demo-model.glb',
     });
-    standalone.handleDragConflict(makeAnnotation({ version: 5 }), undefined, 'Custom 409 notice');
+    standalone.handleDragConflict(
+      makeAnnotation({ version: 5 }),
+      undefined,
+      'Custom 409 notice',
+      { recordInStore: true },
+    );
     assert.equal(standalone.getSnapshot().viewportNotice, 'Custom 409 notice');
   });
 
@@ -521,7 +616,12 @@ describe('@spriter/web — LiveModelSessionController (Track 3B: Live 3D Lifecyc
     assert.equal(bridge.isPlacementMode(), true);
     assert.notEqual(store.getPendingPick(), null);
 
-    controller.handleDragConflict(makeAnnotation({ id: 'ann-user-a', version: 4 }));
+    controller.handleDragConflict(
+      makeAnnotation({ id: 'ann-user-a', version: 4 }),
+      undefined,
+      undefined,
+      { recordInStore: true },
+    );
     assert.notEqual(store.getActiveConflict(), null);
 
     controller.handleModelUploaded(

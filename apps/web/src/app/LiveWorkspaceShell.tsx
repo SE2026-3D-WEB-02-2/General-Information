@@ -16,7 +16,7 @@ export interface LiveWorkspaceRenderContext {
   state: LiveModelSessionState;
   viewport: ReactNode;
   onModelUploaded: (model: ModelSummaryDto, localObjectUrl?: string) => void;
-  onSelectModel: (modelId: string) => Promise<void>;
+  onSelectModel: (modelId: string, fallbackName?: string) => Promise<void>;
   onLogoutReset: () => void;
   onDismissViewportNotice: () => void;
 }

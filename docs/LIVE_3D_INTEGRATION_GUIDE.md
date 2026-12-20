@@ -37,7 +37,7 @@ modelName?: string;
 viewportNotice?: string | null;
 onDismissViewportNotice?: () => void;
 onModelUploaded?: (model: ModelSummaryDto, localObjectUrl?: string) => void;
-onSelectModel?: (modelId: string) => Promise<void>;
+onSelectModel?: (modelId: string, fallbackName?: string) => Promise<void>;
 onLogoutReset?: () => void;
 ```
 
@@ -89,6 +89,14 @@ And inside `patchPin()` when `result.statusCode === 409 && result.serverSnapshot
 deps.store.upsertSnapshot(result.serverSnapshot);
 deps.onConflict?.(result.serverSnapshot, { position: move.position, normal: move.normal });
 ```
+
+> **Note on `store.recordConflict(...)` (`handleDragConflict` opt-in):**
+> Because `pin-move-save.ts` already upserts `result.serverSnapshot` into the store and Stream C's current 409 conflict modal is driven by `AnnotationThreadController` (no UI component consumes `store.getActiveConflict()` yet), `LiveModelSessionController.handleDragConflict(...)` defaults to **`options?.recordInStore = false`**. That surfaces a clean `viewportNotice` without leaving an orphaned `activeConflict` stuck in `AnnotationWorkspaceStore`. Once Stream C wires a UI consumer for `store.getActiveConflict()`, callers can opt in via:
+> ```ts
+> sessionController.handleDragConflict(serverSnapshot, attemptedPatch, undefined, {
+>   recordInStore: true,
+> });
+> ```
 
 ---
 
@@ -201,5 +209,5 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
 
 ## Architectural Guardrail Checklist
 - **`R4` (`viewport-features-isolated`) & `R5` (`no-three-in-features`):** `apps/web/src/app/**` imports **only** `@spriter/shared` and `react` (zero `three`, `@react-three/*`, `features/`, `adapters/`, or `viewport/` imports).
-- **Blob Memory Safety:** `LiveWorkspaceShell` invokes `controller.dispose()` on unmount; `LiveModelSessionController` revokes any previous controller-owned `blob:` URL on upload replacement, model switch, refresh, logout, or dispose.
+- **Blob Memory Safety:** Passing `localObjectUrl` to `handleModelUploaded(model, localObjectUrl)` transfers ownership to `LiveModelSessionController` — if `model.downloadUrl` takes precedence over a distinct `blob:` `localObjectUrl`, the superseded blob URL is revoked immediately, and any adopted blob URL is revoked on replacement, model switch, refresh, logout, or `LiveWorkspaceShell` unmount (`controller.dispose()`).
 - **Verification:** Run `npm run typecheck && npm run verify && npm run build:web` after applying the wiring.

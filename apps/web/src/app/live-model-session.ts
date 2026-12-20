@@ -26,6 +26,15 @@ export interface LiveModelSessionStorePort {
   clearAll(): void;
 }
 
+export interface HandleDragConflictOptions {
+  /**
+   * Opt-in flag to also forward the conflict into `AnnotationWorkspaceStore.recordConflict(...)`.
+   * Defaults to `false` so callers without a store-driven conflict modal consumer do not leave
+   * an orphaned `activeConflict` stuck in the store.
+   */
+  recordInStore?: boolean;
+}
+
 export interface LiveModelSessionOptions {
   mode: LiveModelSessionMode;
   initialModelId: string;
@@ -43,6 +52,10 @@ function defaultRevokeObjectUrl(url: string): void {
   if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
     URL.revokeObjectURL(url);
   }
+}
+
+function isBlobUrl(url: string): boolean {
+  return url.startsWith('blob:');
 }
 
 function formatErrorMessage(prefix: string, error: unknown): string {
@@ -108,10 +121,15 @@ export class LiveModelSessionController {
   /**
    * Hydrates or switches the active 3D model.
    * - In `live` mode with `resolver.getModel`, fetches `ModelSummaryDto` and applies `downloadUrl || fallbackModelUrl`.
-   * - In `demo` mode (or when `getModel` is absent), updates `activeModelId` with `fallbackModelUrl`.
+   * - In `demo` mode (or when `getModel` is absent), updates `activeModelId` with `fallbackModelUrl`
+   *   and sets `modelName` to `fallbackName` (if provided), `defaultModelName` (for the initial model ID),
+   *   or `modelId` — never carrying over an unrelated previous model's filename.
    * - Race-safe: stale resolutions or rejections from superseded calls are ignored.
    */
-  public readonly loadModel = async (modelId: string): Promise<void> => {
+  public readonly loadModel = async (
+    modelId: string,
+    fallbackName?: string,
+  ): Promise<void> => {
     const normalizedId = modelId.trim();
     if (!normalizedId) {
       this.setState({
@@ -125,11 +143,13 @@ export class LiveModelSessionController {
     this.inFlightRefresh = null;
 
     if (this.mode !== 'live' || typeof this.resolver?.getModel !== 'function') {
+      const resolvedFallbackName =
+        fallbackName?.trim() ||
+        (normalizedId === this.defaultModelId ? this.defaultModelName : normalizedId);
       this.revokeOwnedBlobUrl();
       this.setState({
         activeModelId: normalizedId,
-        modelName:
-          normalizedId === this.defaultModelId ? this.defaultModelName : this.state.modelName,
+        modelName: resolvedFallbackName,
         modelUrl: this.fallbackModelUrl,
         isRefreshingUrl: false,
         urlError: null,
@@ -148,11 +168,16 @@ export class LiveModelSessionController {
         return;
       }
 
+      const resolvedId = model.id?.trim() || normalizedId;
+      const resolvedName =
+        model.name?.trim() ||
+        fallbackName?.trim() ||
+        (resolvedId === this.defaultModelId ? this.defaultModelName : resolvedId);
       const resolvedUrl = model.downloadUrl?.trim() || this.fallbackModelUrl;
       this.revokeOwnedBlobUrl();
       this.setState({
-        activeModelId: model.id?.trim() || normalizedId,
-        modelName: model.name?.trim() || this.state.modelName,
+        activeModelId: resolvedId,
+        modelName: resolvedName,
         modelUrl: resolvedUrl,
         isRefreshingUrl: false,
         urlError: null,
@@ -172,7 +197,12 @@ export class LiveModelSessionController {
   /**
    * Immediately switches the active 3D viewport to a newly uploaded model (`UI-03`).
    * Prefers `model.downloadUrl`, falling back to `localObjectUrl`, then `fallbackModelUrl`.
-   * Revokes any previously adopted blob object URL when replaced.
+   *
+   * **Ownership contract:** Passing `localObjectUrl` transfers ownership of that object URL
+   * to `LiveModelSessionController`. Any previously adopted blob URL is revoked when replaced,
+   * and if `model.downloadUrl` takes precedence while `localObjectUrl` is a distinct `blob:` URL,
+   * the superseded `localObjectUrl` is revoked immediately via `revokeObjectUrl` so callers
+   * cannot leak blob memory.
    */
   public readonly handleModelUploaded = (
     model: ModelSummaryDto,
@@ -190,6 +220,14 @@ export class LiveModelSessionController {
     this.ownedBlobUrl = nextOwnedBlobUrl;
     if (previousOwnedBlobUrl && previousOwnedBlobUrl !== nextOwnedBlobUrl) {
       this.revokeObjectUrlFn(previousOwnedBlobUrl);
+    }
+    if (
+      downloadUrl &&
+      isBlobUrl(localUrl) &&
+      localUrl !== downloadUrl &&
+      localUrl !== previousOwnedBlobUrl
+    ) {
+      this.revokeObjectUrlFn(localUrl);
     }
 
     this.setState({
@@ -295,26 +333,33 @@ export class LiveModelSessionController {
   };
 
   /**
-   * Unified 409 drag-conflict seam (`UI-12`): forwards conflict details to
-   * `AnnotationWorkspaceStore.recordConflict(...)` when attached and surfaces a workspace notice.
+   * Unified 409 drag-conflict seam (`UI-12`): surfaces a clean `viewportNotice` by default
+   * without leaving an orphaned `activeConflict` stuck in `AnnotationWorkspaceStore`.
+   *
+   * Pass `{ recordInStore: true }` as the 4th argument to opt into forwarding the cloned
+   * conflict payload to `store.recordConflict(...)` once a UI component consumes
+   * `store.getActiveConflict()`.
    */
   public readonly handleDragConflict = (
     serverSnapshot: AnnotationDomainSnapshot,
     attemptedPatch?: ConflictContext['attemptedPatch'],
     noticeMessage?: string,
+    options?: HandleDragConflictOptions,
   ): void => {
-    const clonedSnapshot = structuredClone(serverSnapshot);
-    const clonedPatch = attemptedPatch ? structuredClone(attemptedPatch) : {};
+    if (options?.recordInStore && this.store) {
+      const clonedSnapshot = structuredClone(serverSnapshot);
+      const clonedPatch = attemptedPatch ? structuredClone(attemptedPatch) : {};
 
-    this.store?.recordConflict({
-      annotationId: clonedSnapshot.id,
-      attemptedPatch: clonedPatch,
-      serverSnapshot: clonedSnapshot,
-    });
+      this.store.recordConflict({
+        annotationId: clonedSnapshot.id,
+        attemptedPatch: clonedPatch,
+        serverSnapshot: clonedSnapshot,
+      });
+    }
 
     const resolvedNotice =
       noticeMessage?.trim() ||
-      `Annotation conflict (v${clonedSnapshot.version}): updated by another user. Review latest server version.`;
+      `Annotation conflict (v${serverSnapshot.version}): updated by another user. Review latest server version.`;
 
     this.setState({ viewportNotice: resolvedNotice });
   };

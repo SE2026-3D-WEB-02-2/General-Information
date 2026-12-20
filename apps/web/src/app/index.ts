@@ -5,6 +5,7 @@ export {
 
 export {
   LiveModelSessionController,
+  type HandleDragConflictOptions,
   type LiveModelSessionMode,
   type LiveModelSessionOptions,
   type LiveModelSessionState,
