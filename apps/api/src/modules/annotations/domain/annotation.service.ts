@@ -156,6 +156,18 @@ export class AnnotationService {
     };
   }
 
+  /**
+   * [A10] Async operational telemetry entrypoint: delegates to live SQL aggregation when the
+   * configured repository provides `getOperationalTelemetryFromDb` (PostgreSQL mode) and falls
+   * back to synchronous in-memory aggregation otherwise.
+   */
+  public async getOperationalTelemetryAsync(): Promise<OperationalTelemetryDto> {
+    if (typeof this.repo.getOperationalTelemetryFromDb === 'function') {
+      return this.repo.getOperationalTelemetryFromDb(this.clock.now());
+    }
+    return this.getOperationalTelemetry();
+  }
+
   private toDomainSnapshot(row: InternalDbAnnotationRecord): AnnotationDomainSnapshot {
     // Information Hiding: strips `internal_storage_bucket_token` and maps DB snake_case to domain contract
     return {

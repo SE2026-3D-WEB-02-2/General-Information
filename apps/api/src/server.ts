@@ -4,7 +4,14 @@ import path from 'node:path';
 import { URL, fileURLToPath } from 'node:url';
 import { Server as SocketIoServer } from 'socket.io';
 import type { RoomJoinAck, RoomJoinPayload, ServerRealtimeEvent } from '@spriter/shared';
+import { type PgSqlExecutor } from './db/pg-executor.ts';
+import {
+  createPostgresStorage,
+  type PostgresStorageBundle,
+} from './db/postgres-storage-factory.ts';
 import { MAX_API_JSON_BODY_BYTES, SpriterApiApplication } from './http/app-router.ts';
+import { type InMemoryAnnotationRepository } from './modules/annotations/adapters/in-memory.repository.ts';
+import { type AnnotationRepositoryPort } from './modules/annotations/domain/ports.ts';
 
 function extractSocketToken(handshake: {
   auth?: Record<string, unknown>;
@@ -21,12 +28,68 @@ function extractSocketToken(handshake: {
   return '';
 }
 
-export function startSpriterHttpServer(
+export interface StartSpriterServerWithStorageOptions {
+  databaseUrl?: string;
+  executor?: PgSqlExecutor;
+  runMigrations?: boolean;
+  migrationsDir?: string;
+  seedDefaults?: boolean;
+  corsOrigin?: string;
+  internalAdminToken?: string;
+  recordPublishedHistory?: boolean;
+  registerSignalHandlers?: boolean;
+}
+
+export async function createRuntimeSpriterApp(
+  options?: Omit<StartSpriterServerWithStorageOptions, 'corsOrigin' | 'registerSignalHandlers'>,
+): Promise<{
+  app: SpriterApiApplication<AnnotationRepositoryPort>;
+  storageMode: 'postgres' | 'memory';
+  storage?: PostgresStorageBundle;
+}> {
+  const resolvedDatabaseUrl = (options?.databaseUrl ?? process.env.DATABASE_URL)?.trim();
+  const usePostgres = Boolean(options?.executor || resolvedDatabaseUrl);
+  const recordPublishedHistory = options?.recordPublishedHistory ?? false;
+
+  if (!usePostgres) {
+    const app = new SpriterApiApplication({
+      recordPublishedHistory,
+      internalAdminToken: options?.internalAdminToken,
+    });
+    return { app, storageMode: 'memory' };
+  }
+
+  const storage = await createPostgresStorage({
+    databaseUrl: resolvedDatabaseUrl,
+    executor: options?.executor,
+    runMigrations: options?.runMigrations ?? true,
+    migrationsDir: options?.migrationsDir,
+    seedDefaults: options?.seedDefaults ?? process.env.NODE_ENV !== 'production',
+  });
+
+  const app = new SpriterApiApplication({
+    annotationRepo: storage.annotationRepo,
+    userRepo: storage.userRepo,
+    modelRepo: storage.modelRepo,
+    recordPublishedHistory,
+    internalAdminToken: options?.internalAdminToken,
+    onClose: () => storage.close(),
+  });
+
+  return { app, storageMode: 'postgres', storage };
+}
+
+export function startSpriterHttpServer<
+  TAnnotationRepo extends AnnotationRepositoryPort = InMemoryAnnotationRepository,
+>(
   port = Number(process.env.PORT ?? 4000),
-  options?: { app?: SpriterApiApplication; corsOrigin?: string },
+  options?: { app?: SpriterApiApplication<TAnnotationRepo>; corsOrigin?: string },
 ) {
   // Disable in-memory event history retention in the live HTTP/Socket.io server to prevent unbounded RAM growth.
-  const app = options?.app ?? new SpriterApiApplication({ recordPublishedHistory: false });
+  const app = (options?.app ??
+    new SpriterApiApplication({
+      recordPublishedHistory: false,
+    })) as SpriterApiApplication<TAnnotationRepo>;
   // Wildcard CORS ('*') is intended for local development / docker-compose demo;
   // set CORS_ALLOW_ORIGIN explicitly when deploying behind a public origin.
   const corsOrigin = options?.corsOrigin ?? process.env.CORS_ALLOW_ORIGIN ?? '*';
@@ -257,6 +320,7 @@ export function startSpriterHttpServer(
     await new Promise<void>((resolve) => {
       io.close(() => resolve());
     });
+    await app.close();
   };
 
   server.on('close', () => {
@@ -265,6 +329,7 @@ export function startSpriterHttpServer(
       app.purgeWorker.stop();
       app.realtimeGateway.attachExternalIo(undefined);
       io.close();
+      void app.close().catch(() => {});
     }
   });
 
@@ -275,6 +340,69 @@ export function startSpriterHttpServer(
   });
 
   return { server, app, io, close };
+}
+
+/**
+ * Bootstraps the Spriter HTTP + Socket.io server with storage selected from `DATABASE_URL`
+ * (or injected `PgSqlExecutor`): uses PostgreSQL 16 when configured, and falls back to
+ * in-memory repositories when `DATABASE_URL` is unset. Ensures clean pool teardown on `close()`
+ * and optional `SIGINT`/`SIGTERM` graceful shutdown.
+ */
+export async function startSpriterServerWithStorage(
+  port = Number(process.env.PORT ?? 4000),
+  options?: StartSpriterServerWithStorageOptions,
+) {
+  const { app, storageMode, storage } = await createRuntimeSpriterApp(options);
+
+  let started: ReturnType<typeof startSpriterHttpServer<AnnotationRepositoryPort>>;
+  try {
+    started = startSpriterHttpServer(port, {
+      app,
+      corsOrigin: options?.corsOrigin,
+    });
+  } catch (err) {
+    await app.close().catch(() => {});
+    throw err;
+  }
+
+  let signalHandlersRemoved = false;
+  let onSignal: (() => void) | undefined;
+
+  const removeSignalHandlers = () => {
+    if (signalHandlersRemoved || !onSignal) return;
+    signalHandlersRemoved = true;
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
+  };
+
+  const close = async (): Promise<void> => {
+    removeSignalHandlers();
+    await started.close();
+    if (storage) {
+      await storage.close();
+    }
+  };
+
+  if (options?.registerSignalHandlers) {
+    onSignal = () => {
+      void close().then(
+        () => process.exit(0),
+        (err) => {
+          console.error('❌ Error during graceful server shutdown:', err);
+          process.exit(1);
+        },
+      );
+    };
+    process.once('SIGINT', onSignal);
+    process.once('SIGTERM', onSignal);
+  }
+
+  return {
+    ...started,
+    storageMode,
+    storage,
+    close,
+  };
 }
 
 /**
@@ -336,5 +464,14 @@ export function isDirectExecutionEntrypoint(
 }
 
 if (isDirectExecutionEntrypoint(import.meta.url)) {
-  startSpriterHttpServer();
+  void startSpriterServerWithStorage(Number(process.env.PORT ?? 4000), {
+    registerSignalHandlers: true,
+  })
+    .then(({ storageMode }) => {
+      console.log(`🗄️  Spriter API storage mode: ${storageMode}`);
+    })
+    .catch((err) => {
+      console.error('❌ Failed to start Spriter Backend API:', err);
+      process.exit(1);
+    });
 }

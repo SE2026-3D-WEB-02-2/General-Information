@@ -28,6 +28,28 @@ export type LoginOutcome =
   | { status: 'OK'; session: AuthSessionResponseDto }
   | { status: 'UNAUTHORIZED'; message: string };
 
+/**
+ * Pure duck-typed check for duplicate-email uniqueness errors from persistence adapters
+ * (e.g. `DuplicateUserEmailError` with `code: 'EMAIL_ALREADY_EXISTS'` / `pgCode: '23505'`,
+ * or raw PostgreSQL `23505` unique_violation on an email constraint) without importing
+ * adapter modules (`R3: domain-is-pure`).
+ */
+function isDuplicateEmailPersistenceError(err: unknown): boolean {
+  if (typeof err !== 'object' || err === null) {
+    return false;
+  }
+  const candidate = err as { code?: unknown; pgCode?: unknown; constraint?: unknown };
+  if (candidate.code === 'EMAIL_ALREADY_EXISTS' || candidate.pgCode === '23505') {
+    return true;
+  }
+  if (candidate.code === '23505') {
+    const constraint =
+      typeof candidate.constraint === 'string' ? candidate.constraint.toLowerCase() : '';
+    return constraint.length === 0 || constraint.includes('email');
+  }
+  return false;
+}
+
 export class AuthService {
   private readonly userRepo: UserRepositoryPort;
   private readonly jwtSecret: string;
@@ -201,7 +223,14 @@ export class AuthService {
       created_at: nowIso,
     };
 
-    await this.userRepo.insert(record);
+    try {
+      await this.userRepo.insert(record);
+    } catch (err) {
+      if (isDuplicateEmailPersistenceError(err)) {
+        return { status: 'EMAIL_EXISTS', message: `Email "${email}" is already registered.` };
+      }
+      throw err;
+    }
     const user = this.toUserSummary(record);
     return {
       status: 'OK',
