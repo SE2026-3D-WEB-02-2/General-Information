@@ -102,17 +102,23 @@ export class AnnotationThreadPanelController {
       throw new Error(`CONCURRENCY_CONFLICT:v${result.serverSnapshot.version}`);
     }
 
+    this.conflictSnapshot = null;
     this.pendingStatusAttempt = null;
     throw new Error(`API_REJECTED:${result.errorCode}`);
   }
 
   /**
    * Resolves a 409 Conflict by accepting the server's latest snapshot and re-applying
-   * the user's pending status change on top of `conflictSnapshot.version` (if still allowed by policy).
+   * the user's pending status change on top of the latest known version (if policy still allows it).
    */
-  public async retryPendingStatusOnLatestVersion(): Promise<void> {
+  public async retryPendingStatusOnLatestVersion(realtimeSnapshot?: AnnotationDomainSnapshot): Promise<void> {
     if (!this.conflictSnapshot || !this.pendingStatusAttempt) {
       throw new Error('NO_ACTIVE_CONFLICT_TO_RETRY');
+    }
+    const conflict = this.conflictSnapshot;
+    if (realtimeSnapshot?.id === conflict.id && realtimeSnapshot.modelId === conflict.modelId &&
+        shouldApplyIncomingSnapshot(conflict.version, realtimeSnapshot.version)) {
+      this.conflictSnapshot = realtimeSnapshot;
     }
     const latest = this.conflictSnapshot;
     const pending = this.pendingStatusAttempt;
@@ -121,7 +127,6 @@ export class AnnotationThreadPanelController {
       throw new Error(`DOMAIN_PRECHECK_REJECTED:${check.reasonCode}`);
     }
     this.currentAnnotation = latest;
-    this.conflictSnapshot = null;
     await this.updateStatus(pending);
   }
 
