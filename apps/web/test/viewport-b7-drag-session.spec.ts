@@ -12,6 +12,46 @@ const pin = (status: ViewportPinMarker['status']): ViewportPinMarker => ({
   selected: true,
 });
 
+/**
+ * A window that runs capture listeners before bubble listeners, as a browser does for a key pressed
+ * somewhere in the page. Node's EventTarget has no DOM tree, so it would run them in registration order.
+ */
+class FakeWindow extends EventTarget {
+  private readonly capturing = new EventTarget();
+  public override addEventListener(type: string, listener: EventListener, options?: boolean | AddEventListenerOptions): void {
+    const capture = typeof options === 'object' ? options.capture : options;
+    if (capture) this.capturing.addEventListener(type, listener);
+    else super.addEventListener(type, listener);
+  }
+  public override removeEventListener(type: string, listener: EventListener, options?: boolean | EventListenerOptions): void {
+    const capture = typeof options === 'object' ? options.capture : options;
+    if (capture) this.capturing.removeEventListener(type, listener);
+    else super.removeEventListener(type, listener);
+  }
+  public key(type: 'keydown' | 'keyup', key: string, repeat = false): Event {
+    const event = Object.assign(new Event(type, { cancelable: true }), { key, repeat });
+    let stopped = false;
+    event.stopPropagation = event.stopImmediatePropagation = () => { stopped = true; };
+    this.capturing.dispatchEvent(event);
+    if (!stopped) super.dispatchEvent(event);
+    return event;
+  }
+}
+
+/** One drag plus a workspace shortcut handler that was on the window first, like CollaborationWorkspace. */
+function dragWithWorkspaceShortcuts() {
+  const element = new EventTarget();
+  const win = new FakeWindow();
+  const calls: string[] = [];
+  win.addEventListener('keydown', (e) => calls.push(`workspace:${(e as KeyboardEvent).key}`));
+  const detach = attachDragPointerListeners(element, win, {
+    onMove: () => calls.push('move'),
+    onUp: () => calls.push('up'),
+    onCancel: () => calls.push('cancel'),
+  }, 1);
+  return { element, win, calls, detach };
+}
+
 /** Pointer travel of a real drag (well past the 5 px click tolerance). */
 const DRAG_PX = 20;
 
@@ -187,5 +227,42 @@ describe('[B7] Dragging a pin on the canvas goes through evaluateAnnotationMutat
     assert.deepEqual(session.preview().position, [2, 0, 0], 'the user is still dragging');
     session.move({ position: [5, 1, 0], normal: [1, 0, 0] }, DRAG_PX);
     assert.deepEqual(session.release(), { outcome: 'NO_MOVE' });
+  });
+
+  it('B7-18 Escape during a drag cancels it, never reaches the workspace (the pin stays selected), and the later pointerup saves nothing (#50)', () => {
+    const { element, win, calls } = dragWithWorkspaceShortcuts();
+    element.dispatchEvent(Object.assign(new Event('pointermove'), { pointerId: 1 }));
+    const escape = win.key('keydown', 'Escape');
+    win.dispatchEvent(Object.assign(new Event('pointerup'), { pointerId: 1 }));
+    assert.deepEqual(calls, ['move', 'cancel']);
+    assert.equal(escape.defaultPrevented, true);
+  });
+
+  it('B7-19 holding Escape down: the auto-repeated keydowns after the cancel do not deselect the pin either; a new press does reach the workspace', () => {
+    const { win, calls, detach } = dragWithWorkspaceShortcuts();
+    win.key('keydown', 'Escape');
+    detach(); // the effect cleanup runs as soon as the drag state is cleared
+    win.key('keydown', 'Escape', true);
+    win.key('keydown', 'Escape', true);
+    assert.deepEqual(calls, ['cancel']);
+    win.key('keyup', 'Escape');
+    win.key('keydown', 'Escape');
+    assert.deepEqual(calls, ['cancel', 'workspace:Escape']);
+  });
+
+  it('B7-20 if the keyup is lost (window lost focus), the next new Escape press still reaches the workspace', () => {
+    const { win, calls } = dragWithWorkspaceShortcuts();
+    win.key('keydown', 'Escape');
+    win.key('keydown', 'Escape');
+    assert.deepEqual(calls, ['cancel', 'workspace:Escape']);
+  });
+
+  it('B7-21 other keys pass through and keep the drag; without a drag Escape belongs to the workspace', () => {
+    const { win, calls, detach } = dragWithWorkspaceShortcuts();
+    win.key('keydown', 'a');
+    assert.deepEqual(calls, ['workspace:a']);
+    detach(); // drag over
+    win.key('keydown', 'Escape');
+    assert.deepEqual(calls, ['workspace:a', 'workspace:Escape']);
   });
 });
