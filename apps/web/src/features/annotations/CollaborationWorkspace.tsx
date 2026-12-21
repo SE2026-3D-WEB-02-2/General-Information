@@ -6,6 +6,7 @@ import {
   type AuthSessionResponseDto,
   type ExportFileV1,
   type ImportItemError,
+  type ModelSummaryDto,
   canActorModifyAnnotation,
   evaluateAnnotationMutation,
   validateExportPayload,
@@ -100,6 +101,13 @@ export interface CollaborationWorkspaceProps {
   store: AnnotationWorkspaceStore;
   bridge: ViewportBridge;
   modelId: string;
+  modelName?: string;
+  modelNotice?: string | null;
+  modelUrlError?: string | null;
+  onDismissModelNotice?: () => void;
+  onModelUploaded?: (model: ModelSummaryDto, localObjectUrl?: string) => void;
+  onSelectModel?: (modelId: string) => Promise<void>;
+  onLogoutReset?: () => void;
   mode: SessionMode;
   createSocket?: SocketFactory;
   onDemoPick?: () => void;
@@ -107,11 +115,15 @@ export interface CollaborationWorkspaceProps {
   viewport?: ReactNode;
 }
 
-export function CollaborationWorkspace({ api, store, bridge, modelId, mode, createSocket, onDemoPick, viewport }: CollaborationWorkspaceProps) {
+export function CollaborationWorkspace({
+  api, store, bridge, modelId, modelName, modelNotice, modelUrlError, onDismissModelNotice,
+  onModelUploaded, onSelectModel, onLogoutReset, mode, createSocket, onDemoPick, viewport,
+}: CollaborationWorkspaceProps) {
   const revision = useSyncExternalStore(store.subscribe, store.getRevision, store.getRevision);
   const [session, setSession] = useState<AuthSessionResponseDto | null>(mode === 'demo' ? demoSession : null);
-  const [activeModelId, setActiveModelId] = useState(modelId);
-  const [modelName, setModelName] = useState('turbine_housing_v1.glb');
+  const [localModel, setLocalModel] = useState<ModelSummaryDto | null>(null);
+  const activeModelId = localModel?.id ?? modelId;
+  const activeModelName = modelName ?? localModel?.name ?? 'turbine_housing_v1.glb';
   const [filter, setFilter] = useState<Filter>('ALL');
   const [query, setQuery] = useState('');
   const [isLoadingAnnotations, setLoadingAnnotations] = useState(true);
@@ -137,6 +149,7 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
   const [authEmail, setAuthEmail] = useState('');
   const [authPassword, setAuthPassword] = useState('');
   const [authName, setAuthName] = useState('');
+  const sessionGeneration = useRef(0);
   const importInputRef = useRef<HTMLInputElement>(null);
   const annotationListRef = useRef<HTMLDivElement>(null);
   const filterRef = useRef<HTMLSelectElement>(null);
@@ -213,8 +226,24 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
       api.setAccessToken(result.accessToken);
       setSession(result);
       setAuthPassword('');
+      if (mode === 'live') void onSelectModel?.(activeModelId);
     } catch (error) { setWorkspaceError(errorMessage(error)); }
     finally { setOperation(null); }
+  }
+
+  function logout() {
+    sessionGeneration.current += 1;
+    api.setAccessToken(null);
+    setSession(null);
+    if (onLogoutReset) onLogoutReset();
+    else {
+      bridge.setPlacementMode(false);
+      store.clearAll();
+    }
+    setLocalModel(null);
+    setPlacementArmed(false);
+    setShowUpload(false);
+    setUploadFile(null);
   }
 
   async function createAnnotation(event: React.FormEvent) {
@@ -346,17 +375,34 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
   async function uploadModel(event: React.FormEvent) {
     event.preventDefault();
     if (!uploadFile || working) return;
+    const generation = sessionGeneration.current;
     setOperation('upload'); setNotice(''); setWorkspaceError(''); setUploadError(''); setUploadProgress(0);
     try {
       const demoUpload = async (_url: string, _file: File, onProgress: (percent: number) => void) => { onProgress(100); };
       const uploader = mode === 'demo' ? new ModelUploadService(api, demoUpload) : new ModelUploadService(api);
-      const model = await uploader.upload(uploadFile, setUploadProgress);
+      const model = await uploader.upload(uploadFile, (progress) => {
+        if (generation === sessionGeneration.current) setUploadProgress(progress);
+      });
+      if (generation !== sessionGeneration.current) return;
+      bridge.setPlacementMode(false);
       store.clearAll();
-      setActiveModelId(model.id);
-      setModelName(model.name);
+      setPlacementArmed(false);
+      setInitialComment('');
+      setConflictController(null);
+      setShowConflict(false);
+      setConflictError('');
+      onDismissModelNotice?.();
+      if (onModelUploaded) {
+        const localUrl = model.downloadUrl ? undefined : URL.createObjectURL(uploadFile);
+        onModelUploaded(model, localUrl);
+      } else {
+        setLocalModel(model);
+      }
       setShowUpload(false); setUploadFile(null);
       setNotice('Model đã sẵn sàng để review.');
-    } catch (error) { setUploadError(errorMessage(error)); }
+    } catch (error) {
+      if (generation === sessionGeneration.current) setUploadError(errorMessage(error));
+    }
     finally { setOperation(null); }
   }
 
@@ -434,14 +480,14 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
     <header className="topbar">
       <div className="brand"><span className="brand__mark" aria-hidden="true"><span /></span><span>spriter<span className="brand__period">.</span></span></div>
       <span className="topbar__divider" />
-      <div className="project-title"><span>Không gian đánh giá</span><strong>{modelName}</strong></div>
+      <div className="project-title"><span>Không gian đánh giá</span><strong>{activeModelName}</strong></div>
       <div className="topbar__spacer" />
       <span className="demo-pill"><span /> {mode === 'demo' ? 'Dữ liệu mẫu' : 'API trực tiếp'}</span>
       <button className="toolbar-button" type="button" onClick={() => void exportJson()} disabled={working}>Xuất JSON</button>
       <button className="toolbar-button" type="button" onClick={() => importInputRef.current?.click()} disabled={working}>Nhập JSON</button>
       <input ref={importInputRef} className="sr-only" tabIndex={-1} type="file" accept=".json,application/json" aria-label="Chọn file JSON để nhập" onChange={(event) => void readImport(event.target.files?.[0])} />
       <button className="toolbar-button" type="button" onClick={() => setShowUpload(true)}>{isUploadingModel ? 'Đang tải model…' : 'Tải model'}</button>
-      <button className="avatar avatar--mint avatar-button" type="button" title="Đăng xuất" aria-label={`Đăng xuất ${session.user.name}`} onClick={() => { setSession(null); store.clearAll(); }}>{initials(session.user.name)}</button>
+      <button className="avatar avatar--mint avatar-button" type="button" title="Đăng xuất" aria-label={`Đăng xuất ${session.user.name}`} onClick={logout}>{initials(session.user.name)}</button>
     </header>
 
     <main className="workspace">
@@ -475,6 +521,11 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
         {workspaceError && <div className="notice notice--error">
           <span role="alert">{workspaceError}</span>
           <button type="button" onClick={() => setWorkspaceError('')} aria-label="Đóng thông báo lỗi">×</button>
+        </div>}
+        {modelUrlError && <div className="notice notice--error"><span role="alert">{modelUrlError}</span></div>}
+        {modelNotice && <div className="notice">
+          <span role="status">{modelNotice}</span>
+          {onDismissModelNotice && <button type="button" onClick={onDismissModelNotice} aria-label="Đóng thông báo 3D">×</button>}
         </div>}
         {(notice || conflictSnapshot) && <div className="notice">
           <div>

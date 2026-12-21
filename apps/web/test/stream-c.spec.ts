@@ -4,6 +4,7 @@ import type { AnnotationDomainSnapshot, RoomJoinAck, RoomJoinPayload, ServerReal
 import { AnnotationWorkspaceStore } from '../src/app/annotation-store.ts';
 import { FakeWorkspaceApi } from '../src/adapters/fake-workspace-api.ts';
 import { ApiClientError, HttpAnnotationApi } from '../src/adapters/http-annotation-api.ts';
+import { createModelDownloadFetch } from '../src/adapters/model-download.ts';
 import { ModelUploadService } from '../src/adapters/model-upload.ts';
 import { SocketRealtimeAdapter, type SocketLike } from '../src/adapters/socket-realtime-adapter.ts';
 import { AnnotationThreadPanelController } from '../src/features/annotations/AnnotationThreadController.ts';
@@ -226,6 +227,77 @@ describe('Stream C — collaboration workflow', () => {
     assert.equal(invalid.ok, false);
     if (!invalid.ok) assert.equal(invalid.errorCode, 'MISSING_RESOLUTION_COMMENT');
     assert.match(calls[0]!.url, /\/api\/v1\/annotations\/ann-c-test$/);
+  });
+
+  it('issue #53: loads the uploaded model by ID and authenticates the encoded metadata endpoint', async () => {
+    const fake = new FakeWorkspaceApi();
+    const seeded = await fake.getModel('model-gltf-01');
+    const file = new File(['fixture'], 'fixture.glb');
+    const uploader = new ModelUploadService(fake, async () => {}, async () => '0'.repeat(64));
+    const uploaded = await uploader.upload(file, () => {});
+    assert.equal(uploaded.name, file.name);
+    assert.deepEqual(await fake.getModel(uploaded.id), uploaded);
+    assert.deepEqual(await fake.getModel(seeded.id), seeded);
+
+    const serverModel = { ...uploaded, downloadUrl: 'https://storage.example/model.glb' };
+    const api = new HttpAnnotationApi('https://api.example', async (url, init) => {
+      assert.equal(String(url), 'https://api.example/api/v1/models/model%20%2F%2053');
+      assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer fixture-token');
+      return Response.json(serverModel);
+    });
+    api.setAccessToken('fixture-token');
+    assert.deepEqual(await api.getModel('model / 53'), serverModel);
+  });
+
+  it('issue #53: recovers from one 403, ignores superseded loads, and rearms after success', async () => {
+    const active = { activeModelId: 'model-53', modelUrl: '/expired.glb', isRefreshingUrl: false };
+    let status = 403;
+    let requestCount = 0;
+    const fetchModel = createModelDownloadFetch(
+      () => active,
+      async () => {
+        requestCount += 1;
+        active.modelUrl = '/replacement-' + requestCount + '.glb';
+        return active.modelUrl;
+      },
+      async () => new Response(null, { status }),
+    );
+
+    const aborted = new AbortController();
+    aborted.abort();
+    await fetchModel(active.modelUrl, { signal: aborted.signal });
+    await fetchModel('/superseded.glb');
+    active.isRefreshingUrl = true;
+    await fetchModel(active.modelUrl);
+    assert.equal(requestCount, 0);
+
+    active.isRefreshingUrl = false;
+    assert.equal((await fetchModel(active.modelUrl)).status, 403);
+    assert.equal(active.modelUrl, '/replacement-1.glb');
+    await fetchModel(active.modelUrl);
+    assert.equal(requestCount, 1, 'a second 403 leaves manual retry available');
+    status = 200;
+    await fetchModel(active.modelUrl);
+    status = 403;
+    await fetchModel(active.modelUrl);
+    assert.equal(requestCount, 2, 'success re-enables auto renewal');
+  });
+
+  it('issue #53: realtime catch-up after stop cannot add pins from an old model', async () => {
+    const store = new AnnotationWorkspaceStore(new FakeViewportBridge());
+    const fake = new FakeWorkspaceApi();
+    const socket: SocketLike = { connected: false, on() {}, off() {}, emit() {} };
+    let resolvePage!: (page: Awaited<ReturnType<typeof fake.listAnnotations>>) => void;
+    fake.listAnnotations = () => new Promise((resolve) => { resolvePage = resolve; });
+    const adapter = new SocketRealtimeAdapter(socket, base.modelId, store, fake);
+    adapter.start();
+    const pending = adapter.catchUp();
+    adapter.stop();
+    const nextModelPin = { ...base, id: 'new-model-pin', modelId: 'new-model' };
+    store.upsertSnapshot(nextModelPin);
+    resolvePage({ items: [base], nextCursor: null, totalCount: 1, serverTime: base.updatedAt });
+    await pending;
+    assert.deepEqual(store.getAnnotations(), [nextModelPin]);
   });
 
   it('C6: upload flow hashes, requests URL, PUTs binary with progress, then confirms', async () => {
