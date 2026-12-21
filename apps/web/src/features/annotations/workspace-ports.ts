@@ -18,6 +18,7 @@ import type {
 import type { AnnotationApiPort } from './AnnotationThreadController.ts';
 
 export interface WorkspaceApiPort extends AnnotationApiPort {
+  getModel?(modelId: string): Promise<ModelSummaryDto>;
   listAnnotations(modelId: string, query?: ListAnnotationsQueryDto): Promise<PaginatedAnnotationsResponseDto>;
   createAnnotation(modelId: string, body: CreateAnnotationRequestDto): Promise<AnnotationDomainSnapshot>;
   addComment(annotationId: string, body: CreateCommentRequestDto): Promise<AnnotationDomainSnapshot>;

@@ -56,20 +56,29 @@ const seed: AnnotationDomainSnapshot[] = [
   },
 ];
 
-function clientError(statusCode: number, errorCode: 'VALIDATION_FAILED' | 'ANNOTATION_NOT_FOUND' | 'IMPORT_MODEL_HASH_MISMATCH' | 'IMPORT_VALIDATION_FAILED', message: string, extra: Record<string, unknown> = {}) {
+function clientError(statusCode: number, errorCode: 'VALIDATION_FAILED' | 'ANNOTATION_NOT_FOUND' | 'MODEL_NOT_FOUND' | 'IMPORT_MODEL_HASH_MISMATCH' | 'IMPORT_VALIDATION_FAILED', message: string, extra: Record<string, unknown> = {}) {
   return new ApiClientError(statusCode, { errorCode, message, ...extra });
 }
 
 /** Browser demo adapter. It deliberately keeps all data in memory. */
 export class FakeWorkspaceApi implements WorkspaceApiPort {
   private readonly annotations = new Map(seed.map((item) => [item.id, structuredClone(item)]));
+  private readonly pendingUploads = new Map<string, { name: string; storageKey: string }>();
   private user: UserSummary = { id: 'user-ui-hieu', email: 'hieu@spriter.local', name: 'Hồ Trọng Hiếu', role: 'REVIEWER' };
-  private model: ModelSummaryDto = {
+  private readonly initialModel: ModelSummaryDto = {
     id: MODEL_ID, name: 'turbine_housing_v1.glb', storageKey: 'demo/model.glb', fileSize: 14_520_832,
     fileHash: FILE_HASH, status: 'READY', uploadedBy: 'user-lead-nekover2', createdAt: '2026-10-24T00:00:00.000Z',
   };
 
+  private model = this.initialModel;
+
   setAccessToken(_token: string | null): void {}
+
+  async getModel(modelId: string): Promise<ModelSummaryDto> {
+    const model = modelId === MODEL_ID ? this.initialModel : this.model;
+    if (model.id !== modelId) throw clientError(404, 'MODEL_NOT_FOUND', 'Không tìm thấy model.');
+    return { ...model };
+  }
 
   async listAnnotations(modelId: string, query: ListAnnotationsQueryDto = {}): Promise<PaginatedAnnotationsResponseDto> {
     let items = Array.from(this.annotations.values()).filter((item) => item.modelId === modelId);
@@ -158,11 +167,16 @@ export class FakeWorkspaceApi implements WorkspaceApiPort {
   }
 
   async requestUploadUrl(body: RequestModelUploadUrlDto): Promise<PresignedUploadResponseDto> {
-    return { modelId: crypto.randomUUID(), uploadUrl: 'mock://spriter-upload', storageKey: `demo/${body.fileName}`, expiresInSeconds: 900, maxApiJsonBodyBytes: 1_048_576 };
+    const modelId = crypto.randomUUID();
+    const storageKey = 'demo/' + body.fileName;
+    this.pendingUploads.set(modelId, { name: body.fileName, storageKey });
+    return { modelId, uploadUrl: 'mock://spriter-upload', storageKey, expiresInSeconds: 900, maxApiJsonBodyBytes: 1_048_576 };
   }
 
   async confirmUpload(modelId: string, body: ConfirmModelUploadDto): Promise<ModelSummaryDto> {
-    this.model = { ...this.model, id: modelId, fileSize: body.fileSize, fileHash: body.fileHash, status: 'READY' };
-    return this.model;
+    const upload = this.pendingUploads.get(modelId);
+    if (upload) this.pendingUploads.delete(modelId);
+    this.model = { ...this.model, ...upload, id: modelId, fileSize: body.fileSize, fileHash: body.fileHash, status: 'READY' };
+    return { ...this.model };
   }
 }
