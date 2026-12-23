@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { type ReactNode, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   ALLOWED_TRANSITIONS,
   type AnnotationDomainSnapshot,
@@ -17,11 +17,15 @@ import { SocketRealtimeAdapter, type SocketLike } from '../../adapters/socket-re
 import type { ViewportBridge } from '@spriter/shared';
 import { AnnotationThreadPanelController } from './AnnotationThreadController.ts';
 import type { WorkspaceApiPort } from './workspace-ports.ts';
-import { annotationTitle, countAnnotationsByStatus, displayName, formatDate, initials, matchesAnnotationQuery, nextVisibleAnnotationId, statusLabels } from './annotation-view.ts';
+import {
+  annotationListMessage, annotationTitle, countAnnotationsByStatus, displayName, formatDate, initials,
+  matchesAnnotationQuery, nextVisibleAnnotationId, statusLabels, workspaceShortcut,
+} from './annotation-view.ts';
 import './collaboration.css';
 
 type Filter = 'ALL' | AnnotationStatus;
 type SessionMode = 'demo' | 'live';
+type WorkspaceOperation = 'comment' | 'upload' | 'other';
 type SocketFactory = (token: string) => { socket: SocketLike; disconnect(): void };
 
 const demoSession: AuthSessionResponseDto = {
@@ -52,12 +56,25 @@ function StatusBadge({ status }: { status: AnnotationStatus }) {
   return <span className="status-badge" data-pin-status={status}>{statusLabels[status]}</span>;
 }
 
-function Dialog({ title, onClose, children, role = 'dialog' }: { title: string; onClose: () => void; children: React.ReactNode; role?: 'dialog' | 'alertdialog' }) {
+function Dialog({ title, onClose, children, role = 'dialog', descriptionId, restoreFocus }: {
+  title: string;
+  onClose: () => void;
+  children: React.ReactNode;
+  role?: 'dialog' | 'alertdialog';
+  descriptionId?: string;
+  restoreFocus?: () => void;
+}) {
   const closeRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     const opener = document.activeElement;
     closeRef.current?.focus();
-    return () => { if (opener instanceof HTMLElement && opener.isConnected) opener.focus(); };
+    return () => {
+      if (opener instanceof HTMLElement && opener !== document.body && opener.isConnected) {
+        opener.focus();
+        if (document.activeElement === opener) return;
+      }
+      restoreFocus?.();
+    };
   }, []);
   function handleKeyDown(event: React.KeyboardEvent<HTMLElement>) {
     if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); onClose(); return; }
@@ -70,7 +87,7 @@ function Dialog({ title, onClose, children, role = 'dialog' }: { title: string; 
   }
   return (
     <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <section className="modal" role={role} aria-modal="true" aria-label={title} onKeyDown={handleKeyDown}>
+      <section className="modal" role={role} aria-modal="true" aria-label={title} aria-describedby={descriptionId} onKeyDown={handleKeyDown}>
         <div className="modal__header"><h2>{title}</h2><button type="button" ref={closeRef} className="icon-button" onClick={onClose} aria-label="Đóng hộp thoại">×</button></div>
         {children}
       </section>
@@ -86,18 +103,23 @@ export interface CollaborationWorkspaceProps {
   mode: SessionMode;
   createSocket?: SocketFactory;
   onDemoPick?: () => void;
+  /** Real 3D viewer (Stream B <ModelViewport />). When absent, the placeholder is shown. */
+  viewport?: ReactNode;
 }
 
-export function CollaborationWorkspace({ api, store, bridge, modelId, mode, createSocket, onDemoPick }: CollaborationWorkspaceProps) {
+export function CollaborationWorkspace({ api, store, bridge, modelId, mode, createSocket, onDemoPick, viewport }: CollaborationWorkspaceProps) {
   const revision = useSyncExternalStore(store.subscribe, store.getRevision, store.getRevision);
   const [session, setSession] = useState<AuthSessionResponseDto | null>(mode === 'demo' ? demoSession : null);
   const [activeModelId, setActiveModelId] = useState(modelId);
   const [modelName, setModelName] = useState('turbine_housing_v1.glb');
   const [filter, setFilter] = useState<Filter>('ALL');
   const [query, setQuery] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [working, setWorking] = useState(false);
+  const [isLoadingAnnotations, setLoadingAnnotations] = useState(true);
+  const [annotationLoadError, setAnnotationLoadError] = useState('');
+  const [annotationLoadAttempt, setAnnotationLoadAttempt] = useState(0);
+  const [operation, setOperation] = useState<WorkspaceOperation | null>(null);
   const [notice, setNotice] = useState('');
+  const [workspaceError, setWorkspaceError] = useState('');
   const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({});
   const [initialComment, setInitialComment] = useState('');
   const [placementArmed, setPlacementArmed] = useState(false);
@@ -116,6 +138,15 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
   const [authPassword, setAuthPassword] = useState('');
   const [authName, setAuthName] = useState('');
   const importInputRef = useRef<HTMLInputElement>(null);
+  const annotationListRef = useRef<HTMLDivElement>(null);
+  const filterRef = useRef<HTMLSelectElement>(null);
+  const conflictTriggerRef = useRef<HTMLButtonElement>(null);
+  const conflictDescriptionId = useId();
+  const statusDescriptionId = useId();
+
+  const working = operation !== null;
+  const isSubmittingComment = operation === 'comment';
+  const isUploadingModel = operation === 'upload';
 
   const annotations = useMemo(() => store.getAnnotations(), [store, revision]);
   const selected = store.getSelectedAnnotation();
@@ -127,14 +158,19 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
     .filter((item) => filter === 'ALL' || item.status === filter)
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)), [matches, filter]);
   const selectedIsVisible = visible.some((item) => item.id === selected?.id);
+  const listMessage = annotationListMessage(isLoadingAnnotations, annotationLoadError,
+    annotations.length, visible.length);
+  const conflictSnapshot = conflictController?.getConflictState();
+  const visibleConflict = showConflict ? conflictSnapshot : null;
+  const dialogOpen = Boolean(visibleConflict || pendingImport || importErrors || showUpload);
 
   useEffect(() => { api.setAccessToken(session?.accessToken ?? null); }, [api, session]);
 
   useEffect(() => {
     if (!session) return;
     let cancelled = false;
-    setLoading(true);
-    setNotice('');
+    setLoadingAnnotations(true);
+    setAnnotationLoadError('');
     async function load() {
       try {
         let cursor: string | undefined;
@@ -148,19 +184,19 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
         } while (cursor);
         if (!store.getSelectedId() && firstId) store.selectAnnotation(firstId, false);
       } catch (error) {
-        if (!cancelled) setNotice(`Không thể tải annotations: ${errorMessage(error)}`);
+        if (!cancelled) setAnnotationLoadError(errorMessage(error));
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!cancelled) setLoadingAnnotations(false);
       }
     }
     void load();
     return () => { cancelled = true; };
-  }, [api, session, activeModelId, store]);
+  }, [api, session, activeModelId, store, annotationLoadAttempt]);
 
   useEffect(() => {
     if (!session || mode !== 'live' || !createSocket) return;
     const connection = createSocket(session.accessToken);
-    const realtime = new SocketRealtimeAdapter(connection.socket, activeModelId, store, api, (error) => setNotice(`Realtime: ${errorMessage(error)}`));
+    const realtime = new SocketRealtimeAdapter(connection.socket, activeModelId, store, api, (error) => setWorkspaceError(`Đồng bộ thời gian thực gặp lỗi: ${errorMessage(error)}`));
     realtime.start();
     return () => { realtime.stop(); connection.disconnect(); };
   }, [session, mode, createSocket, activeModelId, api, store]);
@@ -169,7 +205,7 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
 
   async function submitAuth(event: React.FormEvent) {
     event.preventDefault();
-    setWorking(true); setNotice('');
+    setOperation('other'); setNotice(''); setWorkspaceError('');
     try {
       const result = authMode === 'login'
         ? await api.login({ email: authEmail, password: authPassword })
@@ -177,14 +213,14 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
       api.setAccessToken(result.accessToken);
       setSession(result);
       setAuthPassword('');
-    } catch (error) { setNotice(errorMessage(error)); }
-    finally { setWorking(false); }
+    } catch (error) { setWorkspaceError(errorMessage(error)); }
+    finally { setOperation(null); }
   }
 
   async function createAnnotation(event: React.FormEvent) {
     event.preventDefault();
     if (!pendingPick || !initialComment.trim()) return;
-    setWorking(true); setNotice('');
+    setOperation('other'); setNotice(''); setWorkspaceError('');
     try {
       const item = await api.createAnnotation(activeModelId, { ...pendingPick, initialComment: initialComment.trim() });
       store.upsertSnapshot(item);
@@ -192,26 +228,26 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
       store.clearPendingPick();
       setInitialComment('');
       setNotice('Đã tạo pin mới.');
-    } catch (error) { setNotice(errorMessage(error)); }
-    finally { setWorking(false); }
+    } catch (error) { setWorkspaceError(errorMessage(error)); }
+    finally { setOperation(null); }
   }
 
   async function addComment(event: React.FormEvent) {
     event.preventDefault();
-    if (!selected || !commentDraft.trim()) return;
-    setWorking(true); setNotice('');
+    if (!selected || working || !commentDraft.trim()) return;
+    setOperation('comment'); setNotice(''); setWorkspaceError('');
     try {
       const item = await api.addComment(selected.id, { content: commentDraft.trim() });
       store.upsertSnapshot(item);
       setCommentDrafts((drafts) => ({ ...drafts, [selected.id]: '' }));
-    } catch (error) { setNotice(errorMessage(error)); }
-    finally { setWorking(false); }
+    } catch (error) { setWorkspaceError(errorMessage(error)); }
+    finally { setOperation(null); }
   }
 
   async function changeStatus(status: AnnotationStatus) {
     if (!selected) return;
     const controller = new AnnotationThreadPanelController(selected, api, { onAnnotationUpdated: () => {} });
-    setWorking(true); setNotice('');
+    setOperation('other'); setNotice(''); setWorkspaceError('');
     try {
       await controller.updateStatus(status);
       store.upsertSnapshot(controller.getSnapshot());
@@ -223,9 +259,9 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
         setConflictError('');
         setShowConflict(true);
       } else {
-        setNotice(errorMessage(error));
+        setWorkspaceError(errorMessage(error));
       }
-    } finally { setWorking(false); }
+    } finally { setOperation(null); }
   }
 
   function acceptServer() {
@@ -239,7 +275,7 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
 
   async function retryConflict() {
     if (!conflictController) return;
-    setWorking(true); setNotice('');
+    setOperation('other'); setNotice(''); setWorkspaceError('');
     try {
       await conflictController.retryPendingStatusOnLatestVersion();
       store.upsertSnapshot(conflictController.getSnapshot());
@@ -248,26 +284,34 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
       setConflictError('');
     } catch (error) {
       const serverSnapshot = conflictController.getConflictState();
-      if (serverSnapshot) store.upsertSnapshot(serverSnapshot);
       const raw = errorMessage(error);
-      setConflictError(raw.startsWith('DOMAIN_PRECHECK_REJECTED:') ? policyMessage(raw.split(':')[1]) : raw);
-    } finally { setWorking(false); }
+      const message = raw.startsWith('DOMAIN_PRECHECK_REJECTED:') ? policyMessage(raw.split(':')[1]) : raw;
+      if (serverSnapshot) {
+        store.upsertSnapshot(serverSnapshot);
+        setConflictError(message);
+      } else {
+        setConflictController(null);
+        setShowConflict(false);
+        setConflictError('');
+        setWorkspaceError(`Không thể thử lại thao tác đổi trạng thái. ${message}`);
+      }
+    } finally { setOperation(null); }
   }
 
   async function exportJson() {
-    setWorking(true); setNotice('');
+    setOperation('other'); setNotice(''); setWorkspaceError('');
     try {
       const payload = await api.exportAnnotations(activeModelId);
       const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
       const link = document.createElement('a');
       link.href = url; link.download = `spriter-${activeModelId}-annotations.json`; link.click();
       URL.revokeObjectURL(url);
-    } catch (error) { setNotice(errorMessage(error)); }
-    finally { setWorking(false); }
+    } catch (error) { setWorkspaceError(errorMessage(error)); }
+    finally { setOperation(null); }
   }
 
   async function runImport(payload: ExportFileV1, force = false) {
-    setWorking(true); setNotice('');
+    setOperation('other'); setNotice(''); setWorkspaceError('');
     try {
       const result = await api.importAnnotations(activeModelId, { mode: force ? 'FORCE_HASH_MISMATCH' : 'STRICT', payload });
       store.clearAll();
@@ -282,27 +326,27 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
         setHashMismatch({ expected: error.detail.expectedFileHash ?? '—', actual: error.detail.actualFileHash ?? '—' });
       }
       else if (error instanceof ApiClientError && error.detail.errorCode === 'IMPORT_VALIDATION_FAILED') setImportErrors(error.detail.itemErrors ?? []);
-      else setNotice(errorMessage(error));
-    } finally { setWorking(false); }
+      else setWorkspaceError(errorMessage(error));
+    } finally { setOperation(null); }
   }
 
   async function readImport(file: File | undefined) {
     if (!file) return;
-    setNotice(''); setImportErrors(null);
+    setNotice(''); setWorkspaceError(''); setImportErrors(null);
     try {
       const payload = JSON.parse(await file.text()) as ExportFileV1;
       if (payload.schemaVersion !== '1.0' || !Array.isArray(payload.annotations) || !payload.modelMeta?.fileHash) throw new Error('File JSON không đúng cấu trúc ExportFileV1.');
       const check = validateExportPayload(payload);
       if (!check.valid) { setImportErrors(check.itemErrors); return; }
       await runImport(payload);
-    } catch (error) { setNotice(errorMessage(error)); }
+    } catch (error) { setWorkspaceError(errorMessage(error)); }
     finally { if (importInputRef.current) importInputRef.current.value = ''; }
   }
 
   async function uploadModel(event: React.FormEvent) {
     event.preventDefault();
-    if (!uploadFile) return;
-    setWorking(true); setNotice(''); setUploadError(''); setUploadProgress(0);
+    if (!uploadFile || working) return;
+    setOperation('upload'); setNotice(''); setWorkspaceError(''); setUploadError(''); setUploadProgress(0);
     try {
       const demoUpload = async (_url: string, _file: File, onProgress: (percent: number) => void) => { onProgress(100); };
       const uploader = mode === 'demo' ? new ModelUploadService(api, demoUpload) : new ModelUploadService(api);
@@ -313,13 +357,13 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
       setShowUpload(false); setUploadFile(null);
       setNotice('Model đã sẵn sàng để review.');
     } catch (error) { setUploadError(errorMessage(error)); }
-    finally { setWorking(false); }
+    finally { setOperation(null); }
   }
 
   function armPlacement() {
     setPlacementArmed(true);
     bridge.setPlacementMode(true);
-    setNotice('Chọn một điểm trên bề mặt 3D để đặt pin.');
+    setNotice('');
   }
 
   function cancelPlacement() {
@@ -329,37 +373,45 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
     setInitialComment('');
   }
 
-  function handleListKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
-    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
-    event.preventDefault();
-    const focusedOption = event.target instanceof Element
-      ? event.target.closest<HTMLButtonElement>('button[role="option"]')
-      : null;
-    const id = nextVisibleAnnotationId(visible, focusedOption?.dataset.annotationId ?? selected?.id ?? null, event.key === 'ArrowDown' ? 1 : -1);
-    if (!id) return;
-    store.selectAnnotation(id, true);
-    const option = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="option"]'))
-      .find((button) => button.dataset.annotationId === id);
-    option?.focus();
+  function restoreConflictFocus() {
+    const target = conflictTriggerRef.current ??
+      annotationListRef.current?.querySelector<HTMLButtonElement>('[tabindex="0"]') ??
+      filterRef.current;
+    target?.focus();
   }
 
   useEffect(() => {
     function handleWorkspaceKeyDown(event: KeyboardEvent) {
-      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
-      if (!session || document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
+      if (!session || dialogOpen) return;
       const target = event.target;
-      if (target instanceof HTMLElement &&
-        (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))) return;
-      if (event.key === 'Escape') {
+      const editing = target instanceof HTMLElement &&
+        (target.isContentEditable || Boolean(target.closest('input, textarea, select')));
+      const shortcut = workspaceShortcut(event, editing);
+      if (shortcut === 'cancel') {
         if (placementArmed || pendingPick) cancelPlacement();
         else if (store.getSelectedId()) store.selectAnnotation(null, false);
-      } else if (event.key.toLowerCase() === 'n' && !working && !placementArmed && !pendingPick) {
+        else return;
+      } else if (shortcut === 'place') {
+        if (working || placementArmed || pendingPick) return;
         armPlacement();
-      }
+      } else if (shortcut === 'next' || shortcut === 'previous') {
+        const focusedOption = target instanceof Element
+          ? target.closest<HTMLButtonElement>('button[role="option"]')
+          : null;
+        const id = nextVisibleAnnotationId(visible,
+          focusedOption?.dataset.annotationId ?? store.getSelectedId(),
+          shortcut === 'next' ? 1 : -1);
+        if (!id) return;
+        store.selectAnnotation(id, true);
+        const option = Array.from(annotationListRef.current?.querySelectorAll<HTMLButtonElement>('[role="option"]') ?? [])
+          .find((button) => button.dataset.annotationId === id);
+        option?.focus();
+      } else return;
+      event.preventDefault();
     }
     window.addEventListener('keydown', handleWorkspaceKeyDown);
     return () => window.removeEventListener('keydown', handleWorkspaceKeyDown);
-  }, [placementArmed, pendingPick, session, working, store, bridge]);
+  }, [placementArmed, pendingPick, session, working, store, bridge, dialogOpen, visible]);
 
   if (!session) {
     return <div className="auth-screen"><form className="auth-card" onSubmit={(event) => void submitAuth(event)}>
@@ -369,13 +421,12 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
       {authMode === 'register' && <label>Họ tên<input required value={authName} onChange={(event) => setAuthName(event.target.value)} autoComplete="name" /></label>}
       <label>Email<input required type="email" value={authEmail} onChange={(event) => setAuthEmail(event.target.value)} autoComplete="email" /></label>
       <label>Mật khẩu<input required type="password" minLength={authMode === 'register' ? 8 : undefined} value={authPassword} onChange={(event) => setAuthPassword(event.target.value)} autoComplete={authMode === 'login' ? 'current-password' : 'new-password'} /></label>
-      {notice && <p className="form-error" role="alert">{notice}</p>}
+      {workspaceError && <p className="form-error" role="alert">{workspaceError}</p>}
       <button className="primary-button" disabled={working} type="submit">{working ? 'Đang xử lý...' : authMode === 'login' ? 'Đăng nhập' : 'Đăng ký'}</button>
-      <button className="text-button" type="button" onClick={() => { setAuthMode(authMode === 'login' ? 'register' : 'login'); setNotice(''); }}>{authMode === 'login' ? 'Chưa có tài khoản? Đăng ký' : 'Đã có tài khoản? Đăng nhập'}</button>
+      <button className="text-button" type="button" onClick={() => { setAuthMode(authMode === 'login' ? 'register' : 'login'); setWorkspaceError(''); }}>{authMode === 'login' ? 'Chưa có tài khoản? Đăng ký' : 'Đã có tài khoản? Đăng nhập'}</button>
     </form></div>;
   }
 
-  const conflictSnapshot = conflictController?.getConflictState();
   const attemptedSnapshot = conflictController?.getSnapshot();
   const pendingStatus = conflictController?.getPendingStatusAttempt();
 
@@ -389,39 +440,60 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
       <button className="toolbar-button" type="button" onClick={() => void exportJson()} disabled={working}>Xuất JSON</button>
       <button className="toolbar-button" type="button" onClick={() => importInputRef.current?.click()} disabled={working}>Nhập JSON</button>
       <input ref={importInputRef} className="sr-only" tabIndex={-1} type="file" accept=".json,application/json" aria-label="Chọn file JSON để nhập" onChange={(event) => void readImport(event.target.files?.[0])} />
-      <button className="toolbar-button" type="button" onClick={() => setShowUpload(true)}>Tải model</button>
+      <button className="toolbar-button" type="button" onClick={() => setShowUpload(true)}>{isUploadingModel ? 'Đang tải model…' : 'Tải model'}</button>
       <button className="avatar avatar--mint avatar-button" type="button" title="Đăng xuất" aria-label={`Đăng xuất ${session.user.name}`} onClick={() => { setSession(null); store.clearAll(); }}>{initials(session.user.name)}</button>
     </header>
 
     <main className="workspace">
       <section className="viewer" aria-label="Vùng dành cho 3D viewer">
-        <div className="viewer__topline"><span className="viewer__label"><span className="viewer__label-dot" /> VIEWPORT</span><span>{mode === 'demo' ? 'FakeViewportBridge' : 'Chờ viewer của nhóm'}</span></div>
-        <div className="viewer__center">
-          <div className="viewer__placeholder-icon" aria-hidden="true"><svg viewBox="0 0 64 64" fill="none"><path d="m32 5 24 13.5v27L32 59 8 45.5v-27L32 5Z" stroke="currentColor" strokeWidth="1.5"/><path d="M8 18.5 32 32l24-13.5M32 32v27" stroke="currentColor" strokeWidth="1.5"/></svg></div>
-          <p className="viewer__eyebrow">DÀNH CHO 3D VIEWER</p><h1>Không gian 3D đang chờ kết nối</h1>
-          <p>Pin và góc camera được đồng bộ qua ViewportBridge. Viewer thật sẽ được ghép tại đây.</p>
-          {placementArmed && onDemoPick && <button type="button" className="primary-button demo-pick" onClick={onDemoPick}>Mô phỏng chọn bề mặt</button>}
-        </div>
+        <div className="viewer__topline"><span className="viewer__label"><span className="viewer__label-dot" /> VIEWPORT</span><span>{viewport ? '3D viewer' : mode === 'demo' ? 'FakeViewportBridge' : 'Chờ viewer của nhóm'}</span></div>
+        {viewport ? (
+          <div className="viewer__canvas" style={{ position: 'absolute', inset: 0, zIndex: 2 }}>{viewport}</div>
+        ) : (
+          <div className="viewer__center">
+            <div className="viewer__placeholder-icon" aria-hidden="true"><svg viewBox="0 0 64 64" fill="none"><path d="m32 5 24 13.5v27L32 59 8 45.5v-27L32 5Z" stroke="currentColor" strokeWidth="1.5"/><path d="M8 18.5 32 32l24-13.5M32 32v27" stroke="currentColor" strokeWidth="1.5"/></svg></div>
+            <p className="viewer__eyebrow">DÀNH CHO 3D VIEWER</p><h1>Không gian 3D đang chờ kết nối</h1>
+            <p>Pin và góc camera được đồng bộ qua ViewportBridge. Viewer thật sẽ được ghép tại đây.</p>
+            {placementArmed && onDemoPick && <button type="button" className="primary-button demo-pick" onClick={onDemoPick}>Mô phỏng chọn bề mặt</button>}
+          </div>
+        )}
         <div className="viewer__footer"><span>SPRITER / COLLABORATION UI</span><span>{annotations.length} pin trong workspace</span></div>
       </section>
 
       <aside className="sidebar" aria-label="Annotations">
         <div className="sidebar__header">
           <h2>Annotations <span>{annotations.length}</span></h2>
-          <button type="button" className="primary-button" onClick={armPlacement} disabled={working || placementArmed || Boolean(pendingPick)} aria-label="Thêm annotation bằng cách chọn bề mặt 3D">+ Thêm annotation</button>
+          <button type="button" className="primary-button" onClick={armPlacement} disabled={working || placementArmed || Boolean(pendingPick)} aria-label="Thêm annotation bằng cách chọn bề mặt 3D" aria-keyshortcuts="N">+ Thêm annotation</button>
         </div>
         <div className="sidebar__controls">
           <label className="search-field"><span className="sr-only">Tìm pin theo nội dung</span><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Tìm pin..." /></label>
-          <div className="filter-field"><select value={filter} onChange={(event) => setFilter(event.target.value as Filter)} aria-label="Lọc pin theo trạng thái"><option value="ALL">Tất cả trạng thái</option>{(Object.keys(statusLabels) as AnnotationStatus[]).map((status) => <option key={status} value={status}>{statusLabels[status]}</option>)}</select></div>
+          <div className="filter-field"><select ref={filterRef} value={filter} onChange={(event) => setFilter(event.target.value as Filter)} aria-label="Lọc pin theo trạng thái"><option value="ALL">Tất cả trạng thái</option>{(Object.keys(statusLabels) as AnnotationStatus[]).map((status) => <option key={status} value={status}>{statusLabels[status]}</option>)}</select></div>
           <div className="status-counts" role="group" aria-label="Số pin theo trạng thái">
             {(Object.keys(statusLabels) as AnnotationStatus[]).map((status) => <button key={status} type="button" className="status-count" data-pin-status={status} aria-label={`${statusLabels[status]}: ${statusCounts[status]} pin`} aria-pressed={filter === status} onClick={() => setFilter(filter === status ? 'ALL' : status)}><span>{statusLabels[status]}</span><strong>{statusCounts[status]}</strong></button>)}
           </div>
         </div>
-        {(notice || conflictController) && <div className="notice" role="status"><span>{notice || 'Có xung đột phiên bản chưa được giải quyết.'}{conflictController && <button type="button" className="notice-link" onClick={() => setShowConflict(true)}>Xem xung đột</button>}</span><button type="button" onClick={() => setNotice('')} aria-label="Đóng thông báo">×</button></div>}
+        {workspaceError && <div className="notice notice--error">
+          <span role="alert">{workspaceError}</span>
+          <button type="button" onClick={() => setWorkspaceError('')} aria-label="Đóng thông báo lỗi">×</button>
+        </div>}
+        {(notice || conflictSnapshot) && <div className="notice">
+          <div>
+            <span role="status">{notice || 'Có xung đột phiên bản chưa được giải quyết.'}</span>
+            {conflictSnapshot && <button type="button" ref={conflictTriggerRef} className="notice-link" onClick={() => setShowConflict(true)}>Xem xung đột</button>}
+          </div>
+          {notice && <button type="button" onClick={() => setNotice('')} aria-label="Đóng thông báo">×</button>}
+        </div>}
         <div className="list-section"><div className="section-heading"><h3>Danh sách pin</h3><span>{visible.length} pin</span></div>
-          {loading && <p className="list-message" role="status">Đang tải danh sách...</p>}
-          {!loading && visible.length === 0 && <p className="list-message" role="status">Không có pin phù hợp.</p>}
-          <div className="annotation-list" role="listbox" aria-label="Danh sách pin" aria-busy={loading} onKeyDown={handleListKeyDown}>
+          {listMessage?.kind === 'error' && <div className="list-message list-message--error">
+            <p role="alert">{listMessage.text}</p>
+            <button type="button" className="secondary-button" onClick={() => {
+              setLoadingAnnotations(true);
+              setAnnotationLoadAttempt((attempt) => attempt + 1);
+              filterRef.current?.focus();
+            }}>Thử tải lại danh sách</button>
+          </div>}
+          {listMessage && listMessage.kind !== 'error' && <p className="list-message" role="status">{listMessage.text}</p>}
+          <div ref={annotationListRef} className="annotation-list" role="listbox" aria-label="Danh sách pin" aria-busy={isLoadingAnnotations} aria-keyshortcuts="ArrowUp ArrowDown J K">
             {visible.map((item, index) => <button type="button" role="option" data-annotation-id={item.id} key={item.id} className={`annotation-item${selected?.id === item.id ? ' annotation-item--selected' : ''}`} aria-selected={selected?.id === item.id} tabIndex={selected?.id === item.id || (!selectedIsVisible && index === 0) ? 0 : -1} onClick={() => store.selectAnnotation(item.id, true)}>
               <span className="pin-marker">{String(index + 1).padStart(2, '0')}</span>
               <span className="annotation-item__body"><span className="annotation-item__title">{annotationTitle(item)}</span><span className="annotation-item__meta"><Avatar name={displayName(item.authorName, item.authorId)} />{displayName(item.authorName, item.authorId)}</span></span>
@@ -436,14 +508,32 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
                 const check = evaluateAnnotationMutation(selected, { status: target });
                 const canArchive = target !== 'ARCHIVED' || canActorModifyAnnotation(session.user, selected, 'ARCHIVE');
                 const reason = canArchive ? check.reasonCode : 'FORBIDDEN_OPERATION';
-                const disabled = working || Boolean(conflictController) || !check.allowed || !canArchive;
-                return <button key={target} type="button" className="secondary-button" disabled={disabled} aria-disabled={disabled} title={reason ? policyMessage(reason) : undefined} aria-label={`Chuyển pin sang ${statusLabels[target]}`} onClick={() => void changeStatus(target)}>{statusLabels[target]}</button>;
+                const disabled = working || Boolean(conflictSnapshot) || !check.allowed || !canArchive;
+                const description = reason ? policyMessage(reason) : working ? 'Đang xử lý thao tác.' :
+                  conflictSnapshot ? 'Hãy xử lý xung đột phiên bản trước.' : undefined;
+                const descriptionId = `${statusDescriptionId}-${target}`;
+                return <div key={target}>
+                  <button type="button" className="secondary-button" disabled={disabled} aria-disabled={disabled}
+                    title={description} aria-describedby={description ? descriptionId : undefined}
+                    aria-label={`Chuyển pin sang ${statusLabels[target]}`} onClick={() => void changeStatus(target)}>
+                    {statusLabels[target]}
+                  </button>
+                  {description && <span className="sr-only" id={descriptionId}>{description}</span>}
+                </div>;
               })}{selected.status === 'ARCHIVED' && <span className="muted-text">Pin đã lưu trữ.</span>}</div>
               {ALLOWED_TRANSITIONS[selected.status].includes('RESOLVED') && !evaluateAnnotationMutation(selected, { status: 'RESOLVED' }).allowed && <p className="policy-hint">{policyMessage(evaluateAnnotationMutation(selected, { status: 'RESOLVED' }).reasonCode)}</p>}
               </div>
               <div className="comments-heading"><h4>Bình luận <span>{selected.comments.length}</span></h4></div>
               <div className="comments-list">{selected.comments.length === 0 ? <p className="empty-comments">Chưa có bình luận.</p> : selected.comments.map((comment) => <article className="comment" key={comment.id}><Avatar name={displayName(comment.authorName, comment.authorId)} /><div className="comment__body"><div className="comment__heading"><strong>{displayName(comment.authorName, comment.authorId)}</strong><time dateTime={comment.createdAt}>{formatDate(comment.createdAt)}</time></div><p>{comment.content}</p></div></article>)}</div>
-              {selected.status !== 'ARCHIVED' && <form className="comment-form" onSubmit={(event) => void addComment(event)}><label className="form-field">Thêm bình luận<textarea rows={3} value={commentDraft} onChange={(event) => setCommentDrafts((drafts) => ({ ...drafts, [selected.id]: event.target.value }))} placeholder="Viết phản hồi..." /></label><button type="submit" className="primary-button" disabled={working || !commentDraft.trim()}>Gửi bình luận</button></form>}
+              {isSubmittingComment && <p className="comment-progress" role="status">Đang gửi bình luận…</p>}
+              {selected.status !== 'ARCHIVED' && <form className="comment-form" aria-busy={isSubmittingComment} onSubmit={(event) => void addComment(event)}>
+                <label className="form-field">Thêm bình luận
+                  <textarea rows={3} readOnly={isSubmittingComment} value={commentDraft}
+                    onChange={(event) => setCommentDrafts((drafts) => ({ ...drafts, [selected.id]: event.target.value }))}
+                    placeholder="Viết phản hồi..." />
+                </label>
+                <button type="submit" className="primary-button" disabled={working || !commentDraft.trim()}>Gửi bình luận</button>
+              </form>}
             </div> : <div className="details-placeholder">Chọn một pin để xem chi tiết.</div>}
         </section>
       </aside>
@@ -451,12 +541,12 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
 
     {placementArmed && !pendingPick && <div className="placement-banner" role="status">Đang chờ chọn bề mặt trên viewer <button type="button" onClick={cancelPlacement}>Hủy</button></div>}
 
-    {showConflict && conflictSnapshot && <Dialog title="Có thay đổi mới từ người khác" role="alertdialog" onClose={() => setShowConflict(false)}><p className="modal__intro">Bản bạn đang sửa đã cũ. Thao tác <strong>{pendingStatus ? statusLabels[pendingStatus] : 'đổi trạng thái'}</strong> vẫn được giữ để bạn quyết định.</p><div className="conflict-summary"><div><span>Bản của bạn</span><strong>{attemptedSnapshot ? statusLabels[attemptedSnapshot.status] : '—'} · v{attemptedSnapshot?.version}</strong></div><div><span>Bản trên server</span><strong>{statusLabels[conflictSnapshot.status]} · v{conflictSnapshot.version}</strong></div></div>{conflictError && <p className="form-error" role="alert">{conflictError}</p>}<div className="actions"><button type="button" className="secondary-button" disabled={working} onClick={acceptServer}>Chấp nhận bản server</button><button type="button" className="primary-button" onClick={() => void retryConflict()} disabled={working}>Thử lại trên bản mới</button></div></Dialog>}
+    {visibleConflict && <Dialog title="Có thay đổi mới từ người khác" role="alertdialog" descriptionId={conflictDescriptionId} restoreFocus={restoreConflictFocus} onClose={() => setShowConflict(false)}><p className="modal__intro" id={conflictDescriptionId}>Bản bạn đang sửa đã cũ. Thao tác <strong>{pendingStatus ? statusLabels[pendingStatus] : 'đổi trạng thái'}</strong> vẫn được giữ để bạn quyết định.</p><div className="conflict-summary"><div><span>Bản của bạn</span><strong>{attemptedSnapshot ? statusLabels[attemptedSnapshot.status] : '—'} · v{attemptedSnapshot?.version}</strong></div><div><span>Bản trên server</span><strong>{statusLabels[visibleConflict.status]} · v{visibleConflict.version}</strong></div></div>{conflictError && <p className="form-error" role="alert">{conflictError}</p>}<div className="actions"><button type="button" className="secondary-button" disabled={working} onClick={acceptServer}>Chấp nhận bản server</button><button type="button" className="primary-button" onClick={() => void retryConflict()} disabled={working}>Thử lại trên bản mới</button></div></Dialog>}
 
     {pendingImport && <Dialog title="Model trong file JSON không khớp" onClose={() => setPendingImport(null)}><p className="modal__intro">Mã băm file 3D khác model hiện tại. Chỉ tiếp tục nếu bạn chắc các pin vẫn thuộc đúng mô hình.</p><div className="hash-comparison"><span>Model hiện tại: {hashMismatch?.expected}</span><span>File JSON: {hashMismatch?.actual}</span></div><div className="actions"><button type="button" className="secondary-button" onClick={() => setPendingImport(null)}>Hủy import</button><button type="button" className="primary-button" disabled={working} onClick={() => void runImport(pendingImport, true)}>Nhập dù khác model</button></div></Dialog>}
 
     {importErrors && <Dialog title="File JSON có lỗi" onClose={() => setImportErrors(null)}><p className="modal__intro">Chưa nhập pin nào. Hãy sửa các dòng sau rồi thử lại:</p><ul className="error-list">{importErrors.map((item) => <li key={`${item.index}-${item.annotationId}`}>Dòng {item.index + 1}: {item.message}</li>)}</ul></Dialog>}
 
-    {showUpload && <Dialog title="Tải mô hình 3D" onClose={() => setShowUpload(false)}><form onSubmit={(event) => void uploadModel(event)}><p className="modal__intro">File được gửi trực tiếp tới kho lưu trữ qua URL do API cấp.</p><label className="form-field">Chọn tệp .glb hoặc .gltf<input type="file" accept=".glb,.gltf,model/gltf-binary,model/gltf+json" onChange={(event) => setUploadFile(event.target.files?.[0] ?? null)} /></label>{uploadError && <p className="form-error" role="alert">{uploadError}</p>}{working && <div className="upload-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={uploadProgress}><span style={{ width: `${uploadProgress}%` }} /></div>}<div className="actions"><button type="button" className="secondary-button" onClick={() => setShowUpload(false)}>Hủy</button><button type="submit" className="primary-button" disabled={working || !uploadFile}>{working ? `${uploadProgress}%` : 'Tải lên'}</button></div></form></Dialog>}
+    {showUpload && <Dialog title="Tải mô hình 3D" onClose={() => setShowUpload(false)}><form aria-busy={isUploadingModel} onSubmit={(event) => void uploadModel(event)}><p className="modal__intro">File được gửi trực tiếp tới kho lưu trữ qua URL do API cấp.</p><label className="form-field">Chọn tệp .glb hoặc .gltf<input type="file" disabled={isUploadingModel} accept=".glb,.gltf,model/gltf-binary,model/gltf+json" onChange={(event) => setUploadFile(event.target.files?.[0] ?? null)} /></label>{uploadError && <p className="form-error" role="alert">{uploadError}</p>}{isUploadingModel && <div className="upload-progress" role="progressbar" aria-label="Tiến độ tải mô hình 3D" aria-valuemin={0} aria-valuemax={100} aria-valuenow={uploadProgress}><span style={{ width: `${uploadProgress}%` }} /></div>}<div className="actions"><button type="button" className="secondary-button" onClick={() => setShowUpload(false)}>Hủy</button><button type="submit" className="primary-button" disabled={working || !uploadFile}>{isUploadingModel ? `${uploadProgress}%` : 'Tải lên'}</button></div></form></Dialog>}
   </div>;
 }
