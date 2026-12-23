@@ -107,9 +107,56 @@ export interface CollaborationWorkspaceProps {
   viewport?: ReactNode;
 }
 
-export function CollaborationWorkspace({ api, store, bridge, modelId, mode, createSocket, onDemoPick, viewport }: CollaborationWorkspaceProps) {
+export function CollaborationWorkspace(props: CollaborationWorkspaceProps) {
+  const [session, setSession] = useState<AuthSessionResponseDto | null>(props.mode === 'demo' ? demoSession : null);
+
+  if (!session) return <WorkspaceSignIn api={props.api} onSignIn={setSession} />;
+  return <SignedInWorkspace {...props} session={session} onSignOut={() => setSession(null)} />;
+}
+
+function WorkspaceSignIn({ api, onSignIn }: {
+  api: WorkspaceApiPort;
+  onSignIn: (session: AuthSessionResponseDto) => void;
+}) {
+  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authName, setAuthName] = useState('');
+  const [working, setWorking] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState('');
+
+  async function submitAuth(event: React.FormEvent) {
+    event.preventDefault();
+    setWorking(true); setWorkspaceError('');
+    try {
+      const result = authMode === 'login'
+        ? await api.login({ email: authEmail, password: authPassword })
+        : await api.register({ email: authEmail, password: authPassword, name: authName });
+      onSignIn(result);
+    } catch (error) { setWorkspaceError(errorMessage(error)); }
+    finally { setWorking(false); }
+  }
+
+  return <div className="auth-screen"><form className="auth-card" onSubmit={(event) => void submitAuth(event)}>
+    <div className="brand"><span className="brand__mark"><span /></span><span>spriter<span className="brand__period">.</span></span></div>
+    <p className="eyebrow">KHÔNG GIAN CỘNG TÁC</p>
+    <h1>{authMode === 'login' ? 'Đăng nhập để review' : 'Tạo tài khoản review'}</h1>
+    {authMode === 'register' && <label>Họ tên<input required value={authName} onChange={(event) => setAuthName(event.target.value)} autoComplete="name" /></label>}
+    <label>Email<input required type="email" value={authEmail} onChange={(event) => setAuthEmail(event.target.value)} autoComplete="email" /></label>
+    <label>Mật khẩu<input required type="password" minLength={authMode === 'register' ? 8 : undefined} value={authPassword} onChange={(event) => setAuthPassword(event.target.value)} autoComplete={authMode === 'login' ? 'current-password' : 'new-password'} /></label>
+    {workspaceError && <p className="form-error" role="alert">{workspaceError}</p>}
+    <button className="primary-button" disabled={working} type="submit">{working ? 'Đang xử lý...' : authMode === 'login' ? 'Đăng nhập' : 'Đăng ký'}</button>
+    <button className="text-button" type="button" onClick={() => { setAuthMode(authMode === 'login' ? 'register' : 'login'); setWorkspaceError(''); }}>{authMode === 'login' ? 'Chưa có tài khoản? Đăng ký' : 'Đã có tài khoản? Đăng nhập'}</button>
+  </form></div>;
+}
+
+function SignedInWorkspace({ api, store, bridge, modelId, mode, createSocket, onDemoPick, viewport, session, onSignOut }: CollaborationWorkspaceProps & {
+  session: AuthSessionResponseDto;
+  onSignOut: () => void;
+}) {
   const revision = useSyncExternalStore(store.subscribe, store.getRevision, store.getRevision);
-  const [session, setSession] = useState<AuthSessionResponseDto | null>(mode === 'demo' ? demoSession : null);
+  const [sessionLifetime] = useState(() => new AbortController());
+  const sessionSignal = sessionLifetime.signal;
   const [activeModelId, setActiveModelId] = useState(modelId);
   const [modelName, setModelName] = useState('turbine_housing_v1.glb');
   const [filter, setFilter] = useState<Filter>('ALL');
@@ -133,10 +180,6 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploadError, setUploadError] = useState('');
-  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
-  const [authEmail, setAuthEmail] = useState('');
-  const [authPassword, setAuthPassword] = useState('');
-  const [authName, setAuthName] = useState('');
   const importInputRef = useRef<HTMLInputElement>(null);
   const annotationListRef = useRef<HTMLDivElement>(null);
   const filterRef = useRef<HTMLSelectElement>(null);
@@ -164,58 +207,63 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
   const visibleConflict = showConflict ? conflictSnapshot : null;
   const dialogOpen = Boolean(visibleConflict || pendingImport || importErrors || showUpload);
 
-  useEffect(() => { api.setAccessToken(session?.accessToken ?? null); }, [api, session]);
+  useEffect(() => { api.setAccessToken(session.accessToken); }, [api, session]);
 
   useEffect(() => {
-    if (!session) return;
     let cancelled = false;
     setLoadingAnnotations(true);
     setAnnotationLoadError('');
     async function load() {
       try {
+        const snapshots: AnnotationDomainSnapshot[] = [];
         let cursor: string | undefined;
-        let firstId: string | undefined;
         do {
           const page = await api.listAnnotations(activeModelId, { cursor, limit: 50 });
-          if (cancelled) return;
-          for (const item of page.items) store.upsertSnapshot(item);
-          firstId ??= page.items[0]?.id;
+          if (cancelled || sessionSignal.aborted) return;
+          snapshots.push(...page.items);
           cursor = page.nextCursor ?? undefined;
         } while (cursor);
-        if (!store.getSelectedId() && firstId) store.selectAnnotation(firstId, false);
+
+        store.upsertMany(snapshots);
+        if (!store.getSelectedId()) {
+          const latest = store.getAnnotations().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+          if (latest) store.selectAnnotation(latest.id, false);
+        }
       } catch (error) {
-        if (!cancelled) setAnnotationLoadError(errorMessage(error));
+        if (!cancelled && !sessionSignal.aborted) setAnnotationLoadError(errorMessage(error));
       } finally {
-        if (!cancelled) setLoadingAnnotations(false);
+        if (!cancelled && !sessionSignal.aborted) setLoadingAnnotations(false);
       }
     }
     void load();
     return () => { cancelled = true; };
-  }, [api, session, activeModelId, store, annotationLoadAttempt]);
+  }, [api, sessionSignal, activeModelId, store, annotationLoadAttempt]);
 
   useEffect(() => {
-    if (!session || mode !== 'live' || !createSocket) return;
+    if (mode !== 'live' || !createSocket) return;
     const connection = createSocket(session.accessToken);
     const realtime = new SocketRealtimeAdapter(connection.socket, activeModelId, store, api, (error) => setWorkspaceError(`Đồng bộ thời gian thực gặp lỗi: ${errorMessage(error)}`));
+    const disconnect = () => {
+      realtime.stop();
+      connection.disconnect();
+    };
     realtime.start();
-    return () => { realtime.stop(); connection.disconnect(); };
-  }, [session, mode, createSocket, activeModelId, api, store]);
+    sessionSignal.addEventListener('abort', disconnect, { once: true });
+    return () => {
+      sessionSignal.removeEventListener('abort', disconnect);
+      if (!sessionSignal.aborted) disconnect();
+    };
+  }, [session, sessionSignal, mode, createSocket, activeModelId, api, store]);
+
+  function signOut() {
+    sessionLifetime.abort();
+    api.setAccessToken(null);
+    bridge.setPlacementMode(false);
+    store.clearAll();
+    onSignOut();
+  }
 
   useEffect(() => { if (pendingPick) setPlacementArmed(false); }, [pendingPick]);
-
-  async function submitAuth(event: React.FormEvent) {
-    event.preventDefault();
-    setOperation('other'); setNotice(''); setWorkspaceError('');
-    try {
-      const result = authMode === 'login'
-        ? await api.login({ email: authEmail, password: authPassword })
-        : await api.register({ email: authEmail, password: authPassword, name: authName });
-      api.setAccessToken(result.accessToken);
-      setSession(result);
-      setAuthPassword('');
-    } catch (error) { setWorkspaceError(errorMessage(error)); }
-    finally { setOperation(null); }
-  }
 
   async function createAnnotation(event: React.FormEvent) {
     event.preventDefault();
@@ -223,6 +271,7 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
     setOperation('other'); setNotice(''); setWorkspaceError('');
     try {
       const item = await api.createAnnotation(activeModelId, { ...pendingPick, initialComment: initialComment.trim() });
+      if (sessionSignal.aborted) return;
       store.upsertSnapshot(item);
       store.selectAnnotation(item.id, false);
       store.clearPendingPick();
@@ -238,6 +287,7 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
     setOperation('comment'); setNotice(''); setWorkspaceError('');
     try {
       const item = await api.addComment(selected.id, { content: commentDraft.trim() });
+      if (sessionSignal.aborted) return;
       store.upsertSnapshot(item);
       setCommentDrafts((drafts) => ({ ...drafts, [selected.id]: '' }));
     } catch (error) { setWorkspaceError(errorMessage(error)); }
@@ -250,8 +300,10 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
     setOperation('other'); setNotice(''); setWorkspaceError('');
     try {
       await controller.updateStatus(status);
+      if (sessionSignal.aborted) return;
       store.upsertSnapshot(controller.getSnapshot());
     } catch (error) {
+      if (sessionSignal.aborted) return;
       const serverSnapshot = controller.getConflictState();
       if (serverSnapshot) {
         store.upsertSnapshot(serverSnapshot);
@@ -278,11 +330,13 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
     setOperation('other'); setNotice(''); setWorkspaceError('');
     try {
       await conflictController.retryPendingStatusOnLatestVersion();
+      if (sessionSignal.aborted) return;
       store.upsertSnapshot(conflictController.getSnapshot());
       setConflictController(null);
       setShowConflict(false);
       setConflictError('');
     } catch (error) {
+      if (sessionSignal.aborted) return;
       const serverSnapshot = conflictController.getConflictState();
       const raw = errorMessage(error);
       const message = raw.startsWith('DOMAIN_PRECHECK_REJECTED:') ? policyMessage(raw.split(':')[1]) : raw;
@@ -302,6 +356,7 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
     setOperation('other'); setNotice(''); setWorkspaceError('');
     try {
       const payload = await api.exportAnnotations(activeModelId);
+      if (sessionSignal.aborted) return;
       const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
       const link = document.createElement('a');
       link.href = url; link.download = `spriter-${activeModelId}-annotations.json`; link.click();
@@ -314,11 +369,14 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
     setOperation('other'); setNotice(''); setWorkspaceError('');
     try {
       const result = await api.importAnnotations(activeModelId, { mode: force ? 'FORCE_HASH_MISMATCH' : 'STRICT', payload });
-      store.clearAll();
-      for (const item of result.annotations) store.upsertSnapshot(item);
-      if (result.annotations[0]) store.selectAnnotation(result.annotations[0].id, false);
+      if (sessionSignal.aborted) return;
+      store.upsertMany(result.annotations);
+      if (!store.getSelectedId() && result.annotations[0]) store.selectAnnotation(result.annotations[0].id, false);
       setPendingImport(null);
+      setHashMismatch(null);
       setImportErrors(null);
+      setAnnotationLoadError('');
+      setAnnotationLoadAttempt((attempt) => attempt + 1);
       setNotice(`Đã nhập ${result.importedCount} pin.`);
     } catch (error) {
       if (error instanceof ApiClientError && error.detail.errorCode === 'IMPORT_MODEL_HASH_MISMATCH') {
@@ -334,7 +392,9 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
     if (!file) return;
     setNotice(''); setWorkspaceError(''); setImportErrors(null);
     try {
-      const payload = JSON.parse(await file.text()) as ExportFileV1;
+      const content = await file.text();
+      if (sessionSignal.aborted) return;
+      const payload = JSON.parse(content) as ExportFileV1;
       if (payload.schemaVersion !== '1.0' || !Array.isArray(payload.annotations) || !payload.modelMeta?.fileHash) throw new Error('File JSON không đúng cấu trúc ExportFileV1.');
       const check = validateExportPayload(payload);
       if (!check.valid) { setImportErrors(check.itemErrors); return; }
@@ -350,7 +410,8 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
     try {
       const demoUpload = async (_url: string, _file: File, onProgress: (percent: number) => void) => { onProgress(100); };
       const uploader = mode === 'demo' ? new ModelUploadService(api, demoUpload) : new ModelUploadService(api);
-      const model = await uploader.upload(uploadFile, setUploadProgress);
+      const model = await uploader.upload(uploadFile, setUploadProgress, sessionSignal);
+      if (sessionSignal.aborted) return;
       store.clearAll();
       setActiveModelId(model.id);
       setModelName(model.name);
@@ -382,7 +443,7 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
 
   useEffect(() => {
     function handleWorkspaceKeyDown(event: KeyboardEvent) {
-      if (!session || dialogOpen) return;
+      if (sessionSignal.aborted || dialogOpen) return;
       const target = event.target;
       const editing = target instanceof HTMLElement &&
         (target.isContentEditable || Boolean(target.closest('input, textarea, select')));
@@ -411,21 +472,7 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
     }
     window.addEventListener('keydown', handleWorkspaceKeyDown);
     return () => window.removeEventListener('keydown', handleWorkspaceKeyDown);
-  }, [placementArmed, pendingPick, session, working, store, bridge, dialogOpen, visible]);
-
-  if (!session) {
-    return <div className="auth-screen"><form className="auth-card" onSubmit={(event) => void submitAuth(event)}>
-      <div className="brand"><span className="brand__mark"><span /></span><span>spriter<span className="brand__period">.</span></span></div>
-      <p className="eyebrow">KHÔNG GIAN CỘNG TÁC</p>
-      <h1>{authMode === 'login' ? 'Đăng nhập để review' : 'Tạo tài khoản review'}</h1>
-      {authMode === 'register' && <label>Họ tên<input required value={authName} onChange={(event) => setAuthName(event.target.value)} autoComplete="name" /></label>}
-      <label>Email<input required type="email" value={authEmail} onChange={(event) => setAuthEmail(event.target.value)} autoComplete="email" /></label>
-      <label>Mật khẩu<input required type="password" minLength={authMode === 'register' ? 8 : undefined} value={authPassword} onChange={(event) => setAuthPassword(event.target.value)} autoComplete={authMode === 'login' ? 'current-password' : 'new-password'} /></label>
-      {workspaceError && <p className="form-error" role="alert">{workspaceError}</p>}
-      <button className="primary-button" disabled={working} type="submit">{working ? 'Đang xử lý...' : authMode === 'login' ? 'Đăng nhập' : 'Đăng ký'}</button>
-      <button className="text-button" type="button" onClick={() => { setAuthMode(authMode === 'login' ? 'register' : 'login'); setWorkspaceError(''); }}>{authMode === 'login' ? 'Chưa có tài khoản? Đăng ký' : 'Đã có tài khoản? Đăng nhập'}</button>
-    </form></div>;
-  }
+  }, [placementArmed, pendingPick, sessionSignal, working, store, bridge, dialogOpen, visible]);
 
   const attemptedSnapshot = conflictController?.getSnapshot();
   const pendingStatus = conflictController?.getPendingStatusAttempt();
@@ -441,7 +488,7 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
       <button className="toolbar-button" type="button" onClick={() => importInputRef.current?.click()} disabled={working}>Nhập JSON</button>
       <input ref={importInputRef} className="sr-only" tabIndex={-1} type="file" accept=".json,application/json" aria-label="Chọn file JSON để nhập" onChange={(event) => void readImport(event.target.files?.[0])} />
       <button className="toolbar-button" type="button" onClick={() => setShowUpload(true)}>{isUploadingModel ? 'Đang tải model…' : 'Tải model'}</button>
-      <button className="avatar avatar--mint avatar-button" type="button" title="Đăng xuất" aria-label={`Đăng xuất ${session.user.name}`} onClick={() => { setSession(null); store.clearAll(); }}>{initials(session.user.name)}</button>
+      <button className="avatar avatar--mint avatar-button" type="button" title="Đăng xuất" aria-label={`Đăng xuất ${session.user.name}`} onClick={signOut}>{initials(session.user.name)}</button>
     </header>
 
     <main className="workspace">
