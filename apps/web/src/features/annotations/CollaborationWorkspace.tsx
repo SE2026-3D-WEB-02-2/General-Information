@@ -27,6 +27,9 @@ type Filter = 'ALL' | AnnotationStatus;
 type SessionMode = 'demo' | 'live';
 type WorkspaceOperation = 'comment' | 'upload' | 'other';
 type SocketFactory = (token: string) => { socket: SocketLike; disconnect(): void };
+type StatusConflict = { controller: AnnotationThreadPanelController; error: string };
+
+const deletedPinNotice = 'Pin đang xử lý xung đột đã bị xóa.';
 
 const demoSession: AuthSessionResponseDto = {
   user: { id: 'user-ui-hieu', name: 'Hồ Trọng Hiếu', email: 'hieu@spriter.local', role: 'REVIEWER' },
@@ -46,6 +49,17 @@ function policyMessage(reason?: string): string {
     case 'FORBIDDEN_OPERATION': return 'Bạn không có quyền lưu trữ pin này.';
     default: return 'Thao tác chưa hợp lệ.';
   }
+}
+
+function statusChangeError(error: unknown): string {
+  const message = errorMessage(error);
+  if (message.startsWith('CONCURRENCY_CONFLICT:') || message === 'API_REJECTED:CONCURRENCY_CONFLICT') {
+    return 'Pin vừa được cập nhật lần nữa. Hãy xem bản mới nhất trước khi thử lại.';
+  }
+  if (message.startsWith('DOMAIN_PRECHECK_REJECTED:') || message.startsWith('API_REJECTED:')) {
+    return policyMessage(message.split(':')[1]);
+  }
+  return message;
 }
 
 function Avatar({ name }: { name: string }) {
@@ -123,9 +137,8 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
   const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({});
   const [initialComment, setInitialComment] = useState('');
   const [placementArmed, setPlacementArmed] = useState(false);
-  const [conflictController, setConflictController] = useState<AnnotationThreadPanelController | null>(null);
-  const [showConflict, setShowConflict] = useState(false);
-  const [conflictError, setConflictError] = useState('');
+  const [conflicts, setConflicts] = useState<ReadonlyMap<string, StatusConflict>>(() => new Map());
+  const [conflictDialogId, setConflictDialogId] = useState<string | null>(null);
   const [pendingImport, setPendingImport] = useState<ExportFileV1 | null>(null);
   const [hashMismatch, setHashMismatch] = useState<{ expected: string; actual: string } | null>(null);
   const [importErrors, setImportErrors] = useState<ImportItemError[] | null>(null);
@@ -140,7 +153,6 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
   const importInputRef = useRef<HTMLInputElement>(null);
   const annotationListRef = useRef<HTMLDivElement>(null);
   const filterRef = useRef<HTMLSelectElement>(null);
-  const conflictTriggerRef = useRef<HTMLButtonElement>(null);
   const conflictDescriptionId = useId();
   const statusDescriptionId = useId();
 
@@ -160,8 +172,10 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
   const selectedIsVisible = visible.some((item) => item.id === selected?.id);
   const listMessage = annotationListMessage(isLoadingAnnotations, annotationLoadError,
     annotations.length, visible.length);
-  const conflictSnapshot = conflictController?.getConflictState();
-  const visibleConflict = showConflict ? conflictSnapshot : null;
+  const selectedHasConflict = selected !== undefined && conflicts.has(selected.id);
+  const conflictedPins = useMemo(() => annotations.filter((item) => conflicts.has(item.id)), [annotations, conflicts]);
+  const visibleConflict = conflictedPins.find((item) => item.id === conflictDialogId);
+  const activeConflict = visibleConflict && conflicts.get(visibleConflict.id);
   const dialogOpen = Boolean(visibleConflict || pendingImport || importErrors || showUpload);
 
   useEffect(() => { api.setAccessToken(session?.accessToken ?? null); }, [api, session]);
@@ -202,6 +216,18 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
   }, [session, mode, createSocket, activeModelId, api, store]);
 
   useEffect(() => { if (pendingPick) setPlacementArmed(false); }, [pendingPick]);
+
+  useEffect(() => {
+    if (conflictedPins.length === conflicts.size) return;
+    const remaining = new Map<string, StatusConflict>();
+    for (const pin of conflictedPins) {
+      const conflict = conflicts.get(pin.id);
+      if (conflict) remaining.set(pin.id, conflict);
+    }
+    setConflicts(remaining);
+    if (conflictDialogId && !remaining.has(conflictDialogId)) setConflictDialogId(null);
+    setNotice(deletedPinNotice);
+  }, [conflicts, conflictedPins, conflictDialogId]);
 
   async function submitAuth(event: React.FormEvent) {
     event.preventDefault();
@@ -244,58 +270,74 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
     finally { setOperation(null); }
   }
 
-  async function changeStatus(status: AnnotationStatus) {
-    if (!selected) return;
-    const controller = new AnnotationThreadPanelController(selected, api, { onAnnotationUpdated: () => {} });
+  function clearConflict(annotationId: string) {
+    setConflicts((current) => {
+      if (!current.has(annotationId)) return current;
+      const next = new Map(current);
+      next.delete(annotationId);
+      return next;
+    });
+    setConflictDialogId((current) => current === annotationId ? null : current);
+  }
+
+  function findPin({ id, modelId }: AnnotationDomainSnapshot) {
+    return store.getAnnotations().find((item) => item.id === id && item.modelId === modelId);
+  }
+
+  async function saveStatus(
+    controller: AnnotationThreadPanelController,
+    submit: () => Promise<void>,
+    retrying = false,
+  ) {
+    const pin = controller.getSnapshot();
     setOperation('other'); setNotice(''); setWorkspaceError('');
     try {
-      await controller.updateStatus(status);
+      await submit();
+      if (!findPin(pin)) return;
       store.upsertSnapshot(controller.getSnapshot());
+      clearConflict(pin.id);
     } catch (error) {
+      if (!findPin(pin)) return;
+      if (error instanceof ApiClientError && error.statusCode === 404 && error.detail.errorCode === 'ANNOTATION_NOT_FOUND') {
+        store.removeAnnotation(pin.id);
+        clearConflict(pin.id);
+        setNotice('Pin này đã bị xóa.');
+        return;
+      }
+
       const serverSnapshot = controller.getConflictState();
+      const message = statusChangeError(error);
       if (serverSnapshot) {
         store.upsertSnapshot(serverSnapshot);
-        setConflictController(controller);
-        setConflictError('');
-        setShowConflict(true);
+        setConflicts((current) => new Map(current).set(pin.id, { controller, error: retrying ? message : '' }));
+        if (!retrying) setConflictDialogId(pin.id);
       } else {
-        setWorkspaceError(errorMessage(error));
+        clearConflict(pin.id);
+        setWorkspaceError(message);
       }
     } finally { setOperation(null); }
+  }
+
+  async function changeStatus(status: AnnotationStatus) {
+    if (!selected || working || selectedHasConflict || !selectedIsVisible) return;
+    const controller = new AnnotationThreadPanelController(selected, api, { onAnnotationUpdated: () => {} });
+    await saveStatus(controller, () => controller.updateStatus(status));
   }
 
   function acceptServer() {
-    if (!conflictController) return;
-    store.upsertSnapshot(conflictController.acceptServerConflictSnapshot());
-    setConflictController(null);
-    setShowConflict(false);
-    setConflictError('');
-    setNotice('Đã dùng bản mới nhất từ server.');
+    if (!visibleConflict) return;
+    // The 409 snapshot and any later realtime updates are already in the store.
+    // Accepting only discards the attempted change, so it cannot restore a deleted pin.
+    clearConflict(visibleConflict.id);
+    if (findPin(visibleConflict)) setNotice('Đã dùng bản mới nhất từ server.');
   }
 
   async function retryConflict() {
-    if (!conflictController) return;
-    setOperation('other'); setNotice(''); setWorkspaceError('');
-    try {
-      await conflictController.retryPendingStatusOnLatestVersion();
-      store.upsertSnapshot(conflictController.getSnapshot());
-      setConflictController(null);
-      setShowConflict(false);
-      setConflictError('');
-    } catch (error) {
-      const serverSnapshot = conflictController.getConflictState();
-      const raw = errorMessage(error);
-      const message = raw.startsWith('DOMAIN_PRECHECK_REJECTED:') ? policyMessage(raw.split(':')[1]) : raw;
-      if (serverSnapshot) {
-        store.upsertSnapshot(serverSnapshot);
-        setConflictError(message);
-      } else {
-        setConflictController(null);
-        setShowConflict(false);
-        setConflictError('');
-        setWorkspaceError(`Không thể thử lại thao tác đổi trạng thái. ${message}`);
-      }
-    } finally { setOperation(null); }
+    if (!visibleConflict || !activeConflict || working) return;
+    const latest = findPin(visibleConflict);
+    if (!latest) return;
+    const { controller } = activeConflict;
+    await saveStatus(controller, () => controller.retryPendingStatusOnLatestVersion(latest), true);
   }
 
   async function exportJson() {
@@ -351,6 +393,8 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
       const demoUpload = async (_url: string, _file: File, onProgress: (percent: number) => void) => { onProgress(100); };
       const uploader = mode === 'demo' ? new ModelUploadService(api, demoUpload) : new ModelUploadService(api);
       const model = await uploader.upload(uploadFile, setUploadProgress);
+      setConflicts(new Map());
+      setConflictDialogId(null);
       store.clearAll();
       setActiveModelId(model.id);
       setModelName(model.name);
@@ -374,8 +418,7 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
   }
 
   function restoreConflictFocus() {
-    const target = conflictTriggerRef.current ??
-      annotationListRef.current?.querySelector<HTMLButtonElement>('[tabindex="0"]') ??
+    const target = annotationListRef.current?.querySelector<HTMLButtonElement>('[tabindex="0"]') ??
       filterRef.current;
     target?.focus();
   }
@@ -386,7 +429,11 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
       const target = event.target;
       const editing = target instanceof HTMLElement &&
         (target.isContentEditable || Boolean(target.closest('input, textarea, select')));
-      const shortcut = workspaceShortcut(event, editing);
+      const shortcut = workspaceShortcut(event, {
+        editing,
+        listFocused: target instanceof Node && Boolean(annotationListRef.current?.contains(target)),
+        placingPin: Boolean(pendingPick),
+      });
       if (shortcut === 'cancel') {
         if (placementArmed || pendingPick) cancelPlacement();
         else if (store.getSelectedId()) store.selectAnnotation(null, false);
@@ -427,8 +474,8 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
     </form></div>;
   }
 
-  const attemptedSnapshot = conflictController?.getSnapshot();
-  const pendingStatus = conflictController?.getPendingStatusAttempt();
+  const attemptedSnapshot = activeConflict?.controller.getSnapshot();
+  const pendingStatus = activeConflict?.controller.getPendingStatusAttempt();
 
   return <div className="app-shell">
     <header className="topbar">
@@ -441,7 +488,12 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
       <button className="toolbar-button" type="button" onClick={() => importInputRef.current?.click()} disabled={working}>Nhập JSON</button>
       <input ref={importInputRef} className="sr-only" tabIndex={-1} type="file" accept=".json,application/json" aria-label="Chọn file JSON để nhập" onChange={(event) => void readImport(event.target.files?.[0])} />
       <button className="toolbar-button" type="button" onClick={() => setShowUpload(true)}>{isUploadingModel ? 'Đang tải model…' : 'Tải model'}</button>
-      <button className="avatar avatar--mint avatar-button" type="button" title="Đăng xuất" aria-label={`Đăng xuất ${session.user.name}`} onClick={() => { setSession(null); store.clearAll(); }}>{initials(session.user.name)}</button>
+      <button className="avatar avatar--mint avatar-button" type="button" title="Đăng xuất" aria-label={`Đăng xuất ${session.user.name}`} onClick={() => {
+        setConflicts(new Map());
+        setConflictDialogId(null);
+        setSession(null);
+        store.clearAll();
+      }}>{initials(session.user.name)}</button>
     </header>
 
     <main className="workspace">
@@ -476,13 +528,16 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
           <span role="alert">{workspaceError}</span>
           <button type="button" onClick={() => setWorkspaceError('')} aria-label="Đóng thông báo lỗi">×</button>
         </div>}
-        {(notice || conflictSnapshot) && <div className="notice">
-          <div>
-            <span role="status">{notice || 'Có xung đột phiên bản chưa được giải quyết.'}</span>
-            {conflictSnapshot && <button type="button" ref={conflictTriggerRef} className="notice-link" onClick={() => setShowConflict(true)}>Xem xung đột</button>}
-          </div>
-          {notice && <button type="button" onClick={() => setNotice('')} aria-label="Đóng thông báo">×</button>}
+        {notice && <div className="notice">
+          <span role="status">{notice}</span>
+          <button type="button" onClick={() => setNotice('')} aria-label="Đóng thông báo">×</button>
         </div>}
+        {conflictedPins.map((pin) => <div className="notice" key={pin.id}>
+          <div>
+            <span role="status">Pin có xung đột phiên bản: {annotationTitle(pin)}</span>
+            <button type="button" className="notice-link" onClick={() => setConflictDialogId(pin.id)}>Xem xung đột</button>
+          </div>
+        </div>)}
         <div className="list-section"><div className="section-heading"><h3>Danh sách pin</h3><span>{visible.length} pin</span></div>
           {listMessage?.kind === 'error' && <div className="list-message list-message--error">
             <p role="alert">{listMessage.text}</p>
@@ -501,16 +556,16 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
             </button>)}
           </div>
         </div>
-        <section className="details-section" aria-label="Chi tiết pin"><div className="section-heading"><h3>Chi tiết pin</h3><span>{selected ? `v${selected.version}` : '—'}</span></div>
+        <section className="details-section" aria-label="Chi tiết pin"><div className="section-heading"><h3>Chi tiết pin</h3><span>{selected && selectedIsVisible ? `v${selected.version}` : '—'}</span></div>
           {pendingPick ? <form className="details-content" onSubmit={(event) => void createAnnotation(event)}><p className="eyebrow">PIN MỚI</p><h3>Thêm góp ý tại điểm đã chọn</h3><p className="details-description">Vị trí: {pendingPick.position.map((n) => n.toFixed(2)).join(', ')} · {pendingPick.meshName ?? 'Bề mặt 3D'}</p><label className="form-field">Bình luận đầu tiên<textarea required value={initialComment} onChange={(event) => setInitialComment(event.target.value)} rows={4} placeholder="Mô tả điều cần xem lại..." /></label><div className="actions"><button type="submit" className="primary-button" disabled={working || !initialComment.trim()}>Lưu pin</button><button type="button" className="secondary-button" onClick={cancelPlacement}>Hủy</button></div></form>
-          : selected ? <div className="details-content"><div className="details-heading"><span className="eyebrow">{selected.meshName ?? 'PIN 3D'}</span><StatusBadge status={selected.status} /></div><h3>{annotationTitle(selected)}</h3><p className="details-description">Tọa độ: {selected.position.map((n) => n.toFixed(2)).join(', ')} · Cập nhật {formatDate(selected.updatedAt)}</p><div className="details-author"><Avatar name={displayName(selected.authorName, selected.authorId)} /><span><strong>{displayName(selected.authorName, selected.authorId)}</strong><small>Tạo ngày {formatDate(selected.createdAt)}</small></span></div>
+          : selected && selectedIsVisible ? <div className="details-content"><div className="details-heading"><span className="eyebrow">{selected.meshName ?? 'PIN 3D'}</span><StatusBadge status={selected.status} /></div><h3>{annotationTitle(selected)}</h3><p className="details-description">Tọa độ: {selected.position.map((n) => n.toFixed(2)).join(', ')} · Cập nhật {formatDate(selected.updatedAt)}</p><div className="details-author"><Avatar name={displayName(selected.authorName, selected.authorId)} /><span><strong>{displayName(selected.authorName, selected.authorId)}</strong><small>Tạo ngày {formatDate(selected.createdAt)}</small></span></div>
               <div className="status-actions"><h4>Chuyển trạng thái</h4><div className="actions">{ALLOWED_TRANSITIONS[selected.status].map((target) => {
                 const check = evaluateAnnotationMutation(selected, { status: target });
                 const canArchive = target !== 'ARCHIVED' || canActorModifyAnnotation(session.user, selected, 'ARCHIVE');
                 const reason = canArchive ? check.reasonCode : 'FORBIDDEN_OPERATION';
-                const disabled = working || Boolean(conflictSnapshot) || !check.allowed || !canArchive;
+                const disabled = working || selectedHasConflict || !check.allowed || !canArchive;
                 const description = reason ? policyMessage(reason) : working ? 'Đang xử lý thao tác.' :
-                  conflictSnapshot ? 'Hãy xử lý xung đột phiên bản trước.' : undefined;
+                  selectedHasConflict ? 'Hãy xử lý xung đột phiên bản của pin này trước.' : undefined;
                 const descriptionId = `${statusDescriptionId}-${target}`;
                 return <div key={target}>
                   <button type="button" className="secondary-button" disabled={disabled} aria-disabled={disabled}
@@ -534,14 +589,14 @@ export function CollaborationWorkspace({ api, store, bridge, modelId, mode, crea
                 </label>
                 <button type="submit" className="primary-button" disabled={working || !commentDraft.trim()}>Gửi bình luận</button>
               </form>}
-            </div> : <div className="details-placeholder">Chọn một pin để xem chi tiết.</div>}
+            </div> : <div className="details-placeholder">{selected ? 'Pin đang chọn bị ẩn bởi bộ lọc hoặc từ khóa.' : 'Chọn một pin để xem chi tiết.'}</div>}
         </section>
       </aside>
     </main>
 
     {placementArmed && !pendingPick && <div className="placement-banner" role="status">Đang chờ chọn bề mặt trên viewer <button type="button" onClick={cancelPlacement}>Hủy</button></div>}
 
-    {visibleConflict && <Dialog title="Có thay đổi mới từ người khác" role="alertdialog" descriptionId={conflictDescriptionId} restoreFocus={restoreConflictFocus} onClose={() => setShowConflict(false)}><p className="modal__intro" id={conflictDescriptionId}>Bản bạn đang sửa đã cũ. Thao tác <strong>{pendingStatus ? statusLabels[pendingStatus] : 'đổi trạng thái'}</strong> vẫn được giữ để bạn quyết định.</p><div className="conflict-summary"><div><span>Bản của bạn</span><strong>{attemptedSnapshot ? statusLabels[attemptedSnapshot.status] : '—'} · v{attemptedSnapshot?.version}</strong></div><div><span>Bản trên server</span><strong>{statusLabels[visibleConflict.status]} · v{visibleConflict.version}</strong></div></div>{conflictError && <p className="form-error" role="alert">{conflictError}</p>}<div className="actions"><button type="button" className="secondary-button" disabled={working} onClick={acceptServer}>Chấp nhận bản server</button><button type="button" className="primary-button" onClick={() => void retryConflict()} disabled={working}>Thử lại trên bản mới</button></div></Dialog>}
+    {visibleConflict && activeConflict && <Dialog title="Có thay đổi mới từ người khác" role="alertdialog" descriptionId={conflictDescriptionId} restoreFocus={restoreConflictFocus} onClose={() => setConflictDialogId(null)}><p className="modal__intro" id={conflictDescriptionId}>Bản bạn đang sửa đã cũ. Thao tác <strong>{pendingStatus ? statusLabels[pendingStatus] : 'đổi trạng thái'}</strong> vẫn được giữ để bạn quyết định.</p><div className="conflict-summary"><div><span>Bản của bạn</span><strong>{attemptedSnapshot ? statusLabels[attemptedSnapshot.status] : '—'} · v{attemptedSnapshot?.version}</strong></div><div><span>Bản trên server</span><strong>{statusLabels[visibleConflict.status]} · v{visibleConflict.version}</strong></div></div>{activeConflict.error && <p className="form-error" role="alert">{activeConflict.error}</p>}<div className="actions"><button type="button" className="secondary-button" disabled={working} onClick={acceptServer}>Chấp nhận bản server</button><button type="button" className="primary-button" onClick={() => void retryConflict()} disabled={working}>Thử lại trên bản mới</button></div></Dialog>}
 
     {pendingImport && <Dialog title="Model trong file JSON không khớp" onClose={() => setPendingImport(null)}><p className="modal__intro">Mã băm file 3D khác model hiện tại. Chỉ tiếp tục nếu bạn chắc các pin vẫn thuộc đúng mô hình.</p><div className="hash-comparison"><span>Model hiện tại: {hashMismatch?.expected}</span><span>File JSON: {hashMismatch?.actual}</span></div><div className="actions"><button type="button" className="secondary-button" onClick={() => setPendingImport(null)}>Hủy import</button><button type="button" className="primary-button" disabled={working} onClick={() => void runImport(pendingImport, true)}>Nhập dù khác model</button></div></Dialog>}
 
