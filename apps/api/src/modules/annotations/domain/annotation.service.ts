@@ -841,11 +841,13 @@ export class AnnotationService {
       if (actorRole === 'PROJECT_LEAD') {
         resolvedComments = (item.comments ?? []).map((c) => ({ ...c }));
       } else {
+        // Case-insensitive like the PostgreSQL UUID key: otherwise re-casing a stored id would skip the
+        // restore below and let a REVIEWER overwrite that comment through the persistence upsert.
         const existingCommentsById = new Map(
-          (existing?.comments ?? []).map((c) => [c.id, c] as const),
+          (existing?.comments ?? []).map((c) => [c.id.toLowerCase(), c] as const),
         );
         resolvedComments = (item.comments ?? []).map((c) => {
-          const stored = existingCommentsById.get(c.id);
+          const stored = existingCommentsById.get(c.id.toLowerCase());
           if (stored) {
             return { ...stored };
           }

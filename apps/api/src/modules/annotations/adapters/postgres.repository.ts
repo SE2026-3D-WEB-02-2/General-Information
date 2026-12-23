@@ -79,6 +79,15 @@ interface RawPgTelemetryRow {
   invariant_violation_count: number | string;
 }
 
+function foreignCommentError(index: number, annotationId: string, commentId: string): ImportItemError {
+  return {
+    index,
+    annotationId,
+    reasonCode: 'COMMENT_ID_OWNED_BY_OTHER_ANNOTATION',
+    message: `Comment id "${commentId}" already belongs to another annotation and cannot be imported here.`,
+  };
+}
+
 const EMPTY_AUDIT_LOGS: ReadonlyArray<OperationalAuditLogEntry> = Object.freeze([]);
 
 function defaultCameraState(position: Vec3): CameraState {
@@ -524,6 +533,29 @@ export class PostgresAnnotationRepository implements AnnotationRepositoryPort {
       throw new ImportPersistenceValidationError(uuidErrors);
     }
 
+    // Each comment id maps to one row, so a repeated id would silently drop or overwrite a comment that
+    // domain validation already counted (e.g. the >= 10 char one a RESOLVED annotation relies on).
+    // PostgreSQL UUIDs are case-insensitive, hence the lowercase comparison.
+    const batchCommentIds = new Set<string>();
+    const duplicateCommentErrors: ImportItemError[] = [];
+    for (const [index, r] of records.entries()) {
+      for (const c of r.comments) {
+        const commentId = c.id.toLowerCase();
+        if (batchCommentIds.has(commentId)) {
+          duplicateCommentErrors.push({
+            index,
+            annotationId: r.id,
+            reasonCode: 'DUPLICATE_COMMENT_ID',
+            message: `Comment id "${c.id}" appears more than once in the import file.`,
+          });
+        }
+        batchCommentIds.add(commentId);
+      }
+    }
+    if (duplicateCommentErrors.length > 0) {
+      throw new ImportPersistenceValidationError(duplicateCommentErrors);
+    }
+
     let currentIndex = -1;
     let currentAnnotationId = '';
 
@@ -572,6 +604,29 @@ export class PostgresAnnotationRepository implements AnnotationRepositoryPort {
           }
         }
 
+        // 3. A comment id stored under another annotation must fail the batch, never be skipped or moved.
+        if (batchCommentIds.size > 0) {
+          const ownersRes = await tx.query<{ id: string; annotation_id: string }>(
+            `SELECT id, annotation_id FROM comments WHERE id = ANY($1::uuid[])`,
+            [Array.from(batchCommentIds)],
+          );
+          const ownerByCommentId = new Map(
+            ownersRes.rows.map((row) => [row.id.toLowerCase(), row.annotation_id.toLowerCase()] as const),
+          );
+          const foreignCommentErrors: ImportItemError[] = [];
+          for (const [index, r] of records.entries()) {
+            for (const c of r.comments) {
+              const owner = ownerByCommentId.get(c.id.toLowerCase());
+              if (owner !== undefined && owner !== r.id.toLowerCase()) {
+                foreignCommentErrors.push(foreignCommentError(index, r.id, c.id));
+              }
+            }
+          }
+          if (foreignCommentErrors.length > 0) {
+            throw new ImportPersistenceValidationError(foreignCommentErrors);
+          }
+        }
+
         for (const [index, r] of records.entries()) {
           currentIndex = index;
           currentAnnotationId = r.id;
@@ -612,12 +667,20 @@ export class PostgresAnnotationRepository implements AnnotationRepositoryPort {
           }
 
           for (const c of r.comments) {
-            await tx.query(
+            const commentUpsertRes = await tx.query(
               `INSERT INTO comments (id, annotation_id, author_id, content, created_at)
                VALUES ($1, $2, $3, $4, $5)
-               ON CONFLICT (id) DO NOTHING`,
+               ON CONFLICT (id) DO UPDATE SET
+                 author_id = EXCLUDED.author_id,
+                 content = EXCLUDED.content,
+                 created_at = EXCLUDED.created_at
+               WHERE comments.annotation_id = EXCLUDED.annotation_id`,
               [c.id, r.id, c.authorId, c.content, c.createdAt],
             );
+            // 0 rows: another annotation claimed this id after the ownership check above.
+            if (commentUpsertRes.rowCount !== 1) {
+              throw new ImportPersistenceValidationError([foreignCommentError(index, r.id, c.id)]);
+            }
           }
         }
 

@@ -1286,6 +1286,117 @@ describe('@spriter/api — PostgreSQL Persistence Unit Suite (Part A: Driver & S
 
     await storage.close();
   });
+
+  it('10. PostgresAnnotationRepository.bulkReplaceOrInsert rejects reused/foreign comment IDs and upserts same-annotation comments instead of silently skipping them', async () => {
+    const annA = '00000000-0000-4000-8000-000000005501';
+    const annB = '00000000-0000-4000-8000-000000005502';
+    const foreignAnn = '00000000-0000-4000-8000-000000005503';
+    const cmtId = '00000000-0000-4000-8000-00000000abcd';
+    let storedOwner: string | null = null;
+    let commentUpsertRowCount = 1;
+
+    const mock = createFakePool(async (sql, params) => {
+      const normalized = normalizeSql(sql);
+      if (normalized.startsWith('SELECT id FROM users')) {
+        return { rows: [{ id: POSTGRES_SEED_LEAD_ID }], rowCount: 1 };
+      }
+      if (normalized.startsWith('SELECT id, annotation_id FROM comments WHERE id = ANY($1::uuid[])')) {
+        const rows = storedOwner ? [{ id: cmtId, annotation_id: storedOwner }] : [];
+        return { rows, rowCount: rows.length };
+      }
+      if (normalized.startsWith('INSERT INTO comments')) {
+        return { rows: [], rowCount: commentUpsertRowCount };
+      }
+      return { rows: [], rowCount: params ? 1 : 0 };
+    });
+    const repo = new PostgresAnnotationRepository(new PgSqlExecutor(mock.pool));
+
+    const makeRecord = (
+      id: string,
+      comments: Array<{ id: string; content: string }>,
+    ): InternalDbAnnotationRecord => ({
+      id,
+      model_id: POSTGRES_SEED_MODEL_ID,
+      author_id: POSTGRES_SEED_LEAD_ID,
+      status: 'RESOLVED',
+      version: 2,
+      position: [0, 1, 0],
+      normal: [0, 1, 0],
+      comments: comments.map((c) => ({
+        ...c,
+        authorId: POSTGRES_SEED_LEAD_ID,
+        createdAt: '2026-12-20T04:00:00.000Z',
+      })),
+      updated_at: '2026-12-20T04:00:00.000Z',
+    });
+    const long = 'Comment long enough to resolve.';
+    const executed = (prefix: string) => mock.queries.filter((q) => q.sql.startsWith(prefix));
+    const importErrors = async (records: InternalDbAnnotationRecord[]) => {
+      mock.queries.length = 0;
+      try {
+        await repo.bulkReplaceOrInsert(POSTGRES_SEED_MODEL_ID, records, []);
+      } catch (err) {
+        assert.ok(err instanceof ImportPersistenceValidationError, String(err));
+        return err.itemErrors.map((e) => [e.index, e.annotationId, e.reasonCode]);
+      }
+      return [];
+    };
+
+    // 10a. Same comment ID on two annotations of one batch (UUIDs compare case-insensitively) -> rejected before BEGIN
+    assert.deepEqual(
+      await importErrors([
+        makeRecord(annA, [{ id: cmtId, content: long }]),
+        makeRecord(annB, [{ id: cmtId.toUpperCase(), content: long }]),
+      ]),
+      [[1, annB, 'DUPLICATE_COMMENT_ID']],
+    );
+    assert.equal(executed('BEGIN').length, 0);
+
+    // 10b. Same comment ID twice on ONE annotation: the last upsert would win and could persist the short text
+    assert.deepEqual(
+      await importErrors([
+        makeRecord(annA, [
+          { id: cmtId, content: long },
+          { id: cmtId, content: 'short' },
+        ]),
+      ]),
+      [[0, annA, 'DUPLICATE_COMMENT_ID']],
+    );
+    assert.equal(executed('BEGIN').length, 0);
+
+    // 10c. Comment ID already stored under another annotation -> rolled back before any INSERT
+    storedOwner = foreignAnn;
+    assert.deepEqual(
+      await importErrors([
+        makeRecord(annB, []),
+        makeRecord(annA, [{ id: cmtId.toUpperCase(), content: long }]),
+      ]),
+      [[1, annA, 'COMMENT_ID_OWNED_BY_OTHER_ANNOTATION']],
+    );
+    assert.equal(executed('ROLLBACK').length, 1);
+    assert.equal(executed('INSERT').length, 0);
+
+    // 10d. Comment ID already stored under the SAME annotation -> guarded DO UPDATE, one ownership query, commit
+    storedOwner = annA;
+    assert.deepEqual(await importErrors([makeRecord(annA, [{ id: cmtId, content: long }])]), []);
+    assert.equal(executed('SELECT id, annotation_id FROM comments').length, 1);
+    const upsert = executed('INSERT INTO comments')[0];
+    assert.ok(upsert);
+    assert.match(
+      upsert.sql,
+      /ON CONFLICT \(id\) DO UPDATE SET .*content = EXCLUDED\.content.* WHERE comments\.annotation_id = EXCLUDED\.annotation_id$/,
+    );
+    assert.equal(executed('COMMIT').length, 1);
+
+    // 10e. Ownership race after the pre-check: the guarded upsert touches 0 rows -> rolled back
+    storedOwner = null;
+    commentUpsertRowCount = 0;
+    assert.deepEqual(await importErrors([makeRecord(annA, [{ id: cmtId, content: long }])]), [
+      [0, annA, 'COMMENT_ID_OWNED_BY_OTHER_ANNOTATION'],
+    ]);
+    assert.equal(executed('ROLLBACK').length, 1);
+    assert.equal(executed('COMMIT').length, 0);
+  });
 });
 
 // ============================================================================
@@ -1919,6 +2030,204 @@ describe(
       assert.equal(liveUnknownAuthorImport.statusCode, 422);
       assert.equal((liveUnknownAuthorImport.body as any).errorCode, 'IMPORT_VALIDATION_FAILED');
       assert.equal((liveUnknownAuthorImport.body as any).itemErrors[0].reasonCode, 'UNKNOWN_AUTHOR_ID');
+    });
+
+    it('5. Live import never persists a RESOLVED annotation whose qualifying comment was skipped (comment ownership, PROJECT_LEAD edit, REVIEWER immutability, race)', async (t) => {
+      const app = new SpriterApiApplication({
+        annotationRepo: storage.annotationRepo,
+        userRepo: storage.userRepo,
+        modelRepo: storage.modelRepo,
+      });
+      const login = async (email: string, password: string) => {
+        const res = await app.handleRequest({
+          method: 'POST',
+          path: '/api/v1/auth/login',
+          body: { email, password },
+        });
+        assert.equal(res.statusCode, 200);
+        return `Bearer ${(res.body as { accessToken: string }).accessToken}`;
+      };
+      const [seedLead, , seedHieu] = getDefaultPostgresSeedUsers();
+      const leadBearer = await login(seedLead!.email, 'SpriterLead#2026');
+      const hieuBearer = await login(seedHieu!.email, 'SpriterUI#2026');
+
+      const modelId = randomUUID();
+      testModelIds.push(modelId);
+      await storage.modelRepo.save({
+        id: modelId,
+        name: 'comment_ownership.glb',
+        storage_key: `models/${modelId}/mesh.glb`,
+        file_size: 2048,
+        file_hash: 'd'.repeat(64),
+        status: 'READY',
+        uploaded_by: POSTGRES_SEED_LEAD_ID,
+        created_at: '2026-12-20T02:00:00.000Z',
+      });
+
+      const annotationIds: string[] = [];
+      const newAnnotationId = () => {
+        const id = randomUUID();
+        annotationIds.push(id);
+        return id;
+      };
+      // HTTP imports generate their own audit event IDs, so clean those rows up by annotation.
+      t.after(() =>
+        storage.executor.query(
+          `DELETE FROM operational_audit_logs WHERE annotation_id = ANY($1::uuid[])`,
+          [annotationIds],
+        ),
+      );
+
+      const createdAt = '2026-12-20T04:00:00.000Z';
+      const seedPin = async (authorId: string, commentAuthorId: string, content: string) => {
+        const id = newAnnotationId();
+        const commentId = randomUUID();
+        await storage.annotationRepo.insert(
+          {
+            id,
+            model_id: modelId,
+            author_id: authorId,
+            status: 'IN_PROGRESS',
+            version: 1,
+            position: [0, 1, 0],
+            normal: [0, 1, 0],
+            comments: [{ id: commentId, authorId: commentAuthorId, content, createdAt }],
+            updated_at: createdAt,
+          },
+          {
+            eventId: `pg-live-${randomUUID()}`,
+            annotationId: id,
+            actorId: authorId,
+            outcome: 'CREATED',
+            expectedVersion: 0,
+            actualVersion: 1,
+            createdAt,
+            expiresAt: '2026-12-27T04:00:00.000Z',
+          },
+        );
+        return { id, commentId };
+      };
+      const importPins = (
+        bearer: string,
+        pins: Array<{
+          id: string;
+          status: 'OPEN' | 'RESOLVED';
+          comments: Array<{ id: string; content: string }>;
+        }>,
+      ) =>
+        app.handleRequest({
+          method: 'POST',
+          path: `/api/v1/models/${modelId}/import`,
+          headers: { authorization: bearer },
+          body: {
+            mode: 'STRICT',
+            payload: {
+              schemaVersion: '1.0',
+              exportedAt: createdAt,
+              modelMeta: { name: 'comment_ownership.glb', fileHash: 'd'.repeat(64) },
+              annotations: pins.map((pin) => ({
+                id: pin.id,
+                modelId,
+                authorId: POSTGRES_SEED_LEAD_ID,
+                status: pin.status,
+                version: 1,
+                position: [0, 1, 0],
+                normal: [0, 1, 0],
+                cameraState: { position: [2, 2, 2], target: [0, 1, 0] },
+                comments: pin.comments.map((c) => ({
+                  ...c,
+                  authorId: POSTGRES_SEED_LEAD_ID,
+                  createdAt,
+                })),
+                updatedAt: createdAt,
+              })),
+            },
+          },
+        });
+      const errorsOf = (res: { statusCode: number; body: unknown }) => {
+        const body = res.body as any;
+        assert.deepEqual([res.statusCode, body.errorCode], [422, 'IMPORT_VALIDATION_FAILED']);
+        return body.itemErrors.map((e: any) => [e.index, e.annotationId, e.reasonCode]);
+      };
+      const long = 'Comment long enough to resolve.';
+
+      // 5a. Case A: a RESOLVED pin reusing another annotation's comment ID -> 422 and the whole batch rolls back
+      const owner = await seedPin(POSTGRES_SEED_LEAD_ID, POSTGRES_SEED_LEAD_ID, 'Original owner comment.');
+      for (const bearer of [hieuBearer, leadBearer]) {
+        const siblingId = newAnnotationId();
+        const thiefId = newAnnotationId();
+        const res = await importPins(bearer, [
+          { id: siblingId, status: 'OPEN', comments: [] },
+          { id: thiefId, status: 'RESOLVED', comments: [{ id: owner.commentId, content: long }] },
+        ]);
+        assert.deepEqual(errorsOf(res), [[1, thiefId, 'COMMENT_ID_OWNED_BY_OTHER_ANNOTATION']]);
+        assert.deepEqual(await storage.annotationRepo.findByIds([siblingId, thiefId]), []);
+      }
+      const ownerAfter = await storage.annotationRepo.findById(owner.id);
+      assert.deepEqual(
+        ownerAfter?.comments.map((c) => [c.id, c.content]),
+        [[owner.commentId, 'Original owner comment.']],
+      );
+
+      // 5b. Case B: a PROJECT_LEAD lengthening a stored short comment -> the DB really holds the new text
+      const shortPin = await seedPin(POSTGRES_SEED_LEAD_ID, POSTGRES_SEED_LEAD_ID, 'short');
+      const leadRes = await importPins(leadBearer, [
+        { id: shortPin.id, status: 'RESOLVED', comments: [{ id: shortPin.commentId, content: long }] },
+      ]);
+      assert.equal(leadRes.statusCode, 201);
+      const resolved = await storage.annotationRepo.findById(shortPin.id);
+      assert.equal(resolved?.status, 'RESOLVED');
+      assert.deepEqual(
+        resolved?.comments.map((c) => [c.id, c.content]),
+        [[shortPin.commentId, long]],
+      );
+
+      // 5c. A REVIEWER cannot reach that upsert, even by changing the letter case of the stored UUID
+      const reviewerPin = await seedPin(POSTGRES_SEED_HIEU_ID, POSTGRES_SEED_LEAD_ID, 'short');
+      const spoofRes = await importPins(hieuBearer, [
+        {
+          id: reviewerPin.id,
+          status: 'RESOLVED',
+          comments: [{ id: reviewerPin.commentId.toUpperCase(), content: long }],
+        },
+      ]);
+      assert.deepEqual(errorsOf(spoofRes), [[0, reviewerPin.id, 'MISSING_RESOLUTION_COMMENT']]);
+      const untouched = await storage.annotationRepo.findById(reviewerPin.id);
+      assert.equal(untouched?.status, 'IN_PROGRESS');
+      assert.deepEqual(
+        untouched?.comments.map((c) => [c.authorId, c.content]),
+        [[POSTGRES_SEED_LEAD_ID, 'short']],
+      );
+
+      // 5d. Race: another transaction commits the same comment ID after the ownership pre-check passed
+      const racedCommentId = randomUUID();
+      const racedPinId = newAnnotationId();
+      let racedImport: ReturnType<typeof importPins> | undefined;
+      await storage.executor.transaction(async (tx) => {
+        await tx.query(
+          `INSERT INTO comments (id, annotation_id, author_id, content, created_at)
+           VALUES ($1, $2, $3, $4, $5)`,
+          [racedCommentId, owner.id, POSTGRES_SEED_LEAD_ID, 'Concurrent comment.', createdAt],
+        );
+        racedImport = importPins(leadBearer, [
+          { id: racedPinId, status: 'RESOLVED', comments: [{ id: racedCommentId, content: long }] },
+        ]);
+        // Commit only once the import is blocked on our uncommitted comment row. Poll outside `tx`:
+        // pg_stat_activity is snapshotted for the duration of a transaction.
+        for (let attempt = 0; ; attempt++) {
+          const waiting = await storage.executor.query(
+            `SELECT 1 FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%INTO comments%'`,
+          );
+          if (waiting.rows.length > 0) break;
+          assert.ok(attempt < 200, 'import never blocked on the concurrent comment insert');
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+      });
+      assert.deepEqual(errorsOf(await racedImport!), [
+        [0, racedPinId, 'COMMENT_ID_OWNED_BY_OTHER_ANNOTATION'],
+      ]);
+      assert.equal(await storage.annotationRepo.findById(racedPinId), undefined);
     });
   },
 );

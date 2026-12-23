@@ -180,7 +180,9 @@ export interface ImportItemError {
     | 'ANNOTATION_ID_OWNED_BY_OTHER_MODEL'
     | 'DUPLICATE_ANNOTATION_ID'
     | 'INVALID_UUID'
-    | 'UNKNOWN_AUTHOR_ID';
+    | 'UNKNOWN_AUTHOR_ID'
+    | 'DUPLICATE_COMMENT_ID'
+    | 'COMMENT_ID_OWNED_BY_OTHER_ANNOTATION';
   message: string;
 }
 
