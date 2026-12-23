@@ -4,6 +4,7 @@ import {
   type CameraState,
   type CommentSummary,
   type ImportItemError,
+  type OperationalTelemetryDto,
   type ServerRealtimeEvent,
   type Vec3,
 } from '@spriter/shared';
@@ -121,5 +122,10 @@ export interface AnnotationRepositoryPort {
   ): Promise<void>;
   appendAuditLog(audit: OperationalAuditLogEntry): Promise<void>;
   getAuditLogs(): ReadonlyArray<OperationalAuditLogEntry>;
+  /**
+   * Optional SQL-backed telemetry aggregation (implemented by `PostgresAnnotationRepository`)
+   * so `/metrics` returns accurate cross-instance, restart-safe ADR-001 telemetry in DB mode.
+   */
+  getOperationalTelemetryFromDb?(now?: Date): Promise<OperationalTelemetryDto>;
   purgeExpiredAuditLogs(now: Date): Promise<number>;
 }

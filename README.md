@@ -27,7 +27,35 @@ npm run github:dry-run
 
 Mở địa chỉ Vite in ra terminal, mặc định `http://localhost:5173/`. Bản demo dùng `FakeViewportBridge` và `FakeWorkspaceApi`: bấm **Thêm annotation** rồi **Mô phỏng chọn bề mặt** để thử luồng đặt pin.
 
-Để thử chế độ live với HTTP + Socket.io, đặt `VITE_DATA_MODE=live`, `VITE_API_BASE_URL=http://localhost:4000` và `VITE_MODEL_ID=model-gltf-01` trong `apps/web/.env.local`, rồi chạy `npm run dev:api` và `npm run dev:web`.
+### Chế độ Live (In-Memory vs. PostgreSQL 16 + MinIO)
+
+Xem danh sách biến môi trường đầy đủ trong [`.env.example`](.env.example).
+
+1. **Chế độ Live — In-Memory (mặc định khi chưa đặt `DATABASE_URL`):**
+   - Trong `apps/web/.env.local`:
+     ```env
+     VITE_DATA_MODE=live
+     VITE_API_BASE_URL=http://localhost:4000
+     VITE_MODEL_ID=model-gltf-01
+     ```
+   - Chạy `npm run dev:api` và `npm run dev:web`.
+
+2. **Chế độ Live — PostgreSQL 16 + MinIO (persistent DB & seeded `.glb`):**
+   - Khởi động PostgreSQL 16 + MinIO + seed demo `.glb`:
+     ```bash
+     docker compose -f infra/docker-compose.yml up -d
+     ```
+   - Trong `apps/web/.env.local` **bắt buộc dùng UUID model mặc định của Postgres** (nếu để `model-gltf-01` sẽ trả `404` vì cột `models.id` là `UUID`):
+     ```env
+     VITE_DATA_MODE=live
+     VITE_API_BASE_URL=http://localhost:4000
+     VITE_MODEL_ID=00000000-0000-4000-8000-000000000101
+     ```
+   - Chạy API kết nối Postgres và chạy Web:
+     ```bash
+     DATABASE_URL=postgres://spriter:spriter_dev_password@localhost:5432/spriter_dev npm run dev:api
+     npm run dev:web
+     ```
 
 ### Khởi tạo & Nâng cấp PostgreSQL cục bộ (Docker Compose)
 
