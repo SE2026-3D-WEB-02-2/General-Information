@@ -58,6 +58,10 @@ export class HttpAnnotationApi implements WorkspaceApiPort {
     return body as T;
   }
 
+  getModel(modelId: string): Promise<ModelSummaryDto> {
+    return this.request('/api/v1/models/' + encodeURIComponent(modelId));
+  }
+
   listAnnotations(modelId: string, query: ListAnnotationsQueryDto = {}): Promise<PaginatedAnnotationsResponseDto> {
     const params = new URLSearchParams();
     if (query.status) params.set('status', query.status);
