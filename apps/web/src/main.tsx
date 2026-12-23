@@ -42,13 +42,14 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <LiveWorkspaceShell
       controller={modelSession}
-      renderViewport={({ modelId: activeModelId, modelUrl, onRequestNewUrl, onNotice }) => (
+      renderViewport={({ modelId: activeModelId, modelUrl, urlRefreshCount, onRequestNewUrl, onNotice }) => (
         <ViewportErrorBoundary>
           <Suspense fallback={null}>
             <ModelViewport
               key={activeModelId}
               bridge={bridge}
               modelUrl={modelUrl}
+              urlRefreshCount={urlRefreshCount}
               fetchImpl={fetchModel}
               onRequestNewUrl={mode === 'live' ? () => { void onRequestNewUrl(); } : undefined}
               onNotice={onNotice}

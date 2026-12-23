@@ -250,7 +250,7 @@ describe('Stream C — collaboration workflow', () => {
   });
 
   it('issue #53: recovers from one 403, ignores superseded loads, and rearms after success', async () => {
-    const active = { activeModelId: 'model-53', modelUrl: '/expired.glb', isRefreshingUrl: false };
+    const active = { activeModelId: 'model-53', modelUrl: '/expired.glb', isRefreshingUrl: false, urlRefreshCount: 0 };
     let status = 403;
     let requestCount = 0;
     const fetchModel = createModelDownloadFetch(
@@ -258,6 +258,7 @@ describe('Stream C — collaboration workflow', () => {
       async () => {
         requestCount += 1;
         active.modelUrl = '/replacement-' + requestCount + '.glb';
+        active.urlRefreshCount += 1;
         return active.modelUrl;
       },
       async () => new Response(null, { status }),
@@ -281,6 +282,35 @@ describe('Stream C — collaboration workflow', () => {
     status = 403;
     await fetchModel(active.modelUrl);
     assert.equal(requestCount, 2, 'success re-enables auto renewal');
+  });
+
+  it('ignores a delayed 403 after a successful renewal returns the same signed URL', async () => {
+    const initial = {
+      activeModelId: 'uploaded-model',
+      modelUrl: 'https://storage.example/uploaded.glb',
+      isRefreshingUrl: false,
+      urlRefreshCount: 0,
+    };
+    let active = initial;
+    let refreshes = 0;
+    const pending = Promise.withResolvers<Response>();
+    const fetchModel = createModelDownloadFetch(
+      () => active,
+      async () => {
+        refreshes += 1;
+        return active.modelUrl;
+      },
+      async (_input, init) => {
+        assert.equal(init?.cache, 'no-store');
+        return pending.promise;
+      },
+    );
+
+    const supersededLoad = fetchModel(initial.modelUrl);
+    active = { ...initial, urlRefreshCount: 1 };
+    pending.resolve(new Response(null, { status: 403 }));
+    assert.equal((await supersededLoad).status, 403);
+    assert.equal(refreshes, 0);
   });
 
   it('issue #53: realtime catch-up after stop cannot add pins from an old model', async () => {

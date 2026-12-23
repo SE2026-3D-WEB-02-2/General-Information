@@ -41,6 +41,8 @@ export interface ModelViewportProps {
   bridge: ThreeViewportBridge;
   /** .glb URL, e.g. the presigned GET URL (`downloadUrl`) from GET /api/v1/models/:id. */
   modelUrl: string;
+  /** A successful renewal may return the same URL, so rerun the load for each renewal. */
+  urlRefreshCount?: number;
   /** Called when the presigned URL answered 403 (URL_EXPIRED), so the host can fetch a fresh one. */
   onRequestNewUrl?: () => void;
   /** Short user-facing messages (a pick that could not be placed, a locked pin). Without it they are shown in the viewport. */
@@ -65,7 +67,7 @@ export interface ModelViewportProps {
  * 3D viewport (Stream B). Glue only: every rule and number lives in a tested module
  * (model-load-state, surface-pick, camera-framing, camera-focus, pin-instances, occlusion-scheduler).
  */
-export function ModelViewport({ bridge, modelUrl, onRequestNewUrl, onNotice, onPinMoveRequested, onPinDragStart, fetchImpl, className }: ModelViewportProps) {
+export function ModelViewport({ bridge, modelUrl, urlRefreshCount, onRequestNewUrl, onNotice, onPinMoveRequested, onPinDragStart, fetchImpl, className }: ModelViewportProps) {
   const [load, dispatch] = useReducer(modelLoadReducer, initialModelLoadState);
   const [model, setModel] = useState<Group | null>(null);
   const holder = useMemo(() => new ModelHolder(), []);
@@ -78,7 +80,7 @@ export function ModelViewport({ bridge, modelUrl, onRequestNewUrl, onNotice, onP
     return () => clearTimeout(timer);
   }, [ownNotice]);
 
-  // [B5] Load the model when the URL changes. A load that is aborted (new URL, unmount) disposes
+  // [B5] Load the model when the URL changes or is renewed. A load that is aborted disposes
   // what it loaded; a loaded scene that never reached the screen is disposed in the cleanup.
   useEffect(() => {
     const loadId = ++loadCounter.current;
@@ -95,7 +97,7 @@ export function ModelViewport({ bridge, modelUrl, onRequestNewUrl, onNotice, onP
       controller.abort();
       if (loaded && loaded !== holder.current) disposeModel(loaded);
     };
-  }, [modelUrl, fetchImpl, holder]);
+  }, [modelUrl, urlRefreshCount, fetchImpl, holder]);
   // [B5] Dispose the previous model only after React has removed it from the scene, so the render
   // loop never draws (and re-uploads to the GPU) a disposed model. Also on unmount.
   useEffect(() => holder.set(model), [model, holder]);
