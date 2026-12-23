@@ -212,6 +212,9 @@ async function main() {
       const health = await rawJson(baseUrl, '/health');
       assert.equal(health.status, 200);
       assert.equal(health.body?.status, 'ok');
+      assert.equal(health.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(health.headers.get('x-frame-options'), 'DENY');
+      assert.equal(health.headers.get('referrer-policy'), 'no-referrer');
 
       const cors = await fetch(`${baseUrl}/api/v1/auth/login`, { method: 'OPTIONS' });
       assert.equal(cors.status, 204);
@@ -776,10 +779,20 @@ async function main() {
     });
 
     // ------------------------------------------------------------------------
-    // 9. Operational Telemetry ([A9/A10])
+    // 9. Operational Telemetry ([A9/A10] — Protected PROJECT_LEAD Route)
     // ------------------------------------------------------------------------
-    await runStep('9. [A9/A10] Operational telemetry (/api/v1/metrics)', async () => {
-      const metricsRes = await rawJson(baseUrl, '/api/v1/metrics');
+    await runStep('9. [A9/A10] Operational telemetry (/api/v1/metrics — 401/403/200 RBAC)', async () => {
+      const unauthMetrics = await rawJson(baseUrl, '/api/v1/metrics');
+      assert.equal(unauthMetrics.status, 401);
+
+      const reviewerMetrics = await rawJson(baseUrl, '/api/v1/metrics', {
+        token: sessionA.accessToken,
+      });
+      assert.equal(reviewerMetrics.status, 403);
+
+      const metricsRes = await rawJson(baseUrl, '/api/v1/metrics', {
+        token: sessionB.accessToken,
+      });
       assert.equal(metricsRes.status, 200);
       const metrics = metricsRes.body;
 

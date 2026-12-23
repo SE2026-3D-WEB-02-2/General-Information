@@ -282,11 +282,11 @@ describe('@spriter/api — Live Socket.io, SigV4 MinIO Presigner & updatedAfter 
       assert.equal(authFailureAck.errorCode, 'UNAUTHORIZED');
       failFindById = false;
 
-      // Fault 2 during room:join: exportModelAnnotations throws -> ack returns ok:false promptly
-      const originalExport = customApp.annotationService.exportModelAnnotations.bind(
+      // Fault 2 during room:join: getRoomJoinSync throws -> ack returns ok:false promptly
+      const originalSync = customApp.annotationService.getRoomJoinSync.bind(
         customApp.annotationService,
       );
-      customApp.annotationService.exportModelAnnotations = async () => {
+      customApp.annotationService.getRoomJoinSync = async () => {
         throw new Error('ETIMEDOUT: query timeout while reading annotations');
       };
       try {
@@ -296,7 +296,7 @@ describe('@spriter/api — Live Socket.io, SigV4 MinIO Presigner & updatedAfter 
         assert.equal(exportFailureAck.ok, false);
         assert.equal(exportFailureAck.room, '');
       } finally {
-        customApp.annotationService.exportModelAnnotations = originalExport;
+        customApp.annotationService.getRoomJoinSync = originalSync;
       }
 
       // Server remains completely healthy once DB recovers

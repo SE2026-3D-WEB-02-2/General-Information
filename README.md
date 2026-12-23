@@ -27,7 +27,35 @@ npm run github:dry-run
 
 Mở địa chỉ Vite in ra terminal, mặc định `http://localhost:5173/`. Bản demo dùng `FakeViewportBridge` và `FakeWorkspaceApi`: bấm **Thêm annotation** rồi **Mô phỏng chọn bề mặt** để thử luồng đặt pin.
 
-Để thử HTTP adapter, đặt `VITE_DATA_MODE=live`, `VITE_API_BASE_URL=http://localhost:4000` và `VITE_MODEL_ID=model-gltf-01` trong `apps/web/.env.local`, rồi chạy `npm run dev:api` và `npm run dev:web`. Backend hiện mặc định dùng kho dữ liệu trong bộ nhớ; Socket.io server và object storage thật cần được nối ở tầng backend trước khi thử realtime/upload end-to-end.
+Để thử chế độ live với HTTP + Socket.io, đặt `VITE_DATA_MODE=live`, `VITE_API_BASE_URL=http://localhost:4000` và `VITE_MODEL_ID=model-gltf-01` trong `apps/web/.env.local`, rồi chạy `npm run dev:api` và `npm run dev:web`.
+
+### Khởi tạo & Nâng cấp PostgreSQL cục bộ (Docker Compose)
+
+**DB mới (chưa có volume `postgres_data`):** container tự chạy mọi file trong `apps/api/src/db/migrations/` theo thứ tự tên (`0000_init.sql`, rồi `0001_audit_deleted_outcome.sql`):
+
+```bash
+docker compose -f infra/docker-compose.yml up -d
+```
+
+**Volume `postgres_data` đã khởi tạo trước đó:** PostgreSQL bỏ qua `/docker-entrypoint-initdb.d` khi đã có dữ liệu, nên cần chạy migration `0001` thủ công (giữ nguyên dữ liệu, chạy lại nhiều lần vẫn an toàn):
+
+```bash
+docker compose -f infra/docker-compose.yml up -d --wait postgres
+docker compose -f infra/docker-compose.yml exec -T postgres \
+  psql -U spriter -d spriter_dev -v ON_ERROR_STOP=1 \
+  < apps/api/src/db/migrations/0001_audit_deleted_outcome.sql
+```
+
+Hoặc tạo lại từ đầu nếu không cần dữ liệu cũ (**xóa toàn bộ** dữ liệu PostgreSQL và MinIO cục bộ):
+
+```bash
+docker compose -f infra/docker-compose.yml down -v
+docker compose -f infra/docker-compose.yml up -d
+```
+
+> **Lưu ý Bảo mật & Hợp đồng API:**
+> - Các endpoint vận hành `/metrics`, `/api/v1/metrics` và `POST /api/v1/internal/audit-logs/purge` yêu cầu Bearer JWT của `PROJECT_LEAD` hoặc header `x-internal-token` khớp `INTERNAL_ADMIN_TOKEN` (`REVIEWER` nhận `403 FORBIDDEN_OPERATION`).
+> - `POST /api/v1/models/upload-url` trả `400 VALIDATION_FAILED` khi tên file/đuôi file (`.glb`/`.gltf`), `fileSize` (`1..500 MiB`), hoặc `fileHash` (SHA-256 hex) không hợp lệ.
 
 ---
 

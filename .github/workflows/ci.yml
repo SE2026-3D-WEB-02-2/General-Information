@@ -38,11 +38,14 @@ jobs:
       - name: Run @spriter/web ViewportBridge, Store & Conflict UI Tests
         run: npm run test:web
 
-      - name: Run Full-Stack E2E Smoke Harness (9 Scenarios over Real HTTP)
+      - name: Run Full-Stack E2E Smoke Harness (10 Scenarios over Real HTTP)
         run: npm run test:e2e
 
-      - name: Security Audit (production dependencies, fail on critical)
-        run: npm audit --omit=dev --audit-level=critical
+      - name: Build Web Client (Vite)
+        run: npm run build:web
+
+      - name: Security Audit (production dependencies, fail on high/critical)
+        run: npm audit --omit=dev --audit-level=high
 
   postgres-schema-verification:
     name: PostgreSQL 16 Schema & Migration Check
@@ -65,8 +68,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Apply 0000_init.sql migration on PostgreSQL 16
+      - name: Apply PostgreSQL migrations (0000_init.sql & 0001_audit_deleted_outcome.sql) on PostgreSQL 16
         env:
           PGPASSWORD: spriter_dev_password
         run: |
           psql -h localhost -U spriter -d spriter_test -v ON_ERROR_STOP=1 -f apps/api/src/db/migrations/0000_init.sql
+          psql -h localhost -U spriter -d spriter_test -v ON_ERROR_STOP=1 -f apps/api/src/db/migrations/0001_audit_deleted_outcome.sql

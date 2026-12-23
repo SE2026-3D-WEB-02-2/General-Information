@@ -49,6 +49,10 @@ export class OperationalLogPurgeWorker {
     }
   }
 
+  public isRunning(): boolean {
+    return this.timer !== null;
+  }
+
   public getLastRunSummary(): PurgeRunSummary | null {
     return this.lastRunSummary;
   }
