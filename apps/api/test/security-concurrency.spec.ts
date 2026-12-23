@@ -1372,4 +1372,220 @@ describe('@spriter/api — Security, Concurrency & Hardening Suite (P0-4, P0-5, 
     assert.equal(fallbackOutcome.status, 'OK');
     assert.equal(findByIdCalls, 1);
   });
+
+  describe('12. [P1] /import re-validates final records after stored comments are restored', () => {
+    const SHORT_CONTENT = 'Too short';
+    const MODEL_HASH = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+
+    async function setupReviewerWithShortComment() {
+      const app = new SpriterApiApplication();
+      const login = await app.handleRequest({
+        method: 'POST',
+        path: '/api/v1/auth/login',
+        body: { email: 'hieu@spriter.local', password: 'SpriterUI#2026' },
+      });
+      const { accessToken, user } = login.body as any;
+      app.annotationRepo.seedRecord({
+        id: 'ann-short',
+        model_id: 'model-gltf-01',
+        author_id: user.id,
+        author_name: user.name,
+        status: 'OPEN',
+        version: 1,
+        position: [1, 0, 0],
+        normal: [0, 1, 0],
+        camera_state: { position: [2, 2, 2], target: [1, 0, 0] },
+        comments: [
+          {
+            id: 'cmt-short',
+            annotationId: 'ann-short',
+            authorId: user.id,
+            authorName: user.name,
+            content: SHORT_CONTENT,
+            createdAt: '2026-12-20T00:00:00.000Z',
+          },
+        ],
+        updated_at: '2026-12-20T00:00:00.000Z',
+      });
+
+      const buildItem = (
+        id: string,
+        status: 'OPEN' | 'RESOLVED',
+        comments: Array<{ id: string; content: string }>,
+      ): ExportFileV1['annotations'][number] => ({
+        id,
+        modelId: 'model-gltf-01',
+        authorId: user.id,
+        status,
+        version: 1,
+        position: [1, 0, 0],
+        normal: [0, 1, 0],
+        cameraState: { position: [2, 2, 2], target: [1, 0, 0] },
+        comments: comments.map((c) => ({
+          ...c,
+          authorId: user.id,
+          createdAt: '2026-12-20T01:00:00.000Z',
+        })),
+        updatedAt: '2026-12-20T01:00:00.000Z',
+      });
+      const importItems = (annotations: ExportFileV1['annotations']) =>
+        app.handleRequest({
+          method: 'POST',
+          path: '/api/v1/models/model-gltf-01/import',
+          headers: { authorization: `Bearer ${accessToken}` },
+          body: {
+            mode: 'STRICT',
+            payload: {
+              schemaVersion: '1.0',
+              exportedAt: '2026-12-20T01:00:00.000Z',
+              modelMeta: { name: 'turbine_housing_v1.glb', fileHash: MODEL_HASH },
+              annotations,
+            },
+          },
+        });
+      return { app, buildItem, importItems };
+    }
+
+    it('rejects RESOLVED backed only by a lengthened stored comment and rolls back the whole batch', async () => {
+      const { app, buildItem, importItems } = await setupReviewerWithShortComment();
+      const before = structuredClone(await app.annotationRepo.findById('ann-short'));
+
+      const res = await importItems([
+        buildItem('ann-valid-before', 'OPEN', []),
+        buildItem('ann-short', 'RESOLVED', [
+          { id: 'cmt-short', content: 'Lengthened in JSON to bypass the resolution rule.' },
+        ]),
+        buildItem('ann-valid-after', 'RESOLVED', [
+          { id: 'cmt-valid', content: 'Valid explanation for this new pin.' },
+        ]),
+      ]);
+
+      assert.equal(res.statusCode, 422);
+      const body = res.body as any;
+      assert.equal(body.errorCode, 'IMPORT_VALIDATION_FAILED');
+      assert.deepEqual(
+        body.itemErrors.map((e: any) => [e.index, e.annotationId, e.reasonCode]),
+        [[1, 'ann-short', 'MISSING_RESOLUTION_COMMENT']],
+      );
+      assert.deepEqual(await app.annotationRepo.findById('ann-short'), before);
+      assert.equal(await app.annotationRepo.findById('ann-valid-before'), undefined);
+      assert.equal(await app.annotationRepo.findById('ann-valid-after'), undefined);
+      assert.equal(app.annotationRepo.getAuditLogs().length, 0);
+      assert.equal(app.publishedEvents.length, 0);
+    });
+
+    it('accepts RESOLVED when a new valid comment accompanies the stored short comment', async () => {
+      const { app, buildItem, importItems } = await setupReviewerWithShortComment();
+
+      const res = await importItems([
+        buildItem('ann-short', 'RESOLVED', [
+          { id: 'cmt-short', content: SHORT_CONTENT },
+          { id: 'cmt-new-valid', content: 'Fillet radius corrected in revision 2.' },
+        ]),
+      ]);
+
+      assert.equal(res.statusCode, 201);
+      const stored = await app.annotationRepo.findById('ann-short');
+      assert.equal(stored?.status, 'RESOLVED');
+      assert.equal(stored?.version, 2);
+      assert.deepEqual(
+        stored?.comments.map((c) => c.content),
+        [SHORT_CONTENT, 'Fillet radius corrected in revision 2.'],
+      );
+    });
+  });
+
+  describe('13. [P2] room:join reports pins deleted between listVersionIndex() and the snapshot fetch', () => {
+    for (const lookup of ['findByIds', 'findById'] as const) {
+      it(`emits annotation:deleted for a known pin deleted before ${lookup}()`, async () => {
+        const baseRepo = new InMemoryAnnotationRepository();
+        const seedPin = (id: string, modelId = 'model-gltf-01') =>
+          baseRepo.seedRecord({
+            id,
+            model_id: modelId,
+            author_id: 'user-lead-nekover2',
+            status: 'OPEN',
+            version: 2,
+            position: [0, 0, 0],
+            normal: [0, 1, 0],
+            comments: [],
+            updated_at: '2026-12-20T00:00:00.000Z',
+          });
+        for (const id of ['pin-alive', 'pin-moved', 'pin-raced', 'pin-raced-unknown']) {
+          seedPin(id);
+        }
+
+        const racingRepo: AnnotationRepositoryPort = {
+          findModelById: (m) => baseRepo.findModelById(m),
+          findById: (id) => baseRepo.findById(id),
+          ...(lookup === 'findByIds'
+            ? { findByIds: (ids: readonly string[]) => baseRepo.findByIds(ids) }
+            : {}),
+          listByModel: (m, opts) => baseRepo.listByModel(m, opts),
+          listVersionIndex: async (m) => {
+            const index = await baseRepo.listVersionIndex(m);
+            // Concurrent writers commit right after the version index was read.
+            for (const id of ['pin-raced', 'pin-raced-unknown']) {
+              await baseRepo.deleteById(id, {
+                eventId: `evt-${id}`,
+                annotationId: id,
+                actorId: 'user-lead-nekover2',
+                outcome: 'DELETED',
+                expectedVersion: 2,
+                actualVersion: 3,
+                createdAt: '2026-12-20T00:00:00.000Z',
+                expiresAt: '2026-12-27T00:00:00.000Z',
+              });
+            }
+            seedPin('pin-moved', 'model-other');
+            return index;
+          },
+          insert: (r, a) => baseRepo.insert(r, a),
+          updateIfVersion: (id, v, r, a) => baseRepo.updateIfVersion(id, v, r, a),
+          deleteById: (id, a) => baseRepo.deleteById(id, a),
+          bulkReplaceOrInsert: (m, recs, audits) => baseRepo.bulkReplaceOrInsert(m, recs, audits),
+          appendAuditLog: (a) => baseRepo.appendAuditLog(a),
+          getAuditLogs: () => baseRepo.getAuditLogs(),
+          purgeExpiredAuditLogs: (now) => baseRepo.purgeExpiredAuditLogs(now),
+        };
+
+        const app = new SpriterApiApplication();
+        const login = await app.handleRequest({
+          method: 'POST',
+          path: '/api/v1/auth/login',
+          body: { email: 'lead@spriter.local', password: 'SpriterLead#2026' },
+        });
+        app.realtimeGateway.bindServices({
+          authService: app.authService,
+          annotationService: new AnnotationService(racingRepo),
+        });
+
+        const deletedEventIds: string[] = [];
+        const ack = await app.realtimeGateway.joinModelRoom({
+          socketId: `sock-race-${lookup}`,
+          auth: { token: (login.body as any).accessToken },
+          payload: {
+            modelId: 'model-gltf-01',
+            knownVersions: {
+              'pin-alive': 1,
+              'pin-moved': 1,
+              'pin-raced': 1,
+              'pin-deleted-offline': 1,
+            },
+          },
+          onCatchUpEvent: (evt) => {
+            if (evt.type === 'annotation:deleted') deletedEventIds.push(evt.annotationId);
+          },
+        });
+
+        assert.equal(ack.ok, true);
+        assert.deepEqual(
+          ack.missedAnnotations?.map((a) => a.id),
+          ['pin-alive'],
+        );
+        // `pin-raced-unknown` was never known to this client, so it must not be reported.
+        assert.deepEqual(deletedEventIds.sort(), ['pin-deleted-offline', 'pin-moved', 'pin-raced']);
+      });
+    }
+  });
 });

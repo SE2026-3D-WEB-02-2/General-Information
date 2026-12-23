@@ -654,35 +654,33 @@ export class AnnotationService {
       }
     }
 
-    const deletedAnnotationIds: string[] = [];
+    const deletedSet = new Set<string>();
     for (const knownId of Object.keys(knownVersions)) {
       if (knownId && !serverIds.has(knownId)) {
-        deletedAnnotationIds.push(knownId);
+        deletedSet.add(knownId);
       }
     }
 
     const missedAnnotations: AnnotationDomainSnapshot[] = [];
+    // A pin can be deleted after `listVersionIndex` but before its snapshot is fetched. Report it as
+    // deleted when the client knows it, otherwise the client would keep a stale pin.
+    const collectMissed = (missedId: string, record: InternalDbAnnotationRecord | undefined) => {
+      if (record && record.model_id === modelId) {
+        missedAnnotations.push(this.toDomainSnapshot(record));
+      } else if (Object.prototype.hasOwnProperty.call(knownVersions, missedId)) {
+        deletedSet.add(missedId);
+      }
+    };
     if (missedIds.length > 0) {
       if (typeof this.repo.findByIds === 'function') {
         const fetched = await this.repo.findByIds(missedIds);
-        const byId = new Map<string, InternalDbAnnotationRecord>();
-        for (const record of fetched) {
-          if (record.model_id === modelId) {
-            byId.set(record.id, record);
-          }
-        }
+        const byId = new Map(fetched.map((record) => [record.id, record] as const));
         for (const missedId of missedIds) {
-          const record = byId.get(missedId);
-          if (record) {
-            missedAnnotations.push(this.toDomainSnapshot(record));
-          }
+          collectMissed(missedId, byId.get(missedId));
         }
       } else {
         for (const missedId of missedIds) {
-          const record = await this.repo.findById(missedId);
-          if (record && record.model_id === modelId) {
-            missedAnnotations.push(this.toDomainSnapshot(record));
-          }
+          collectMissed(missedId, await this.repo.findById(missedId));
         }
       }
     }
@@ -690,7 +688,7 @@ export class AnnotationService {
     return {
       status: 'OK',
       missedAnnotations,
-      deletedAnnotationIds,
+      deletedAnnotationIds: [...deletedSet],
     };
   }
 
@@ -875,6 +873,17 @@ export class AnnotationService {
       );
     }
 
+    // Restoring stored comments can drop the text that satisfied the first validation, so the final
+    // records must pass the shared rules again before anything in the batch is written.
+    const snapshots = records.map((r) => this.toDomainSnapshot(r));
+    const finalValidation = validateExportPayload({ ...dto.payload, annotations: snapshots });
+    if (!finalValidation.valid) {
+      return {
+        status: 'VALIDATION_FAILED',
+        itemErrors: finalValidation.itemErrors,
+      };
+    }
+
     try {
       await this.repo.bulkReplaceOrInsert(modelId, records, audits);
     } catch (error) {
@@ -893,8 +902,6 @@ export class AnnotationService {
       }
       throw error;
     }
-
-    const snapshots = records.map((r) => this.toDomainSnapshot(r));
 
     // Broadcast realtime updates ONLY AFTER bulkReplaceOrInsert commits so peers stay in sync.
     for (let i = 0; i < snapshots.length; i++) {
