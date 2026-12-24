@@ -7,7 +7,7 @@ import { ApiClientError, HttpAnnotationApi } from '../src/adapters/http-annotati
 import { ModelUploadService } from '../src/adapters/model-upload.ts';
 import { SocketRealtimeAdapter, type SocketLike } from '../src/adapters/socket-realtime-adapter.ts';
 import { AnnotationThreadPanelController } from '../src/features/annotations/AnnotationThreadController.ts';
-import { countAnnotationsByStatus, matchesAnnotationQuery, nextVisibleAnnotationId } from '../src/features/annotations/annotation-view.ts';
+import { annotationListMessage, countAnnotationsByStatus, matchesAnnotationQuery, nextVisibleAnnotationId, workspaceShortcut } from '../src/features/annotations/annotation-view.ts';
 import { FakeViewportBridge } from '../src/viewport/FakeViewportBridge.ts';
 import { ThreeViewportBridge } from '../src/viewport/ThreeViewportBridge.ts';
 import type { SurfacePick } from '../src/viewport/bridge.ts';
@@ -108,6 +108,34 @@ describe('Stream C — collaboration workflow', () => {
     assert.deepEqual(countAnnotationsByStatus(store.getAnnotations()), { OPEN: 1, IN_PROGRESS: 0, RESOLVED: 1, ARCHIVED: 1 });
   });
 
+  it('C9: resolves workspace shortcuts without intercepting text entry, composition or browser commands', () => {
+    const keyEvent = (key: string) => ({
+      key, defaultPrevented: false, isComposing: false, altKey: false, ctrlKey: false, metaKey: false,
+    });
+    const shortcuts = [
+      ['n', 'place'], ['N', 'place'], ['Escape', 'cancel'], ['ArrowDown', 'next'],
+      ['ArrowUp', 'previous'], ['j', 'next'], ['k', 'previous'],
+    ];
+    for (const [key, command] of shortcuts) {
+      assert.equal(workspaceShortcut(keyEvent(key!), false), command);
+      assert.equal(workspaceShortcut(keyEvent(key!), true), undefined);
+    }
+    for (const modifier of ['defaultPrevented', 'isComposing', 'altKey', 'ctrlKey', 'metaKey']) {
+      assert.equal(workspaceShortcut({ ...keyEvent('n'), [modifier]: true }, false), undefined);
+    }
+    assert.equal(workspaceShortcut(keyEvent('Enter'), false), undefined);
+  });
+
+  it('C9: distinguishes loading, fetch errors, an empty model and an empty filter', () => {
+    assert.equal(annotationListMessage(true, 'API unavailable', 0, 0)?.kind, 'loading');
+    const error = annotationListMessage(false, 'API unavailable', 0, 0);
+    assert.equal(error?.kind, 'error');
+    assert.match(error?.text ?? '', /API unavailable/);
+    assert.equal(annotationListMessage(false, '', 0, 0)?.text, 'Mô hình này chưa có pin.');
+    assert.match(annotationListMessage(false, '', 3, 0)?.text ?? '', /bộ lọc hoặc từ khóa/);
+    assert.equal(annotationListMessage(false, '', 3, 1), null);
+  });
+
   it('C9: arrow navigation stays inside visible pins and handles an off-filter selection', () => {
     const bridge = new FakeViewportBridge();
     const store = new AnnotationWorkspaceStore(bridge);
@@ -164,6 +192,17 @@ describe('Stream C — collaboration workflow', () => {
     assert.equal((await api.listAnnotations('model-gltf-01')).totalCount, originalCount);
     const imported = await api.importAnnotations('model-gltf-01', { mode: 'FORCE_HASH_MISMATCH', payload: mismatch });
     assert.equal(imported.importedCount, payload.annotations.length);
+  });
+
+  it('C5: HTTP adapter calls the default fetch with the global receiver', async (t) => {
+    const response = { items: [], nextCursor: null, totalCount: 0, serverTime: '2026-10-25T01:00:00.000Z' };
+    t.mock.method(globalThis, 'fetch', async function (this: unknown) {
+      assert.ok(this === globalThis, 'browser fetch requires the global receiver');
+      return Response.json(response);
+    });
+
+    const api = new HttpAnnotationApi('http://api.local');
+    assert.deepEqual(await api.listAnnotations('model-gltf-01'), response);
   });
 
   it('C5: HTTP adapter sends expectedVersion and reads 409/422 without overwriting the client state', async () => {
