@@ -429,15 +429,27 @@ describe('Stream C — collaboration workflow', () => {
     let fetches = 0;
     const api = new FakeWorkspaceApi();
     api.listAnnotations = async () => { fetches += 1; return { items: [], nextCursor: null, totalCount: 0, serverTime: '2026-10-25T01:00:00.000Z' }; };
-    const adapter = new SocketRealtimeAdapter(socket, 'model-gltf-01', store, api);
+    let realtimeError: unknown;
+    const adapter = new SocketRealtimeAdapter(
+      socket, 'model-gltf-01', store, api,
+      (error) => { realtimeError = error; },
+      () => { realtimeError = undefined; },
+    );
     adapter.start();
     await new Promise((resolve) => setImmediate(resolve));
+    const disconnected = new Error('connection interrupted');
+    handlers.get('connect_error')?.(disconnected);
+    assert.equal(realtimeError, disconnected);
+    handlers.get('connect')?.();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(realtimeError, undefined, 'successful reconnect clears the connection error');
     handlers.get('annotation:updated')?.({ type: 'annotation:updated', eventId: 'old', modelId: 'model-gltf-01', emittedAt: '', previousVersion: 0, annotation: { ...base, version: 1 } } satisfies ServerRealtimeEvent);
     assert.equal(store.getAnnotations()[0]?.version, 1);
+    const fetchesBeforeGap = fetches;
     handlers.get('annotation:updated')?.({ type: 'annotation:updated', eventId: 'new', modelId: 'model-gltf-01', emittedAt: '', previousVersion: 3, annotation: { ...base, version: 4 } } satisfies ServerRealtimeEvent);
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(store.getAnnotations()[0]?.version, 4);
-    assert.ok(fetches >= 2, 'initial sync and version-gap catch-up should both fetch');
+    assert.equal(fetches, fetchesBeforeGap + 1, 'version-gap catch-up should fetch after reconnect');
     assert.equal(store.hasMissedVersionGap(), false);
     adapter.stop();
     assert.equal(handlers.size, 0);
@@ -509,7 +521,10 @@ describe('Stream C — collaboration workflow', () => {
     const store = new AnnotationWorkspaceStore(new FakeViewportBridge());
     const api = new FakeWorkspaceApi();
     api.listAnnotations = () => pending.promise;
-    const adapter = new SocketRealtimeAdapter(socket, base.modelId, store, api);
+    let synchronized = false;
+    const adapter = new SocketRealtimeAdapter(socket, base.modelId, store, api, undefined, () => {
+      synchronized = true;
+    });
     adapter.start();
     const lateAck = await joined.promise;
     const catchUp = adapter.catchUp();
@@ -521,6 +536,7 @@ describe('Stream C — collaboration workflow', () => {
     pending.resolve({ items: [base], nextCursor: 'another-page', totalCount: 1, serverTime: base.updatedAt });
     await catchUp;
     assert.deepEqual(store.getAnnotations(), [nextSessionPin]);
+    assert.equal(synchronized, false);
   });
 
 });

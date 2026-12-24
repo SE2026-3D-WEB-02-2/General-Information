@@ -199,6 +199,7 @@ function SignedInWorkspace({
   const [operation, setOperation] = useState<WorkspaceOperation | null>(null);
   const [notice, setNotice] = useState('');
   const [workspaceError, setWorkspaceError] = useState('');
+  const [realtimeError, setRealtimeError] = useState<{ modelId: string; message: string } | null>(null);
   const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({});
   const [initialComment, setInitialComment] = useState('');
   const [placementArmed, setPlacementArmed] = useState(false);
@@ -218,6 +219,7 @@ function SignedInWorkspace({
   const statusDescriptionId = useId();
 
   const working = operation !== null;
+  const activeError = workspaceError || (realtimeError?.modelId === activeModelId ? realtimeError.message : '');
   const isSubmittingComment = operation === 'comment';
   const isUploadingModel = operation === 'upload';
 
@@ -274,7 +276,13 @@ function SignedInWorkspace({
   useEffect(() => {
     if (mode !== 'live' || !createSocket) return;
     const connection = createSocket(session.accessToken);
-    const realtime = new SocketRealtimeAdapter(connection.socket, activeModelId, store, api, (error) => setWorkspaceError(`Đồng bộ thời gian thực gặp lỗi: ${errorMessage(error)}`));
+    const realtime = new SocketRealtimeAdapter(
+      connection.socket, activeModelId, store, api,
+      (error) => setRealtimeError({
+        modelId: activeModelId, message: `Đồng bộ thời gian thực gặp lỗi: ${errorMessage(error)}`,
+      }),
+      () => setRealtimeError(null),
+    );
     const disconnect = () => {
       realtime.stop();
       connection.disconnect();
@@ -595,9 +603,9 @@ function SignedInWorkspace({
             {(Object.keys(statusLabels) as AnnotationStatus[]).map((status) => <button key={status} type="button" className="status-count" data-pin-status={status} aria-label={`${statusLabels[status]}: ${statusCounts[status]} pin`} aria-pressed={filter === status} onClick={() => setFilter(filter === status ? 'ALL' : status)}><span>{statusLabels[status]}</span><strong>{statusCounts[status]}</strong></button>)}
           </div>
         </div>
-        {workspaceError && <div className="notice notice--error">
-          <span role="alert">{workspaceError}</span>
-          <button type="button" onClick={() => setWorkspaceError('')} aria-label="Đóng thông báo lỗi">×</button>
+        {activeError && <div className="notice notice--error">
+          <span role="alert">{activeError}</span>
+          <button type="button" onClick={() => workspaceError ? setWorkspaceError('') : setRealtimeError(null)} aria-label="Đóng thông báo lỗi">×</button>
         </div>}
         {modelUrlError && <div className="notice notice--error"><span role="alert">{modelUrlError}</span></div>}
         {modelNotice && <div className="notice">

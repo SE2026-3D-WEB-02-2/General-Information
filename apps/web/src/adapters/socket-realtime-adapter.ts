@@ -25,6 +25,7 @@ export class SocketRealtimeAdapter {
   private readonly store: AnnotationWorkspaceStore;
   private readonly api: WorkspaceApiPort;
   private readonly onError?: (error: unknown) => void;
+  private readonly onSynchronized?: () => void;
 
   constructor(
     socket: SocketLike,
@@ -32,12 +33,14 @@ export class SocketRealtimeAdapter {
     store: AnnotationWorkspaceStore,
     api: WorkspaceApiPort,
     onError?: (error: unknown) => void,
+    onSynchronized?: () => void,
   ) {
     this.socket = socket;
     this.modelId = modelId;
     this.store = store;
     this.api = api;
     this.onError = onError;
+    this.onSynchronized = onSynchronized;
   }
 
   start(): void {
@@ -128,6 +131,7 @@ export class SocketRealtimeAdapter {
     } while (cursor);
     this.lastSyncIso = serverTime;
     this.store.clearMissedVersionGap();
+    if (!signal.aborted && this.socket.connected !== false) this.onSynchronized?.();
   }
 
   getLastSyncIso(): string { return this.lastSyncIso; }
