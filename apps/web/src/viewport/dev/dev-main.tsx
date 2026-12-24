@@ -62,10 +62,10 @@ store.subscribe(() => {
 
 // [B7] Dev stand-in for saving a dragged pin (PATCH { expectedVersion, position, normal } in the real app):
 // the pin moves only when the new snapshot (version + 1) arrives, as it would from the server.
-function savePinMove({ annotationId, position, normal }: PinMoveRequest) {
+function savePinMove({ annotationId, position, normal, cameraState }: PinMoveRequest) {
   const current = store.getAnnotations().find((a) => a.id === annotationId);
   if (!current) return;
-  setTimeout(() => store.upsertSnapshot({ ...current, position, normal, version: current.version + 1 }), 150);
+  setTimeout(() => store.upsertSnapshot({ ...current, position, normal, cameraState: cameraState ?? current.cameraState, version: current.version + 1 }), 150);
 }
 
 const expiredFetch: typeof fetch = async () =>

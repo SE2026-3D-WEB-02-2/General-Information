@@ -1,5 +1,5 @@
 import type { PolicyReasonCode, Vec3 } from '@spriter/shared';
-import type { ViewportPinMarker } from './bridge.ts';
+import type { CameraState, ViewportPinMarker } from './bridge.ts';
 import { type PinDragDecision, evaluatePinDrag } from './pin-drag-guard.ts';
 import { CLICK_MOVE_TOLERANCE_PX } from './surface-pick.ts';
 
@@ -15,6 +15,8 @@ export interface PinMoveRequest {
   annotationId: string;
   position: Vec3;
   normal: Vec3;
+  /** Model-local view the pin was dropped from; saved too, so selecting the pin does not fly back to a view that hides it. */
+  cameraState?: CameraState;
 }
 
 function sameVec(a: Vec3, b: Vec3): boolean {
@@ -49,6 +51,11 @@ export class PinDragSession {
 
   public get annotationId(): string {
     return this.pin.id;
+  }
+
+  /** True once the press travelled more than 5 px, i.e. it is a drag and no longer a click. */
+  public get hasStarted(): boolean {
+    return this.started;
   }
 
   /**
@@ -88,7 +95,7 @@ export class PinDragSession {
     return this.step(this.current);
   }
 
-  /** pointercancel: the drag is dropped, the preview snaps back and nothing can be proposed any more. */
+  /** pointercancel or Escape: the drag is dropped, the preview snaps back and nothing can be proposed any more. */
   public cancel(): PinDragEnd {
     this.cancelled = true;
     this.current = { position: [...this.anchor.position], normal: [...this.anchor.normal] };

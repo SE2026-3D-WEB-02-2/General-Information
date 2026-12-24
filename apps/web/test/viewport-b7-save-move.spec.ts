@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { AnnotationDomainSnapshot } from '@spriter/shared';
+import { Object3D } from 'three';
+import { cameraStateToModel, cameraStateToWorld } from '../src/viewport/surface-pick.ts';
 import { createPinMoveSaver, savePinMove, type PinMovePatchResult } from '../src/viewport/pin-move-save.ts';
 
 const snap = (over: Partial<AnnotationDomainSnapshot> = {}): AnnotationDomainSnapshot => ({
@@ -213,4 +215,76 @@ describe('[B7] Saving a dragged pin: PATCH with expectedVersion, server stays th
       assert.deepEqual(h.annotations, []);
     });
   }
+
+  it('B7-S12 (#50) four quick drags of one pin, all started before the first answer: versions chain, no conflict with myself', async () => {
+    const h = slowServer();
+    const saves: Array<Promise<string | null>> = [];
+    for (const x of [1, 2, 3, 4]) {
+      h.saver.beginDrag('a1'); // the store still holds v1
+      saves.push(h.saver.save(moveTo(x)));
+    }
+    for (let i = 0; i < 4; i++) await h.answer();
+    assert.deepEqual(await Promise.all(saves), [null, null, null, null]);
+    assert.deepEqual(h.sent, [1, 2, 3, 4]);
+    assert.deepEqual(h.annotations[0]!.position, [4, 0, 0]);
+  });
+
+  it("B7-S13 (#50) someone else's save in the middle of the chain is not overwritten by any of my queued drags", async () => {
+    const h = slowServer();
+    const saves: Array<Promise<string | null>> = [];
+    for (const x of [1, 2, 3]) {
+      h.saver.beginDrag('a1');
+      saves.push(h.saver.save(moveTo(x)));
+    }
+    await h.answer();
+    h.server.current = snap({ version: 3, position: [10, 0, 0] }); // B saves on top of my v2
+    await h.answer();
+    await h.answer();
+    const conflict = 'Pin vừa được người khác cập nhật; đã tải lại bản mới nhất.';
+    assert.deepEqual(await Promise.all(saves), [null, conflict, conflict]);
+    assert.deepEqual(h.server.current.position, [10, 0, 0]);
+    assert.deepEqual(h.annotations[0]!.position, [10, 0, 0]);
+    // The next drag starts from their version and is saved.
+    h.saver.beginDrag('a1');
+    const next = h.saver.save(moveTo(5));
+    await h.answer();
+    assert.equal(await next, null);
+    assert.deepEqual(h.annotations[0]!.position, [5, 0, 0]);
+  });
+
+  it('B7-S14 (#50) versions of an earlier session of the pin (store reset, version counts from 1 again) are not followed', async () => {
+    const h = slowServer();
+    h.saver.beginDrag('a1');
+    const first = h.saver.save(moveTo(1));
+    await h.answer();
+    await first;
+    h.server.current = snap({ version: 1 });
+    h.annotations[0] = h.server.current;
+    h.saver.beginDrag('a1');
+    const second = h.saver.save(moveTo(2));
+    await h.answer();
+    assert.equal(await second, null);
+    assert.deepEqual(h.sent, [1, 1]);
+  });
+
+  it('B7-S15 (#50) the view the pin was dropped from is saved with it, so selecting the pin later shows it', async () => {
+    const cameraState = { position: [0, 2, -6] as [number, number, number], target: [0, 0, 0] as [number, number, number] };
+    const h = harness({ ok: true, data: snap({ version: 8 }) });
+    const saver = createPinMoveSaver(h.deps);
+    saver.beginDrag('a1');
+    await saver.save({ ...move, cameraState });
+    assert.deepEqual(h.calls[0]!.payload, { expectedVersion: 7, position: [2, 0, 0], normal: [0, 1, 0], cameraState });
+  });
+
+  it('B7-S16 (#50) cameraStateToModel is the inverse of cameraStateToWorld on a moved, rotated and scaled model', () => {
+    const root = new Object3D();
+    root.position.set(5, -1, 2);
+    root.rotation.set(0.3, 1.1, -0.4);
+    root.scale.setScalar(0.5);
+    const world = { position: [3, 2, 4] as [number, number, number], target: [1, 0, -1] as [number, number, number] };
+    const local = cameraStateToModel(world, root);
+    assert.ok(Math.abs(local.position[0] - 3) > 0.1, 'really converted');
+    const back = cameraStateToWorld(local, root);
+    for (const key of ['position', 'target'] as const) back[key].forEach((v, i) => assert.ok(Math.abs(v - world[key][i]!) < 1e-9));
+  });
 });
