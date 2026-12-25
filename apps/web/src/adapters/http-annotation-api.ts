@@ -76,7 +76,7 @@ export class HttpAnnotationApi implements WorkspaceApiPort {
     if (query.limit) params.set('limit', String(query.limit));
     if (query.updatedAfter) params.set('updatedAfter', query.updatedAfter);
     const suffix = params.size ? `?${params}` : '';
-    return this.request(`/api/v1/models/${encodeURIComponent(modelId)}/annotations${suffix}`);
+    return this.request(`/api/v1/models/${encodeURIComponent(modelId)}/annotations${suffix}`, { cache: 'no-store' });
   }
 
   createAnnotation(modelId: string, body: CreateAnnotationRequestDto): Promise<AnnotationDomainSnapshot> {

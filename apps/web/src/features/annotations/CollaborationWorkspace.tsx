@@ -17,6 +17,7 @@ import { ModelUploadService } from '../../adapters/model-upload.ts';
 import { SocketRealtimeAdapter, type SocketLike } from '../../adapters/socket-realtime-adapter.ts';
 import type { ViewportBridge } from '@spriter/shared';
 import { AnnotationThreadPanelController } from './AnnotationThreadController.ts';
+import { fetchLatestAnnotation } from './latest-annotation.ts';
 import type { WorkspaceApiPort } from './workspace-ports.ts';
 import {
   annotationListMessage, annotationTitle, countAnnotationsByStatus, displayName, formatDate, initials,
@@ -413,10 +414,13 @@ function SignedInWorkspace({
 
   async function retryConflict() {
     if (!visibleConflict || !activeConflict || working) return;
-    const latest = findPin(visibleConflict);
-    if (!latest) return;
     const { controller } = activeConflict;
-    await saveStatus(controller, () => controller.retryPendingStatusOnLatestVersion(latest), true);
+    await saveStatus(controller, async () => {
+      const fresh = await fetchLatestAnnotation(api, visibleConflict, sessionSignal);
+      if (sessionSignal.aborted || !findPin(visibleConflict)) return;
+      if (fresh) store.upsertSnapshot(fresh);
+      await controller.retryPendingStatusOnLatestVersion(findPin(visibleConflict));
+    }, true);
   }
 
   async function exportJson() {

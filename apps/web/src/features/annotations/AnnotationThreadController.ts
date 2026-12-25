@@ -111,14 +111,14 @@ export class AnnotationThreadPanelController {
    * Resolves a 409 Conflict by accepting the server's latest snapshot and re-applying
    * the user's pending status change on top of the latest known version (if policy still allows it).
    */
-  public async retryPendingStatusOnLatestVersion(realtimeSnapshot?: AnnotationDomainSnapshot): Promise<void> {
+  public async retryPendingStatusOnLatestVersion(latestSnapshot?: AnnotationDomainSnapshot): Promise<void> {
     if (!this.conflictSnapshot || !this.pendingStatusAttempt) {
       throw new Error('NO_ACTIVE_CONFLICT_TO_RETRY');
     }
     const conflict = this.conflictSnapshot;
-    if (realtimeSnapshot?.id === conflict.id && realtimeSnapshot.modelId === conflict.modelId &&
-        shouldApplyIncomingSnapshot(conflict.version, realtimeSnapshot.version)) {
-      this.conflictSnapshot = realtimeSnapshot;
+    if (latestSnapshot?.id === conflict.id && latestSnapshot.modelId === conflict.modelId &&
+        shouldApplyIncomingSnapshot(conflict.version, latestSnapshot.version)) {
+      this.conflictSnapshot = latestSnapshot;
     }
     const latest = this.conflictSnapshot;
     const pending = this.pendingStatusAttempt;

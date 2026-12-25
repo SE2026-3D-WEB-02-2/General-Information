@@ -8,6 +8,7 @@ import { createModelDownloadFetch } from '../src/adapters/model-download.ts';
 import { ModelUploadService } from '../src/adapters/model-upload.ts';
 import { SocketRealtimeAdapter, type SocketLike } from '../src/adapters/socket-realtime-adapter.ts';
 import { AnnotationThreadPanelController } from '../src/features/annotations/AnnotationThreadController.ts';
+import { fetchLatestAnnotation } from '../src/features/annotations/latest-annotation.ts';
 import { annotationListMessage, countAnnotationsByStatus, matchesAnnotationQuery, nextVisibleAnnotationId, workspaceShortcut } from '../src/features/annotations/annotation-view.ts';
 import { FakeViewportBridge } from '../src/viewport/FakeViewportBridge.ts';
 import { ThreeViewportBridge } from '../src/viewport/ThreeViewportBridge.ts';
@@ -237,6 +238,43 @@ describe('Stream C — collaboration workflow', () => {
     assert.equal((await api.listAnnotations('model-gltf-01')).totalCount, originalCount);
     const imported = await api.importAnnotations('model-gltf-01', { mode: 'FORCE_HASH_MISMATCH', payload: mismatch });
     assert.equal(imported.importedCount, payload.annotations.length);
+  });
+
+  it('C8: refreshes a conflict from the API before retry if its realtime update is delayed', async () => {
+    const conflict = { ...base, version: 5 };
+    const latest = { ...conflict, version: 6 };
+    const expectedVersions: number[] = [];
+    const controller = new AnnotationThreadPanelController(base, {
+      async patchAnnotation(_id, { expectedVersion }) {
+        expectedVersions.push(expectedVersion);
+        if (expectedVersion !== latest.version) {
+          return { ok: false, statusCode: 409, errorCode: 'CONCURRENCY_CONFLICT', serverSnapshot: conflict };
+        }
+        return { ok: true, data: { ...latest, version: 7, status: 'RESOLVED' } };
+      },
+    }, { onAnnotationUpdated: () => {} });
+    await assert.rejects(controller.updateStatus('RESOLVED'), /CONCURRENCY_CONFLICT:v5/);
+
+    const cursors: Array<string | undefined> = [];
+    const api = new HttpAnnotationApi('http://api.local', async (url, init) => {
+      const request = new URL(String(url));
+      assert.equal(request.pathname, `/api/v1/models/${base.modelId}/annotations`);
+      assert.equal(request.searchParams.get('updatedAfter'), conflict.updatedAt);
+      assert.equal(init?.cache, 'no-store');
+      const cursor = request.searchParams.get('cursor');
+      cursors.push(cursor ?? undefined);
+      return Response.json(cursor
+        ? { items: [latest], nextCursor: null }
+        : { items: [{ ...base, id: 'another-pin' }], nextCursor: 'another-pin' });
+    });
+    const fresh = await fetchLatestAnnotation(api, conflict, new AbortController().signal);
+    await controller.retryPendingStatusOnLatestVersion(fresh);
+
+    assert.deepEqual(cursors, [undefined, 'another-pin']);
+    assert.deepEqual(expectedVersions, [4, 6]);
+    assert.equal(controller.getSnapshot().version, 7);
+    assert.equal(controller.getSnapshot().status, 'RESOLVED');
+    assert.equal(controller.getConflictState(), null);
   });
 
   it('C5: HTTP adapter calls the default fetch with the global receiver', async (t) => {
