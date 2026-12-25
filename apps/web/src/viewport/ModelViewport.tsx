@@ -266,7 +266,9 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
   const [capacity, setCapacity] = useState(512);
   const material = useMemo(() => createPinMaterial(), []);
   const geometry = useMemo(() => {
-    const sphere = new SphereGeometry(1, 16, 12);
+    // Markers occupy only a few pixels at the model's review distance. Use fewer
+    // segments to reduce vertex and triangle processing for hundreds of instances.
+    const sphere = new SphereGeometry(1, 8, 6);
     sphere.setAttribute(PIN_OPACITY_ATTRIBUTE, new InstancedBufferAttribute(new Float32Array(capacity).fill(1), 1).setUsage(DynamicDrawUsage));
     return sphere;
   }, [capacity]);
