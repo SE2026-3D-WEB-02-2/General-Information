@@ -1,35 +1,23 @@
-import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   type AuthSessionResponseDto,
   type LoginRequestDto,
   type RegisterRequestDto,
   type UserSummary,
 } from '@spriter/shared';
-import { InMemoryUserRepository } from '../adapters/in-memory-user.repository.ts';
+import {
+  DUMMY_SCRYPT_HASH,
+  MAX_PASSWORD_LENGTH,
+  hashPasswordScrypt,
+  hashPasswordScryptSync,
+  verifyPasswordScrypt,
+} from './password.ts';
 import { type InternalDbUserRecord, type UserRepositoryPort } from './ports.ts';
 
+export { MAX_PASSWORD_LENGTH, hashPasswordScrypt, hashPasswordScryptSync, verifyPasswordScrypt };
+
 export const ACCESS_TOKEN_TTL_SECONDS = 86_400; // 24 hours
-
-export function hashPasswordScrypt(password: string, saltHex?: string): string {
-  const salt = saltHex ?? randomBytes(16).toString('hex');
-  const derivedKey = scryptSync(password, salt, 64).toString('hex');
-  return `scrypt$${salt}$${derivedKey}`;
-}
-
-export function verifyPasswordScrypt(password: string, storedHash: string): boolean {
-  const parts = storedHash.split('$');
-  if (parts.length !== 3 || parts[0] !== 'scrypt') {
-    return false;
-  }
-  const [, salt, expectedHex] = parts;
-  if (!salt || !expectedHex) {
-    return false;
-  }
-  const candidateHex = scryptSync(password, salt, 64).toString('hex');
-  const a = Buffer.from(candidateHex, 'hex');
-  const b = Buffer.from(expectedHex, 'hex');
-  return a.length === b.length && timingSafeEqual(a, b);
-}
+const DEFAULT_DEV_JWT_SECRET = 'spriter-dev-hmac-secret-2026';
 
 export type RegisterOutcome =
   | { status: 'OK'; session: AuthSessionResponseDto }
@@ -40,18 +28,50 @@ export type LoginOutcome =
   | { status: 'OK'; session: AuthSessionResponseDto }
   | { status: 'UNAUTHORIZED'; message: string };
 
+/**
+ * Pure duck-typed check for duplicate-email uniqueness errors from persistence adapters
+ * (e.g. `DuplicateUserEmailError` with `code: 'EMAIL_ALREADY_EXISTS'` / `pgCode: '23505'`,
+ * or raw PostgreSQL `23505` unique_violation on an email constraint) without importing
+ * adapter modules (`R3: domain-is-pure`).
+ */
+function isDuplicateEmailPersistenceError(err: unknown): boolean {
+  if (typeof err !== 'object' || err === null) {
+    return false;
+  }
+  const candidate = err as { code?: unknown; pgCode?: unknown; constraint?: unknown };
+  if (candidate.code === 'EMAIL_ALREADY_EXISTS' || candidate.pgCode === '23505') {
+    return true;
+  }
+  if (candidate.code === '23505') {
+    const constraint =
+      typeof candidate.constraint === 'string' ? candidate.constraint.toLowerCase() : '';
+    return constraint.length === 0 || constraint.includes('email');
+  }
+  return false;
+}
+
 export class AuthService {
   private readonly userRepo: UserRepositoryPort;
   private readonly jwtSecret: string;
   private readonly nowFn: () => Date;
 
   constructor(
-    userRepo?: UserRepositoryPort,
-    jwtSecret = process.env.JWT_SECRET ?? 'spriter-dev-hmac-secret-2026',
+    userRepo: UserRepositoryPort,
+    jwtSecret?: string,
     nowFn: () => Date = () => new Date(),
   ) {
-    this.userRepo = userRepo ?? new InMemoryUserRepository();
-    this.jwtSecret = jwtSecret;
+    const resolvedSecret = jwtSecret ?? process.env.JWT_SECRET;
+    if (!resolvedSecret || resolvedSecret.trim().length === 0) {
+      if (process.env.NODE_ENV === 'production') {
+        throw new Error(
+          'FATAL: JWT_SECRET environment variable must be configured when NODE_ENV=production.',
+        );
+      }
+      this.jwtSecret = DEFAULT_DEV_JWT_SECRET;
+    } else {
+      this.jwtSecret = resolvedSecret;
+    }
+    this.userRepo = userRepo;
     this.nowFn = nowFn;
   }
 
@@ -88,11 +108,18 @@ export class AuthService {
   }
 
   public verifyAccessToken(token: string): UserSummary | null {
+    if (typeof token !== 'string') {
+      return null;
+    }
     const segments = token.split('.');
     if (segments.length !== 3) {
       return null;
     }
     const [headerB64, payloadB64, signatureB64] = segments as [string, string, string];
+    if (!headerB64 || !payloadB64 || !signatureB64) {
+      return null;
+    }
+
     const expectedSig = createHmac('sha256', this.jwtSecret)
       .update(`${headerB64}.${payloadB64}`)
       .digest('base64url');
@@ -104,17 +131,49 @@ export class AuthService {
     }
 
     try {
-      const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
-        sub: string;
-        email: string;
-        name: string;
-        role: 'REVIEWER' | 'PROJECT_LEAD';
-        exp: number;
-      };
-      const nowSec = Math.floor(this.nowFn().getTime() / 1000);
-      if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
+      const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as Record<
+        string,
+        unknown
+      >;
+      if (!header || typeof header !== 'object' || Array.isArray(header)) {
         return null;
       }
+      if (header.alg !== 'HS256') {
+        return null;
+      }
+      if (header.typ !== undefined && header.typ !== 'JWT') {
+        return null;
+      }
+
+      const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as Record<
+        string,
+        unknown
+      >;
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return null;
+      }
+
+      if (
+        typeof payload.sub !== 'string' ||
+        payload.sub.length === 0 ||
+        typeof payload.email !== 'string' ||
+        payload.email.length === 0 ||
+        typeof payload.name !== 'string' ||
+        (payload.role !== 'REVIEWER' && payload.role !== 'PROJECT_LEAD') ||
+        typeof payload.exp !== 'number' ||
+        !Number.isFinite(payload.exp)
+      ) {
+        return null;
+      }
+
+      const nowSec = Math.floor(this.nowFn().getTime() / 1000);
+      if (payload.nbf !== undefined && (typeof payload.nbf !== 'number' || payload.nbf > nowSec)) {
+        return null;
+      }
+      if (payload.exp <= nowSec) {
+        return null;
+      }
+
       return {
         id: payload.sub,
         email: payload.email,
@@ -127,16 +186,24 @@ export class AuthService {
   }
 
   public async register(dto: RegisterRequestDto): Promise<RegisterOutcome> {
-    const email = dto.email?.trim().toLowerCase();
-    const name = dto.name?.trim();
+    const email = typeof dto?.email === 'string' ? dto.email.trim().toLowerCase() : '';
+    const name = typeof dto?.name === 'string' ? dto.name.trim() : '';
+    const password = typeof dto?.password === 'string' ? dto.password : '';
+
     if (!email || !email.includes('@')) {
       return { status: 'INVALID_INPUT', message: 'A valid email address is required.' };
     }
     if (!name || name.length < 2) {
       return { status: 'INVALID_INPUT', message: 'Display name must be at least 2 characters.' };
     }
-    if (!dto.password || dto.password.length < 8) {
+    if (password.length < 8) {
       return { status: 'INVALID_INPUT', message: 'Password must be at least 8 characters long.' };
+    }
+    if (password.length > MAX_PASSWORD_LENGTH) {
+      return {
+        status: 'INVALID_INPUT',
+        message: `Password must not exceed ${MAX_PASSWORD_LENGTH} characters.`,
+      };
     }
 
     const existing = await this.userRepo.findByEmail(email);
@@ -146,17 +213,24 @@ export class AuthService {
 
     const nowIso = this.nowFn().toISOString();
     const record: InternalDbUserRecord = {
-      id: `usr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      id: randomUUID(),
       email,
       name,
       avatar_url: dto.avatarUrl,
       // Security (#33): self-registration must never trust a client-supplied role.
       role: 'REVIEWER',
-      password_hash: hashPasswordScrypt(dto.password),
+      password_hash: await hashPasswordScrypt(password),
       created_at: nowIso,
     };
 
-    await this.userRepo.insert(record);
+    try {
+      await this.userRepo.insert(record);
+    } catch (err) {
+      if (isDuplicateEmailPersistenceError(err)) {
+        return { status: 'EMAIL_EXISTS', message: `Email "${email}" is already registered.` };
+      }
+      throw err;
+    }
     const user = this.toUserSummary(record);
     return {
       status: 'OK',
@@ -169,13 +243,21 @@ export class AuthService {
   }
 
   public async login(dto: LoginRequestDto): Promise<LoginOutcome> {
-    const email = dto.email?.trim().toLowerCase();
-    if (!email || !dto.password) {
+    const email = typeof dto?.email === 'string' ? dto.email.trim().toLowerCase() : '';
+    const password = typeof dto?.password === 'string' ? dto.password : '';
+    if (!email || password.length === 0 || password.length > MAX_PASSWORD_LENGTH) {
       return { status: 'UNAUTHORIZED', message: 'Invalid email or password.' };
     }
 
     const record = await this.userRepo.findByEmail(email);
-    if (!record || !verifyPasswordScrypt(dto.password, record.password_hash)) {
+    if (!record) {
+      // Constant-work dummy scrypt verification mitigates email enumeration timing oracles.
+      await verifyPasswordScrypt(password, DUMMY_SCRYPT_HASH);
+      return { status: 'UNAUTHORIZED', message: 'Invalid email or password.' };
+    }
+
+    const validPassword = await verifyPasswordScrypt(password, record.password_hash);
+    if (!validPassword) {
       return { status: 'UNAUTHORIZED', message: 'Invalid email or password.' };
     }
 
@@ -196,6 +278,9 @@ export class AuthService {
       return null;
     }
     const dbUser = await this.userRepo.findById(claims.id);
-    return dbUser ? this.toUserSummary(dbUser) : claims;
+    if (!dbUser) {
+      return null;
+    }
+    return this.toUserSummary(dbUser);
   }
 }

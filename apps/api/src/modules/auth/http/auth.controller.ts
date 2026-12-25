@@ -8,8 +8,8 @@ import { AuthService } from '../domain/auth.service.ts';
 export class AuthController {
   private readonly authService: AuthService;
 
-  constructor(authService?: AuthService) {
-    this.authService = authService ?? new AuthService();
+  constructor(authService: AuthService) {
+    this.authService = authService;
   }
 
   public getService(): AuthService {

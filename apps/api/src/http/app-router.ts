@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import { MAX_API_JSON_BODY_BYTES, type ServerRealtimeEvent } from '@spriter/shared';
 import { InMemoryAnnotationRepository } from '../modules/annotations/adapters/in-memory.repository.ts';
 import { OperationalLogPurgeWorker } from '../modules/annotations/adapters/log-purge.worker.ts';
@@ -6,7 +7,11 @@ import {
   SocketRealtimeGateway,
 } from '../modules/annotations/adapters/socket-realtime.gateway.ts';
 import { AnnotationService } from '../modules/annotations/domain/annotation.service.ts';
-import { type ClockPort, type RealtimePublisherPort } from '../modules/annotations/domain/ports.ts';
+import {
+  type AnnotationRepositoryPort,
+  type ClockPort,
+  type RealtimePublisherPort,
+} from '../modules/annotations/domain/ports.ts';
 import { AnnotationController } from '../modules/annotations/http/annotation.controller.ts';
 import { InMemoryUserRepository } from '../modules/auth/adapters/in-memory-user.repository.ts';
 import { AuthService } from '../modules/auth/domain/auth.service.ts';
@@ -17,6 +22,10 @@ import {
   S3CompatiblePresignerAdapter,
 } from '../modules/models/adapters/s3-presigned-storage.adapter.ts';
 import { ModelService } from '../modules/models/domain/model.service.ts';
+import {
+  type ModelRepositoryPort,
+  type ObjectStoragePresignerPort,
+} from '../modules/models/domain/ports.ts';
 import { ModelController } from '../modules/models/http/model.controller.ts';
 
 export interface HttpRequestEnvelope {
@@ -25,6 +34,7 @@ export interface HttpRequestEnvelope {
   query?: Record<string, string | undefined>;
   headers?: {
     authorization?: string;
+    internalToken?: string;
     contentType?: string;
     contentLength?: number;
   };
@@ -36,13 +46,38 @@ export interface HttpResponseEnvelope {
   body: unknown;
 }
 
+function timingSafeTokenEquals(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export interface SpriterApiApplicationOptions<
+  TAnnotationRepo extends AnnotationRepositoryPort = InMemoryAnnotationRepository,
+> {
+  clock?: ClockPort;
+  realtime?: RealtimePublisherPort;
+  annotationRepo?: TAnnotationRepo;
+  userRepo?: UserRepositoryPort;
+  modelRepo?: ModelRepositoryPort;
+  storage?: ObjectStoragePresignerPort;
+  storagePresigner?: ObjectStoragePresignerPort;
+  internalAdminToken?: string;
+  recordPublishedHistory?: boolean;
+  maxHistorySize?: number;
+  onClose?: () => Promise<void>;
+}
+
 /**
  * Unified Hexagonal Backend Application wiring Auth ([A3]), Models ([A5]), and Annotations ([A1, A2, A4, A6]).
  * Can be invoked directly in fast unit/integration tests OR mounted onto Node's HTTP server.
  */
-export class SpriterApiApplication {
-  public readonly annotationRepo: InMemoryAnnotationRepository;
+export class SpriterApiApplication<
+  TAnnotationRepo extends AnnotationRepositoryPort = InMemoryAnnotationRepository,
+> {
+  public readonly annotationRepo: TAnnotationRepo;
   public readonly userRepo: UserRepositoryPort;
+  public readonly modelRepo: ModelRepositoryPort;
   public readonly realtimeGateway: SocketRealtimeGateway;
   public readonly purgeWorker: OperationalLogPurgeWorker;
   public readonly authService: AuthService;
@@ -53,30 +88,41 @@ export class SpriterApiApplication {
   public readonly modelController: ModelController;
   public readonly annotationController: AnnotationController;
   public readonly publishedEvents: ServerRealtimeEvent[] = [];
+  private readonly internalAdminToken?: string;
+  private readonly onClose?: () => Promise<void>;
+  private closed = false;
 
-  constructor(options?: {
-    clock?: ClockPort;
-    realtime?: RealtimePublisherPort;
-    userRepo?: UserRepositoryPort;
-    recordPublishedHistory?: boolean;
-    maxHistorySize?: number;
-  }) {
+  constructor(options?: SpriterApiApplicationOptions<TAnnotationRepo>) {
     const nowFn = options?.clock ? () => options.clock!.now() : () => new Date();
     const recordHistory = options?.recordPublishedHistory ?? true;
     const maxHistory = recordHistory
       ? Math.max(0, Math.floor(options?.maxHistorySize ?? DEFAULT_MAX_PUBLISHED_HISTORY))
       : 0;
+    const configuredInternalToken = options?.internalAdminToken ?? process.env.INTERNAL_ADMIN_TOKEN;
+    this.internalAdminToken =
+      configuredInternalToken && configuredInternalToken.trim().length > 0
+        ? configuredInternalToken.trim()
+        : undefined;
+    this.onClose = options?.onClose;
 
-    this.annotationRepo = new InMemoryAnnotationRepository();
+    const defaultInMemoryAnnotationRepo = options?.annotationRepo
+      ? undefined
+      : new InMemoryAnnotationRepository();
+    this.annotationRepo = (options?.annotationRepo ??
+      defaultInMemoryAnnotationRepo!) as TAnnotationRepo;
     this.userRepo = options?.userRepo ?? new InMemoryUserRepository();
     this.realtimeGateway = new SocketRealtimeGateway({
       recordHistory,
       maxHistorySize: maxHistory,
     });
 
-    const modelRepo = new InMemoryModelRepository((readyModel) => {
-      this.annotationRepo.seedModel(readyModel);
-    });
+    this.modelRepo =
+      options?.modelRepo ??
+      new InMemoryModelRepository((readyModel) => {
+        if (this.annotationRepo instanceof InMemoryAnnotationRepository) {
+          this.annotationRepo.seedModel(readyModel);
+        }
+      });
 
     const realtime: RealtimePublisherPort = options?.realtime ?? {
       publishToModelRoom: (modelId, event) => {
@@ -91,7 +137,11 @@ export class SpriterApiApplication {
     };
 
     this.authService = new AuthService(this.userRepo, undefined, nowFn);
-    this.modelService = new ModelService(modelRepo, new S3CompatiblePresignerAdapter(), nowFn);
+    this.modelService = new ModelService(
+      this.modelRepo,
+      options?.storagePresigner ?? options?.storage ?? new S3CompatiblePresignerAdapter(),
+      nowFn,
+    );
     this.annotationService = new AnnotationService(
       this.annotationRepo,
       { now: nowFn },
@@ -109,6 +159,24 @@ export class SpriterApiApplication {
     this.annotationController = new AnnotationController(this.annotationService);
   }
 
+  public async close(): Promise<void> {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    this.purgeWorker.stop();
+    if (this.onClose) {
+      await this.onClose();
+    }
+  }
+
+  private hasValidInternalAdminToken(providedToken?: string): boolean {
+    if (!this.internalAdminToken || !providedToken || providedToken.trim().length === 0) {
+      return false;
+    }
+    return timingSafeTokenEquals(providedToken.trim(), this.internalAdminToken);
+  }
+
   public async handleRequest(req: HttpRequestEnvelope): Promise<HttpResponseEnvelope> {
     // 1. Global 1MB API Body & Binary Upload Guard ([A5])
     const bodyGuard = this.modelController.checkDirectUploadGuard({
@@ -121,19 +189,9 @@ export class SpriterApiApplication {
 
     const cleanPath = req.path.split('?')[0]!;
 
-    // 2. Public Health, Telemetry ([A10]) & Auth Endpoints
+    // 2. Public Health & Auth Endpoints
     if (req.method === 'GET' && cleanPath === '/health') {
       return { statusCode: 200, body: { status: 'ok' } };
-    }
-    if (req.method === 'GET' && (cleanPath === '/metrics' || cleanPath === '/api/v1/metrics')) {
-      return {
-        statusCode: 200,
-        body: this.annotationService.getOperationalTelemetry(),
-      };
-    }
-    if (req.method === 'POST' && cleanPath === '/api/v1/internal/audit-logs/purge') {
-      const summary = await this.purgeWorker.runOnce();
-      return { statusCode: 200, body: summary };
     }
     if (req.method === 'POST' && cleanPath === '/api/v1/auth/register') {
       return this.authController.register({ body: (req.body ?? {}) as any });
@@ -145,12 +203,50 @@ export class SpriterApiApplication {
       return this.authController.me({ authorizationHeader: req.headers?.authorization });
     }
 
+    // 2b. Optional machine-to-machine internal admin token for operational endpoints ONLY
+    const isMetricsRoute =
+      req.method === 'GET' && (cleanPath === '/metrics' || cleanPath === '/api/v1/metrics');
+    const isPurgeRoute =
+      req.method === 'POST' && cleanPath === '/api/v1/internal/audit-logs/purge';
+
+    if ((isMetricsRoute || isPurgeRoute) && this.hasValidInternalAdminToken(req.headers?.internalToken)) {
+      if (isMetricsRoute) {
+        return {
+          statusCode: 200,
+          body: await this.annotationService.getOperationalTelemetryAsync(),
+        };
+      }
+      const summary = await this.purgeWorker.runOnce();
+      return { statusCode: 200, body: summary };
+    }
+
     // 3. Protected Routes require valid Bearer JWT ([A3])
     const auth = await this.authController.authenticateBearer(req.headers?.authorization);
     if (!auth.authenticated) {
       return auth.errorResponse;
     }
     const actor = auth.user;
+
+    // 3b. Protected Operational Telemetry ([A10]) & Audit Log Purge ([A9]) — PROJECT_LEAD only
+    if (isMetricsRoute || isPurgeRoute) {
+      if (actor.role !== 'PROJECT_LEAD') {
+        return {
+          statusCode: 403,
+          body: {
+            errorCode: 'FORBIDDEN_OPERATION',
+            message: 'Only PROJECT_LEAD may access operational telemetry or audit purge endpoints.',
+          },
+        };
+      }
+      if (isMetricsRoute) {
+        return {
+          statusCode: 200,
+          body: await this.annotationService.getOperationalTelemetryAsync(),
+        };
+      }
+      const summary = await this.purgeWorker.runOnce();
+      return { statusCode: 200, body: summary };
+    }
 
     // 4. Models & Presigned Upload Routes ([A5])
     if (req.method === 'POST' && cleanPath === '/api/v1/models/upload-url') {
@@ -165,6 +261,8 @@ export class SpriterApiApplication {
     if (req.method === 'POST' && confirmMatch) {
       return this.modelController.confirmUpload({
         params: { id: confirmMatch[1]! },
+        actorId: actor.id,
+        actorRole: actor.role,
         body: (req.body ?? {}) as any,
       });
     }
@@ -183,6 +281,8 @@ export class SpriterApiApplication {
       return this.annotationController.importAnnotations({
         params: { modelId: importMatch[1]! },
         actorId: actor.id,
+        actorRole: actor.role,
+        actorName: actor.name,
         body: (req.body ?? {}) as any,
       });
     }
@@ -206,6 +306,7 @@ export class SpriterApiApplication {
         return this.annotationController.createAnnotation({
           params: { modelId },
           actorId: actor.id,
+          actorName: actor.name,
           body: (req.body ?? {}) as any,
         });
       }
@@ -222,6 +323,7 @@ export class SpriterApiApplication {
       return this.annotationController.addComment({
         params: { id: commentMatch[1]! },
         actorId: actor.id,
+        actorName: actor.name,
         body: (req.body ?? {}) as any,
       });
     }

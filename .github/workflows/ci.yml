@@ -38,14 +38,17 @@ jobs:
       - name: Run @spriter/web ViewportBridge, Store & Conflict UI Tests
         run: npm run test:web
 
-      - name: Run Full-Stack E2E Smoke Harness (9 Scenarios over Real HTTP)
+      - name: Run Full-Stack E2E Smoke Harness (10 Scenarios over Real HTTP)
         run: npm run test:e2e
 
-      - name: Security Audit (production dependencies, fail on critical)
-        run: npm audit --omit=dev --audit-level=critical
+      - name: Build Web Client (Vite)
+        run: npm run build:web
+
+      - name: Security Audit (production dependencies, fail on high/critical)
+        run: npm audit --omit=dev --audit-level=high
 
   postgres-schema-verification:
-    name: PostgreSQL 16 Schema & Migration Check
+    name: PostgreSQL 16 Schema, Migrations & Live OCC Integration Suite
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -65,8 +68,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Apply 0000_init.sql migration on PostgreSQL 16
+      - name: Setup Node.js 24+
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install workspace dependencies (lockfile-locked)
+        run: npm ci
+
+      - name: Apply PostgreSQL migrations (0000_init.sql & 0001_audit_deleted_outcome.sql) on PostgreSQL 16
         env:
           PGPASSWORD: spriter_dev_password
         run: |
           psql -h localhost -U spriter -d spriter_test -v ON_ERROR_STOP=1 -f apps/api/src/db/migrations/0000_init.sql
+          psql -h localhost -U spriter -d spriter_test -v ON_ERROR_STOP=1 -f apps/api/src/db/migrations/0001_audit_deleted_outcome.sql
+
+      - name: Run Live PostgreSQL 16 Repository & Concurrent OCC Integration Suite
+        env:
+          DATABASE_URL: postgres://spriter:spriter_dev_password@localhost:5432/spriter_test
+        run: node --test apps/api/test/postgres-repositories.spec.ts

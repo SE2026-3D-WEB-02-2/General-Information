@@ -11,7 +11,7 @@ services:
       - '5432:5432'
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ../apps/api/src/db/migrations/0000_init.sql:/docker-entrypoint-initdb.d/0000_init.sql:ro
+      - ../apps/api/src/db/migrations:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ['CMD-SHELL', 'pg_isready -U spriter -d spriter_dev']
       interval: 5s
@@ -38,11 +38,17 @@ services:
     image: minio/mc:latest
     depends_on:
       - minio
+    volumes:
+      - ./seed:/seed:ro
     entrypoint: >
       /bin/sh -c "
-      sleep 3;
-      mc alias set local http://minio:9000 spriter_minio spriter_minio_password;
+      until mc alias set local http://minio:9000 spriter_minio spriter_minio_password; do
+        echo 'Waiting for MinIO...';
+        sleep 1;
+      done;
       mc mb --ignore-existing local/models;
+      mc cp /seed/turbine_housing_v1.glb local/models/models/model-gltf-01/turbine_housing_v1.glb;
+      mc cp /seed/turbine_housing_v1.glb local/models/models/00000000-0000-4000-8000-000000000101/turbine_housing_v1.glb;
       exit 0;
       "
 

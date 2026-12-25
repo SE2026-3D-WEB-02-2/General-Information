@@ -8,6 +8,7 @@ import type {
 export interface LiveViewportRenderContext {
   modelUrl: string;
   modelId: string;
+  urlRefreshCount: number;
   onRequestNewUrl: () => Promise<string | null>;
   onNotice: (message: string) => void;
 }
@@ -54,6 +55,7 @@ export function LiveWorkspaceShell({
   const viewport = renderViewport({
     modelUrl: state.modelUrl,
     modelId: state.activeModelId,
+    urlRefreshCount: state.urlRefreshCount,
     onRequestNewUrl: controller.requestNewUrl,
     onNotice: controller.reportViewportNotice,
   });
