@@ -9,7 +9,7 @@ Tài liệu thực chiến dành cho nhóm 3 thành viên (Stream A, B, C) khi t
 ### 1.1. Online Demo (GitHub Pages)
 - Mở trực tiếp bản tĩnh đã triển khai tại:
   **`https://se2026-3d-web-02-2.github.io/General-Information/`**
-- Phù hợp để trình bày nhanh giao diện 2D Collaboration UI, lọc trạng thái, tìm kiếm, xem thread bình luận, và luồng Export/Import mà không cần cài môi trường.
+- Phù hợp để trình bày nhanh viewport 3D (đặt pin, kéo pin, camera bay tới pin), giao diện 2D Collaboration UI, lọc trạng thái, tìm kiếm, xem thread bình luận, và luồng Export/Import mà không cần cài môi trường.
 
 ### 1.2. Local Demo Mode
 ```bash
@@ -17,8 +17,8 @@ npm ci
 npm run dev:web
 ```
 - Mở trình duyệt tại `http://localhost:5173/`.
-- Mặc định `apps/web` chạy ở chế độ `demo` (`FakeViewportBridge` + `FakeWorkspaceApi`).
-- Để tạo pin thử nghiệm trên giao diện Demo: bấm **Thêm annotation** $\rightarrow$ bấm **Mô phỏng chọn bề mặt** $\rightarrow$ nhập bình luận khởi tạo ($\ge 10$ ký tự) và lưu.
+- Mặc định `apps/web` chạy ở chế độ `demo` (viewport 3D thật với `ThreeViewportBridge`, dữ liệu mẫu từ `FakeWorkspaceApi`).
+- Để tạo pin thử nghiệm trên giao diện Demo: bấm **Thêm annotation** $\rightarrow$ click lên bề mặt model 3D $\rightarrow$ nhập bình luận khởi tạo ($\ge 10$ ký tự) và lưu.
 
 ---
 
@@ -111,9 +111,9 @@ docker compose -f infra/docker-compose.yml up -d
 
 Nhóm cần nắm rõ 2 điểm hiện trạng sau để chủ động khi chạy demo trực tiếp:
 
-1. **Kết nối 3D Canvas thật vào `apps/web/src/main.tsx` (chờ PR P4 của Stream B):**
-   - Hiện tại `apps/web/src/main.tsx` vẫn đang khởi tạo `FakeViewportBridge` để phục vụ giao diện 2D Collaboration UI và nút mô phỏng chọn bề mặt.
-   - Logic 3D thật của Stream B (`ThreeViewportBridge`, framing, raycast Model-Local Space, `focusCamera`, `diffPins`, và `evaluatePinDrag`) đã được cài đặt đầy đủ trong `apps/web/src/viewport/` và được kiểm chứng trực tiếp trong `npm run test:e2e` cũng như bộ test `apps/web/test/viewport-*.spec.ts`; chỉ còn bước đấu nối component Canvas Three.js/R3F vào `main.tsx` ở PR P4.
+1. **Model 3D ở chế độ Live (issue `#53`):**
+   - 3D Canvas thật đã được nối vào `apps/web/src/main.tsx` từ PR `#46`: trang chính dùng `ThreeViewportBridge` và `ModelViewport` (framing, raycast Model-Local Space, `focusCamera`, kéo pin có `expectedVersion`) ở cả chế độ demo và live.
+   - Trước khi PR `#63` được merge, `main.tsx` lấy model từ `VITE_MODEL_URL`, nếu không đặt thì dùng model demo đi kèm. PR `#63` (issue `#53`) bổ sung việc lấy `downloadUrl` từ `GET /api/v1/models/:id`, đổi model sau khi upload và làm mới URL hết hạn.
 2. **Backend HTTP + Socket.io server & cấu hình MinIO / CORS local:**
    - `apps/api/src/server.ts` hiện đã gắn trực tiếp **`socket.io` server** lên cùng cổng HTTP (`4000`) với xác thực JWT handshake và xử lý `room:join` + catch-up `missedAnnotations`, đồng thời mặc định dùng kho in-memory để `npm run dev:api` khởi chạy tức thì (adapter `PostgresAnnotationRepository` đã sẵn sàng cho kết nối PostgreSQL 16).
    - `S3CompatiblePresignerAdapter` ký URL theo chuẩn **AWS SigV4** (ràng buộc `content-length` + `host`) và khớp sẵn mặc định với `infra/docker-compose.yml` (`http://localhost:9000`, bucket `models`, `spriter_minio` / `spriter_minio_password`).
