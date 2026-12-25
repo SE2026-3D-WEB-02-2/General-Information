@@ -1,4 +1,4 @@
-import { hashPasswordScrypt } from '../domain/auth.service.ts';
+import { hashPasswordScryptSync } from '../domain/password.ts';
 import { type InternalDbUserRecord, type UserRepositoryPort } from '../domain/ports.ts';
 
 const DEFAULT_TEAM_USERS: InternalDbUserRecord[] = [
@@ -7,7 +7,7 @@ const DEFAULT_TEAM_USERS: InternalDbUserRecord[] = [
     email: 'lead@spriter.local',
     name: 'Nekover2 (Tech Lead)',
     role: 'PROJECT_LEAD',
-    password_hash: hashPasswordScrypt('SpriterLead#2026', '0102030405060708090a0b0c0d0e0f10'),
+    password_hash: hashPasswordScryptSync('SpriterLead#2026', '0102030405060708090a0b0c0d0e0f10'),
     created_at: '2026-10-25T00:00:00.000Z',
   },
   {
@@ -15,7 +15,7 @@ const DEFAULT_TEAM_USERS: InternalDbUserRecord[] = [
     email: 'huy@spriter.local',
     name: 'Hoàng Đức Huy (3D Viewport)',
     role: 'REVIEWER',
-    password_hash: hashPasswordScrypt('Spriter3D#2026', '1112131415161718191a1b1c1d1e1f20'),
+    password_hash: hashPasswordScryptSync('Spriter3D#2026', '1112131415161718191a1b1c1d1e1f20'),
     created_at: '2026-10-25T00:00:00.000Z',
   },
   {
@@ -23,7 +23,7 @@ const DEFAULT_TEAM_USERS: InternalDbUserRecord[] = [
     email: 'hieu@spriter.local',
     name: 'Hồ Trọng Hiếu (Collab UI)',
     role: 'REVIEWER',
-    password_hash: hashPasswordScrypt('SpriterUI#2026', '2122232425262728292a2b2c2d2e2f30'),
+    password_hash: hashPasswordScryptSync('SpriterUI#2026', '2122232425262728292a2b2c2d2e2f30'),
     created_at: '2026-10-25T00:00:00.000Z',
   },
 ];

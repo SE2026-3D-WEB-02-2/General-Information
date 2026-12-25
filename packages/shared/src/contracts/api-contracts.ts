@@ -162,12 +162,14 @@ export type ApiErrorCode =
   | 'FORBIDDEN_OPERATION'
   | 'EMAIL_ALREADY_EXISTS'
   | 'PAYLOAD_TOO_LARGE'
+  | 'NOT_FOUND'
   | 'ANNOTATION_NOT_FOUND'
   | 'MODEL_NOT_FOUND'
   | 'MODEL_UPLOAD_NOT_READY'
   | 'CONCURRENCY_CONFLICT'
   | 'IMPORT_MODEL_HASH_MISMATCH'
-  | 'IMPORT_VALIDATION_FAILED';
+  | 'IMPORT_VALIDATION_FAILED'
+  | 'INTERNAL_SERVER_ERROR';
 
 export interface ImportItemError {
   index: number;
@@ -176,7 +178,11 @@ export interface ImportItemError {
     | PolicyReasonCode
     | 'INVALID_SCHEMA'
     | 'ANNOTATION_ID_OWNED_BY_OTHER_MODEL'
-    | 'DUPLICATE_ANNOTATION_ID';
+    | 'DUPLICATE_ANNOTATION_ID'
+    | 'INVALID_UUID'
+    | 'UNKNOWN_AUTHOR_ID'
+    | 'DUPLICATE_COMMENT_ID'
+    | 'COMMENT_ID_OWNED_BY_OTHER_ANNOTATION';
   message: string;
 }
 
@@ -245,21 +251,111 @@ export interface OperationalTelemetryDto {
   generatedAt: string;
 }
 
+const VALID_ANNOTATION_STATUSES = new Set<string>(['OPEN', 'IN_PROGRESS', 'RESOLVED', 'ARCHIVED']);
+
 /**
- * Validates an ExportFileV1 payload and returns per-item errors if any annotation violates
+ * Validates an untrusted ExportFileV1 payload and returns per-item errors if any annotation violates
  * schema or domain invariants (e.g. RESOLVED without >=10 char comment, non-unit normal vector).
+ * Never throws on malformed/null/primitive input.
  */
 export function validateExportPayload(
-  payload: ExportFileV1,
+  payload: unknown,
 ): { valid: true } | { valid: false; itemErrors: ImportItemError[] } {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return {
+      valid: false,
+      itemErrors: [
+        {
+          index: -1,
+          annotationId: '',
+          reasonCode: 'INVALID_SCHEMA',
+          message: 'Import payload must be a JSON object matching ExportFileV1.',
+        },
+      ],
+    };
+  }
+
+  const candidate = payload as Record<string, unknown>;
+  if (candidate.schemaVersion !== '1.0') {
+    return {
+      valid: false,
+      itemErrors: [
+        {
+          index: -1,
+          annotationId: '',
+          reasonCode: 'INVALID_SCHEMA',
+          message: 'ExportFileV1 schemaVersion must be "1.0".',
+        },
+      ],
+    };
+  }
+
+  if (!Array.isArray(candidate.annotations)) {
+    return {
+      valid: false,
+      itemErrors: [
+        {
+          index: -1,
+          annotationId: '',
+          reasonCode: 'INVALID_SCHEMA',
+          message: 'ExportFileV1 annotations must be an array.',
+        },
+      ],
+    };
+  }
+
   const itemErrors: ImportItemError[] = [];
 
-  for (let idx = 0; idx < payload.annotations.length; idx++) {
-    const item = payload.annotations[idx]!;
+  for (let idx = 0; idx < candidate.annotations.length; idx++) {
+    const rawItem = candidate.annotations[idx];
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+      itemErrors.push({
+        index: idx,
+        annotationId: `index-${idx}`,
+        reasonCode: 'INVALID_SCHEMA',
+        message: 'Each annotation entry must be an object.',
+      });
+      continue;
+    }
+
+    const item = rawItem as Record<string, unknown>;
+    const annotationId =
+      typeof item.id === 'string' && item.id.trim().length > 0 ? item.id : `index-${idx}`;
+
+    if (typeof item.id !== 'string' || item.id.trim().length === 0) {
+      itemErrors.push({
+        index: idx,
+        annotationId,
+        reasonCode: 'INVALID_SCHEMA',
+        message: 'Annotation id must be a non-empty string.',
+      });
+      continue;
+    }
+
+    if (typeof item.authorId !== 'string' || item.authorId.trim().length === 0) {
+      itemErrors.push({
+        index: idx,
+        annotationId,
+        reasonCode: 'INVALID_SCHEMA',
+        message: 'Annotation authorId must be a non-empty string.',
+      });
+      continue;
+    }
+
+    if (typeof item.status !== 'string' || !VALID_ANNOTATION_STATUSES.has(item.status)) {
+      itemErrors.push({
+        index: idx,
+        annotationId,
+        reasonCode: 'INVALID_SCHEMA',
+        message: 'Annotation status must be one of OPEN, IN_PROGRESS, RESOLVED, or ARCHIVED.',
+      });
+      continue;
+    }
+
     if (!validateVec3(item.position) || !validateVec3(item.normal)) {
       itemErrors.push({
         index: idx,
-        annotationId: item.id ?? `index-${idx}`,
+        annotationId,
         reasonCode: 'INVALID_SCHEMA',
         message: 'position and normal must be finite [x, y, z] tuples.',
       });
@@ -269,9 +365,75 @@ export function validateExportPayload(
     if (!validateUnitNormal(item.normal)) {
       itemErrors.push({
         index: idx,
-        annotationId: item.id,
+        annotationId,
         reasonCode: 'INVALID_UNIT_NORMAL_VECTOR',
         message: 'Surface normal vector must be normalized (unit length ~ 1.0).',
+      });
+      continue;
+    }
+
+    const cameraState = item.cameraState;
+    if (
+      !cameraState ||
+      typeof cameraState !== 'object' ||
+      Array.isArray(cameraState) ||
+      !validateVec3((cameraState as Record<string, unknown>).position) ||
+      !validateVec3((cameraState as Record<string, unknown>).target)
+    ) {
+      itemErrors.push({
+        index: idx,
+        annotationId,
+        reasonCode: 'INVALID_SCHEMA',
+        message: 'cameraState must contain finite [x, y, z] position and target tuples.',
+      });
+      continue;
+    }
+
+    const rawComments = item.comments;
+    if (!Array.isArray(rawComments)) {
+      itemErrors.push({
+        index: idx,
+        annotationId,
+        reasonCode: 'INVALID_SCHEMA',
+        message: 'Annotation comments must be an array.',
+      });
+      continue;
+    }
+
+    let commentsValid = true;
+    const validatedComments: CommentSummary[] = [];
+    for (const rawComment of rawComments) {
+      if (!rawComment || typeof rawComment !== 'object' || Array.isArray(rawComment)) {
+        commentsValid = false;
+        break;
+      }
+      const c = rawComment as Record<string, unknown>;
+      if (
+        typeof c.id !== 'string' ||
+        c.id.trim().length === 0 ||
+        typeof c.authorId !== 'string' ||
+        c.authorId.trim().length === 0 ||
+        typeof c.content !== 'string' ||
+        typeof c.createdAt !== 'string'
+      ) {
+        commentsValid = false;
+        break;
+      }
+      validatedComments.push({
+        id: c.id,
+        authorId: c.authorId,
+        ...(typeof c.authorName === 'string' ? { authorName: c.authorName } : {}),
+        ...(typeof c.annotationId === 'string' ? { annotationId: c.annotationId } : {}),
+        content: c.content,
+        createdAt: c.createdAt,
+      });
+    }
+    if (!commentsValid) {
+      itemErrors.push({
+        index: idx,
+        annotationId,
+        reasonCode: 'INVALID_SCHEMA',
+        message: 'Each comment must be an object with string id, authorId, content, and createdAt.',
       });
       continue;
     }
@@ -281,7 +443,7 @@ export function validateExportPayload(
       const check = evaluateAnnotationMutation(
         {
           status: 'OPEN',
-          comments: item.comments ?? [],
+          comments: validatedComments,
           position: item.position,
           normal: item.normal,
         },
@@ -290,7 +452,7 @@ export function validateExportPayload(
       if (!check.allowed && check.reasonCode) {
         itemErrors.push({
           index: idx,
-          annotationId: item.id,
+          annotationId,
           reasonCode: check.reasonCode,
           message: check.message ?? 'Invalid RESOLVED state in import payload.',
         });
