@@ -12,6 +12,12 @@ export function worldToModelMatrix(modelRoot: Object3D): Matrix4 {
   return modelRoot.matrixWorld.clone().invert();
 }
 
+/** Converts a world-space camera to the model-local CameraState stored on an annotation. */
+export function cameraStateToModel(world: CameraState, modelRoot: Object3D): CameraState {
+  const m = worldToModelMatrix(modelRoot);
+  return { position: toModel(world.position, m), target: toModel(world.target, m) };
+}
+
 /** Converts a model-local CameraState (as stored on an annotation) back to world space. */
 export function cameraStateToWorld(state: CameraState, modelRoot: Object3D): CameraState {
   modelRoot.updateWorldMatrix(true, false);

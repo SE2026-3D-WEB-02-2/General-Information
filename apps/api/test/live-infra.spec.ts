@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
-import { describe, it } from 'node:test';
+import { after, before, describe, it, mock } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { io as createSocketClient, type Socket } from 'socket.io-client';
 import type { RoomJoinAck, ServerRealtimeEvent } from '@spriter/shared';
@@ -31,6 +31,18 @@ function waitForEvent<T>(socket: Socket, event: string, timeoutMs = 4000): Promi
 }
 
 describe('@spriter/api — Live Socket.io, SigV4 MinIO Presigner & updatedAfter Boundary', () => {
+  // `node --test` reads this process's stdout as a binary stream of v8-serialized report frames.
+  // On Node 22, text sharing a pipe chunk with a preceding frame is parsed as another frame header:
+  // the bytes of `🚀 ` in the startSpriterHttpServer() banner become a negative length, and the
+  // runner fails the file with "Unable to deserialize cloned data". Send in-process logs to stderr.
+  let consoleLogMock: { mock: { restore(): void } } | undefined;
+  before(() => {
+    consoleLogMock = mock.method(console, 'log', console.error);
+  });
+  after(() => {
+    consoleLogMock?.mock.restore();
+  });
+
   it('1. Live Socket.io server enforces JWT handshake auth, room:join catch-up, room switching, and exact-once realtime broadcast over TCP', async () => {
     const { server, app, close } = startSpriterHttpServer(0);
     await new Promise<void>((resolve) => {
