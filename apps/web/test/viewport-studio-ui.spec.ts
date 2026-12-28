@@ -172,6 +172,99 @@ describe('Pin hover and canvas signals (wiring that needs WebGL to run)', () => 
   });
 });
 
+describe('Preview of a new pin: aim marker before the click, locked marker while the comment is typed', () => {
+  const scene = component('ViewportScene');
+  const pinLayer = component('PinLayer');
+  const pending = component('PendingPickMarker');
+  const aim = component('PlacementAimMarker');
+
+  it('PREVIEW-1 the pending pick is an optional prop, typed by the bridge contract, and reaches the pin layer', () => {
+    assert.match(source, /import type \{ SurfacePick, ViewportPinMarker \} from '\.\/bridge\.ts';/);
+    assert.match(source, /pendingPick\?: Pick<SurfacePick, 'position' \| 'normal'> \| null;/);
+    assert.match(component('ModelViewport'), /<ViewportScene[\s\S]*pendingPick=\{pendingPick\}/);
+    assert.match(scene, /<PinLayer[\s\S]*\{\.\.\.pinProps\}/);
+  });
+
+  it('PREVIEW-2 both markers are in the model-local group of the real pins, at the display position of a real pin', () => {
+    const group = pinLayer.slice(pinLayer.indexOf('<group matrixAutoUpdate={false} matrix={model.matrixWorld}>'));
+    assert.match(group, /\{pendingPick \? <PendingPickMarker pick=\{pendingPick\} offset=\{offset\} size=\{size\} \/> : null\}/);
+    assert.match(group, /<PlacementAimMarker [^>]*offset=\{offset\} size=\{size\} \/>/);
+    assert.match(pending, /position=\{pinDisplayPosition\(pick, offset\)\}/);
+    assert.match(aim, /pinDisplayPosition\(pick, offset\)/);
+  });
+
+  it('PREVIEW-3 no mesh of the markers is a raycast target, so picks, clicks and pin drags pass through', () => {
+    for (const [name, body] of [['PendingPickMarker', pending], ['PlacementAimMarker', aim]] as const) {
+      const meshes = body.match(/<mesh\b[\s\S]*?raycast=\{\(\) => null\}|<mesh\b/g) ?? [];
+      assert.equal(meshes.length, 3, `${name}: core, backing ring, bright ring`);
+      for (const mesh of meshes) assert.match(mesh, /raycast=\{\(\) => null\}$/, name);
+    }
+  });
+
+  it('PREVIEW-4 every geometry and material of the markers is released through retainDisposable', () => {
+    assert.match(component('useGpuResource<T extends { dispose(): void }>'), /useEffect\(\(\) => retainDisposable\(resource\), \[resource\]\);/);
+    for (const [name, body] of [['PendingPickMarker', pending], ['PlacementAimMarker', aim]] as const) {
+      const created = body.match(/new \w*(?:Geometry|Material)\(|markerMaterial\(/g) ?? [];
+      const retained = body.match(/useGpuResource\(\(\) => (?:new \w*Geometry|markerMaterial)\(/g) ?? [];
+      assert.equal(created.length, 6, `${name}: 3 geometries and 3 materials`);
+      assert.equal(retained.length, created.length, `${name}: nothing is created outside useGpuResource`);
+    }
+  });
+
+  it('PREVIEW-5 the markers are drawn over the model, also over transparent ones', () => {
+    const material = component('markerMaterial');
+    for (const option of ['transparent: true', 'depthTest: false', 'depthWrite: false', 'toneMapped: false', 'side: DoubleSide', 'forceSinglePass: true']) {
+      assert.ok(material.includes(option), option);
+    }
+  });
+
+  it('PREVIEW-6 the locked marker: mint core, dark backing ring and a halo that pulses unless motion is reduced', () => {
+    assert.match(pending, /new SphereGeometry\(1, 16, 12\)/);
+    assert.match(pending, /new RingGeometry\(1\.18, 1\.95, 32\)/);
+    assert.match(pending, /new RingGeometry\(1\.45, 2\.25, 32\)/);
+    assert.match(source, /const PREVIEW_BACKING_COLOR = '#0b111a';/);
+    assert.match(pending, /markerMaterial\(PREVIEW_BACKING_COLOR, 0\.85\)/);
+    assert.match(pending, /scale=\{size \* SELECTED_PIN_SCALE\}/);
+    assert.deepEqual(pending.match(/renderOrder=\{\d+\}/g), ['renderOrder={12}', 'renderOrder={13}', 'renderOrder={13}'], 'backing, halo, core');
+    assert.match(pending, /markerMaterial\(PREVIEW_COLOR, 0\.88\)/);
+    assert.match(source, /const PREVIEW_COLOR = '#92edc2';/);
+    assert.match(source, /const PENDING_PULSE = 0\.28;/);
+    assert.match(pending, /prefers-reduced-motion: reduce/);
+    assert.match(pending, /reducedMotion\.matches \? 0 :/);
+    assert.equal(pending.match(/faceCamera\(/g)?.length, 2, 'both rings face the camera');
+  });
+
+  it('PREVIEW-7 aiming moves the marker through a ref: no React render per pointer move', () => {
+    const start = scene.indexOf('const onModelPointerMove');
+    assert.ok(start >= 0);
+    const handler = scene.slice(start, scene.indexOf('\n  };', start));
+    assert.match(handler, /aimPickRef\.current =/);
+    assert.doesNotMatch(handler, /\bset[A-Z]\w*\(|dispatch\(/);
+    assert.match(aim, /useFrame\(/);
+    assert.doesNotMatch(aim, /useState|useReducer/);
+  });
+
+  it('PREVIEW-8 only the nearest surface counts: the event is stopped before the ref is written, as stopping sends pointer-outs', () => {
+    const handler = scene.slice(scene.indexOf('const onModelPointerMove'));
+    const stop = handler.indexOf('event.stopPropagation()');
+    assert.ok(stop >= 0 && stop < handler.indexOf('aimPickRef.current ='));
+  });
+
+  it('PREVIEW-9 the model is raycast on pointer moves only while aiming, and the aim is dropped when that ends', () => {
+    assert.match(scene, /const aiming = snapshot\.placementMode && !pendingPick;/);
+    assert.match(scene, /onPointerMove=\{aiming \? onModelPointerMove : undefined\}/);
+    assert.match(scene, /onPointerOut=\{aiming \? clearAim : undefined\}/);
+    assert.match(scene, /useEffect\(\(\) => clearAim, \[aiming, model, clearAim\]\);/);
+    assert.match(aim, /const pick = aiming \? aimPickRef\.current : null;/);
+    assert.match(aim, /marker\.visible = pick !== null;/);
+  });
+
+  it('PREVIEW-10 no aim marker over a pin in front of the surface: a click there selects that pin', () => {
+    assert.match(scene, /const pinInFront = event\.intersections\[0\]\?\.eventObject !== event\.eventObject;/);
+    assert.match(scene, /aimPickRef\.current = pinInFront\s*\? null/);
+  });
+});
+
 describe('main.tsx connects the canvas and the workspace', () => {
   const main = fs.readFileSync(new URL('../src/main.tsx', import.meta.url), 'utf8');
 
@@ -200,5 +293,11 @@ describe('main.tsx connects the canvas and the workspace', () => {
   it('WIRE-3 logout and a new model start without overlays of the previous one', () => {
     assert.match(main, /resetPinOverlays\(\);\s*onLogoutReset\(\);/);
     assert.match(main, /resetPinOverlays\(\);\s*onModelUploaded\(model, localObjectUrl\);/);
+  });
+
+  it('WIRE-4 the canvas gets the pending pick from the store, so saving or cancelling the form clears its marker', () => {
+    assert.match(main, /const pendingPick = useSyncExternalStore\(store\.subscribe, getPendingPick, getPendingPick\);/);
+    assert.match(main, /const getPendingPick = \(\) => store\.getPendingPick\(\);/);
+    assert.ok(main.includes('pendingPick={pendingPick}'));
   });
 });
