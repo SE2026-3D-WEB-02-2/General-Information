@@ -3,15 +3,22 @@ import CameraControls from 'camera-controls';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react';
 import {
   Box3,
+  type Camera,
+  DoubleSide,
   DynamicDrawUsage,
+  GridHelper,
   type Group,
   InstancedBufferAttribute,
   type InstancedMesh,
   type Intersection,
+  MathUtils,
   Matrix4,
+  type Mesh,
+  MeshBasicMaterial,
   type PerspectiveCamera,
   Quaternion,
   Raycaster,
+  RingGeometry,
   Sphere,
   SphereGeometry,
   Spherical,
@@ -19,8 +26,9 @@ import {
   Vector3,
   Vector4,
 } from 'three';
+import type { Vec3 } from '@spriter/shared';
 import type { ViewportPinMarker } from './bridge.ts';
-import { computeCameraFraming } from './camera-framing.ts';
+import { type CameraFraming, computeCameraFraming } from './camera-framing.ts';
 import { focusCameraWithControls } from './camera-focus.ts';
 import { disposeModel, ModelHolder } from './model-dispose.ts';
 import { initialModelLoadState, modelLoadReducer } from './model-load-state.ts';
@@ -31,7 +39,8 @@ import { attachDragPointerListeners } from './drag-pointer-listeners.ts';
 import { describeDragEnd, PinDragSession, type PinMoveRequest } from './pin-drag-session.ts';
 import { PinInstanceLayout } from './pin-instances.ts';
 import { createPinMaterial, PIN_OPACITY_ATTRIBUTE } from './pin-material.ts';
-import { pinMarkerSize, pinSurfaceOffset } from './pin-presentation.ts';
+import { PIN_STATUS_COLORS, pinDisplayPosition, pinMarkerSize, pinSurfaceOffset, SELECTED_PIN_SCALE } from './pin-presentation.ts';
+import { type PinScreenPos, PinScreenReporter, projectPinToScreen } from './pin-projection.ts';
 import { retainDisposable } from './retain-disposable.ts';
 import { CLICK_MOVE_TOLERANCE_PX, cameraStateToModel, cameraStateToWorld, placementPickFromClick, surfacePickFromIntersection } from './surface-pick.ts';
 import { boundsFromObject, prepareModelForRaycast } from './three-model.ts';
@@ -39,7 +48,21 @@ import type { ThreeViewportBridge } from './ThreeViewportBridge.ts';
 
 CameraControls.install({ THREE: { Vector2, Vector3, Vector4, Quaternion, Matrix4, Spherical, Box3, Sphere, Raycaster } });
 
-export interface ModelViewportProps {
+/** Pin hover and canvas signals for the host's popover. Positions are pixels inside the viewport, origin top-left. */
+interface CanvasSignals {
+  /** The pin under the pointer, again when the camera moves it on screen; null when there is none. */
+  onPinHoverChange?: (hover: { annotationId: string; x: number; y: number } | null) => void;
+  /** Where the selected pin is on screen; null without a selection and while a pin is dragged. */
+  onSelectedPinScreenPos?: (pos: PinScreenPos | null) => void;
+  /** A click on a pin, after the bridge was told (`onPinSelected`). */
+  onCanvasPinClick?: (annotationId: string) => void;
+  /** A click on the background or on the model outside a pin, not in placement mode and not after an orbit. */
+  onCanvasEmptyClick?: () => void;
+  /** true once a pressed pin moved past the click tolerance, until it is released or cancelled. A plain click reports nothing. */
+  onPinDragStateChange?: (dragging: boolean) => void;
+}
+
+export interface ModelViewportProps extends CanvasSignals {
   bridge: ThreeViewportBridge;
   /** .glb URL, e.g. the presigned GET URL (`downloadUrl`) from GET /api/v1/models/:id. */
   modelUrl: string;
@@ -60,6 +83,8 @@ export interface ModelViewportProps {
    * the save is based on it (createPinMoveSaver): a concurrent save by someone else then ends in 409.
    */
   onPinDragStart?: (annotationId: string) => void;
+  /** A pin to highlight from outside, e.g. hovered in the sidebar list. The pin under the pointer wins. */
+  hoveredPinId?: string | null;
   /** Test/dev hook to replace fetch. */
   fetchImpl?: typeof fetch;
   className?: string;
@@ -69,11 +94,29 @@ export interface ModelViewportProps {
  * 3D viewport (Stream B). Glue only: every rule and number lives in a tested module
  * (model-load-state, surface-pick, camera-framing, camera-focus, pin-instances, occlusion-scheduler).
  */
-export function ModelViewport({ bridge, modelUrl, urlRefreshCount, onRequestNewUrl, onNotice, onPinMoveRequested, onPinDragStart, fetchImpl, className }: ModelViewportProps) {
+export function ModelViewport({
+  bridge,
+  modelUrl,
+  urlRefreshCount,
+  onRequestNewUrl,
+  onNotice,
+  onPinMoveRequested,
+  onPinDragStart,
+  hoveredPinId,
+  onPinHoverChange,
+  onSelectedPinScreenPos,
+  onCanvasPinClick,
+  onCanvasEmptyClick,
+  onPinDragStateChange,
+  fetchImpl,
+  className,
+}: ModelViewportProps) {
   const [load, dispatch] = useReducer(modelLoadReducer, initialModelLoadState);
   const [model, setModel] = useState<Group | null>(null);
   const holder = useMemo(() => new ModelHolder(), []);
   const loadCounter = useRef(0);
+  /** Registered by ViewportScene while a model is on screen: flies back to the model's first framing. */
+  const resetViewRef = useRef<(() => void) | null>(null);
   const [ownNotice, setOwnNotice] = useState('');
   const notify = useCallback((message: string) => (onNotice ? onNotice(message) : setOwnNotice(message)), [onNotice]);
   useEffect(() => {
@@ -105,13 +148,43 @@ export function ModelViewport({ bridge, modelUrl, urlRefreshCount, onRequestNewU
   useEffect(() => holder.set(model), [model, holder]);
   useEffect(() => () => holder.clear(), [holder]);
 
+  const pinDragActive = useRef(false);
+  const reportDragState = (dragging: boolean) => {
+    pinDragActive.current = dragging;
+    onPinDragStateChange?.(dragging);
+  };
+  // R3F calls this only when the click hit nothing and the pointer travelled at most 2 px, which is
+  // stricter than CLICK_MOVE_TOLERANCE_PX. It also reports contextmenu (a right-button pan) and dblclick.
+  const onPointerMissed = (event: MouseEvent) => {
+    if (event.type !== 'click' || pinDragActive.current || bridge.getSnapshot().placementMode) return;
+    onCanvasEmptyClick?.();
+  };
+
   return (
     <div className={className} style={{ position: 'relative', width: '100%', height: '100%', minHeight: 320 }} data-testid="model-viewport">
-      <Canvas camera={{ fov: 50, near: 0.01, far: 1000, position: [3, 3, 3] }} dpr={[1, 2]} gl={{ antialias: true }}>
-        <color attach="background" args={['#1d1f24']} />
-        <hemisphereLight args={['#ffffff', '#444444', 2.2]} />
-        <directionalLight position={[5, 10, 7]} intensity={1.6} />
-        {model ? <ViewportScene model={model} bridge={bridge} onNotice={notify} onPinMoveRequested={onPinMoveRequested} onPinDragStart={onPinDragStart} /> : null}
+      <Canvas camera={{ fov: 50, near: 0.01, far: 1000, position: [3, 3, 3] }} dpr={[1, 2]} gl={{ antialias: true }} onPointerMissed={onPointerMissed}>
+        <color attach="background" args={['#111823']} />
+        {/* Studio light: soft sky/ground fill, then warm key, cool fill and mint rim. */}
+        <hemisphereLight args={['#e2eeff', '#1e293b', 1.6]} />
+        <directionalLight position={[6, 12, 8]} intensity={1.65} color="#fff8ef" />
+        <directionalLight position={[-8, 5, -5]} intensity={0.75} color="#93c5fd" />
+        <directionalLight position={[0, 4, -10]} intensity={0.6} color="#92edc2" />
+        {model ? (
+          <ViewportScene
+            model={model}
+            bridge={bridge}
+            resetViewRef={resetViewRef}
+            onNotice={notify}
+            onPinMoveRequested={onPinMoveRequested}
+            onPinDragStart={onPinDragStart}
+            hoveredPinId={hoveredPinId}
+            onPinHoverChange={onPinHoverChange}
+            onSelectedPinScreenPos={onSelectedPinScreenPos}
+            onCanvasPinClick={onCanvasPinClick}
+            onCanvasEmptyClick={onCanvasEmptyClick}
+            onPinDragStateChange={reportDragState}
+          />
+        ) : null}
       </Canvas>
       {load.status === 'LOADING' ? (
         <div role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={load.progressPercent} style={overlayStyle}>
@@ -134,6 +207,27 @@ export function ModelViewport({ bridge, modelUrl, urlRefreshCount, onRequestNewU
           {ownNotice}
         </div>
       ) : null}
+      {/* Only with a model on screen, so it never shares the bottom edge with the progress or error message. */}
+      {model ? <ViewportHud onResetView={() => resetViewRef.current?.()} /> : null}
+    </div>
+  );
+}
+
+/** Bottom-right controls. Only the button takes the pointer, so orbit and pin drag work under the hint. */
+function ViewportHud({ onResetView }: { onResetView: () => void }) {
+  return (
+    <div style={hudFrameStyle}>
+      <style>{HUD_CSS}</style>
+      <div style={hudStyle} data-testid="viewport-hud">
+        <button type="button" className="viewport-hud__reset" aria-label="Đặt lại góc nhìn 3D" onClick={onResetView}>
+          <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M2 5.5V2h3.5M10.5 2H14v3.5M14 10.5V14h-3.5M5.5 14H2v-3.5" />
+            <circle cx="8" cy="8" r="2" />
+          </svg>
+          Đặt lại góc nhìn
+        </button>
+        <span className="viewport-hud__hint">Kéo xoay · Cuộn zoom · N đặt pin</span>
+      </div>
     </div>
   );
 }
@@ -142,7 +236,7 @@ const NOTICE_MS = 4000;
 
 const overlayStyle: React.CSSProperties = {
   position: 'absolute',
-  left: 12,
+  left: 16,
   // The host sets these when it draws its own bars over the top and bottom of the viewport.
   bottom: 'var(--viewport-inset-bottom, 12px)',
   padding: '6px 10px',
@@ -152,44 +246,107 @@ const overlayStyle: React.CSSProperties = {
   font: '13px system-ui, sans-serif',
 };
 
-interface SceneProps {
+/** Spans the viewport width so the hint can be hidden by the width of the viewport, not of the window. */
+const hudFrameStyle: React.CSSProperties = {
+  position: 'absolute',
+  left: 16,
+  right: 18,
+  bottom: 'var(--viewport-inset-bottom, 12px)',
+  zIndex: 2,
+  display: 'flex',
+  justifyContent: 'flex-end',
+  containerType: 'inline-size',
+  pointerEvents: 'none',
+};
+
+const hudStyle: React.CSSProperties = {
+  display: 'flex',
+  alignItems: 'center',
+  gap: 8,
+  padding: '5px 8px',
+  borderRadius: 10,
+  border: '1px solid rgba(148, 163, 184, 0.22)',
+  background: 'rgba(13, 20, 31, 0.78)',
+  backdropFilter: 'blur(10px)',
+  WebkitBackdropFilter: 'blur(10px)',
+  color: '#cbd5e1',
+  font: '12px system-ui, sans-serif',
+  whiteSpace: 'nowrap',
+  userSelect: 'none',
+};
+
+/** What inline styles cannot express: hover, keyboard focus and the narrow-viewport rule. */
+const HUD_CSS = `
+.viewport-hud__reset{display:inline-flex;align-items:center;gap:6px;padding:4px 7px;border:0;border-radius:6px;background:transparent;color:#edf3f7;font:inherit;font-weight:600;cursor:pointer;pointer-events:auto}
+.viewport-hud__reset:hover{background:rgba(148,163,184,.18)}
+.viewport-hud__reset:focus-visible{outline:2px solid #92edc2;outline-offset:1px}
+.viewport-hud__hint{padding-left:9px;border-left:1px solid rgba(148,163,184,.28)}
+@container (max-width:380px){.viewport-hud__hint{display:none}}
+`;
+
+interface SceneProps extends CanvasSignals {
   model: Group;
   bridge: ThreeViewportBridge;
+  resetViewRef: React.RefObject<(() => void) | null>;
   onNotice?: (message: string) => void;
   onPinMoveRequested?: (move: PinMoveRequest) => void;
   onPinDragStart?: (annotationId: string) => void;
+  hoveredPinId?: string | null;
 }
 
-function ViewportScene({ model, bridge, onNotice, onPinMoveRequested, onPinDragStart }: SceneProps) {
+/** World-space extent of the model, measured once per model. */
+interface ModelExtent {
+  center: Vec3;
+  minY: number;
+  radius: number;
+}
+
+function ViewportScene({ model, bridge, resetViewRef, onCanvasEmptyClick, ...pinProps }: SceneProps) {
+  const { onNotice } = pinProps;
   const camera = useThree((s) => s.camera) as PerspectiveCamera;
   const gl = useThree((s) => s.gl);
   const size = useThree((s) => s.size);
   // Created without a DOM element and connected in an effect: under StrictMode React runs effect
   // cleanups once after mount, and dispose() in a cleanup would leave the controls disconnected.
   const controls = useMemo(() => new CameraControls(camera), [camera]);
-  const [radius, setRadius] = useState(1);
+  const [extent, setExtent] = useState<ModelExtent | null>(null);
+  const initialFraming = useRef<CameraFraming | null>(null);
   const snapshot = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot);
 
   useEffect(() => {
     controls.connect(gl.domElement);
     return () => controls.disconnect();
   }, [controls, gl]);
+  // Priority -1: before the pin layer, which runs first otherwise and would project with the last frame's camera.
   useFrame((_, delta) => {
     controls.update(delta);
-  });
+  }, -1);
 
   // [B1] Frame once per model. Pin updates and resizes never re-frame (B6: no camera reset).
   useLayoutEffect(() => {
-    const framing = computeCameraFraming(boundsFromObject(model), { fovDeg: camera.fov, aspect: size.width / Math.max(size.height, 1) });
+    const bounds = boundsFromObject(model);
+    const framing = computeCameraFraming(bounds, { fovDeg: camera.fov, aspect: size.width / Math.max(size.height, 1) });
     camera.near = framing.near;
     camera.far = framing.far;
     camera.updateProjectionMatrix();
     controls.minDistance = framing.minDistance;
     controls.maxDistance = framing.maxDistance;
     void controls.setLookAt(...framing.position, ...framing.target, false);
-    setRadius(framing.radius);
+    initialFraming.current = framing;
+    setExtent({ center: framing.center, minY: bounds.min[1], radius: framing.radius });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- intentionally only when the model changes
   }, [model, controls]);
+
+  // "Đặt lại góc nhìn": back to the framing the model opened with, only when the user asks for it.
+  useEffect(() => {
+    resetViewRef.current = () => {
+      const framing = initialFraming.current;
+      if (framing) void controls.setLookAt(...framing.position, ...framing.target, true);
+    };
+    return () => {
+      resetViewRef.current = null;
+    };
+  }, [controls, resetViewRef]);
 
   // [B4] focusCamera(cameraState) -> setLookAt(..., true); cameraState is model-local.
   useEffect(
@@ -203,7 +360,14 @@ function ViewportScene({ model, bridge, onNotice, onPinMoveRequested, onPinDragS
 
   // [B2] A real click (not an orbit drag) on the mesh in placement mode -> SurfacePick in model-local space.
   const onModelClick = (event: ThreeEvent<MouseEvent>) => {
-    if (!snapshot.placementMode) return;
+    if (!snapshot.placementMode) {
+      if (event.delta > CLICK_MOVE_TOLERANCE_PX) return; // orbit drag, not a click
+      // A pin was hit too (e.g. a faded one behind the model): the click is the pin's.
+      if (event.intersections.some((hit) => hit.eventObject !== event.eventObject)) return;
+      event.stopPropagation(); // the ray hits several faces of the model; report the click once
+      onCanvasEmptyClick?.();
+      return;
+    }
     event.stopPropagation();
     const pick = placementPickFromClick({
       placementMode: snapshot.placementMode,
@@ -219,26 +383,43 @@ function ViewportScene({ model, bridge, onNotice, onPinMoveRequested, onPinDragS
   return (
     <>
       <primitive object={model} onClick={onModelClick} />
+      {extent ? <ReferenceGrid extent={extent} /> : null}
       <PinLayer
         model={model}
         bridge={bridge}
         pins={snapshot.pins}
         placementMode={snapshot.placementMode}
-        radius={radius}
+        radius={extent?.radius ?? 1}
         controls={controls}
-        onNotice={onNotice}
-        onPinMoveRequested={onPinMoveRequested}
-        onPinDragStart={onPinDragStart}
+        {...pinProps}
       />
     </>
   );
+}
+
+const GRID_DIVISIONS = 18;
+
+/** CAD-style floor just below the model. Decoration only: it is never a raycast target. */
+function ReferenceGrid({ extent }: { extent: ModelExtent }) {
+  const size = Math.max(Math.ceil(extent.radius * 4.5), 6);
+  const grid = useMemo(() => {
+    const helper = new GridHelper(size, GRID_DIVISIONS, '#2b3d52', '#1c2736');
+    helper.material.transparent = true;
+    helper.material.opacity = 0.55;
+    helper.material.depthWrite = false;
+    helper.material.toneMapped = false;
+    return helper;
+  }, [size]);
+  // GridHelper.dispose() frees its geometry and its material.
+  useEffect(() => retainDisposable(grid), [grid]);
+  return <primitive object={grid} position={[extent.center[0], extent.minY - 0.004, extent.center[2]]} raycast={() => null} />;
 }
 
 function restCursor(placementMode: boolean): string {
   return placementMode ? 'crosshair' : '';
 }
 
-interface PinLayerProps {
+interface PinLayerProps extends Omit<CanvasSignals, 'onCanvasEmptyClick'> {
   model: Group;
   bridge: ThreeViewportBridge;
   pins: ReadonlyArray<ViewportPinMarker>;
@@ -248,12 +429,15 @@ interface PinLayerProps {
   onNotice?: (message: string) => void;
   onPinMoveRequested?: (move: PinMoveRequest) => void;
   onPinDragStart?: (annotationId: string) => void;
+  hoveredPinId?: string | null;
 }
 
 interface DragState {
   index: number;
   session: PinDragSession;
   preview: ViewportPinMarker;
+  /** The press became a drag (`session.hasStarted`); until then it is still a click. */
+  moved: boolean;
   /** Pointer-down point in client pixels: the drag starts only after more than 5 px of travel. */
   downX: number;
   downY: number;
@@ -262,10 +446,26 @@ interface DragState {
 }
 
 /** [B3][B7][B8] All pins in one InstancedMesh (one draw call), drawn on top of the model, faded when occluded, draggable. */
-function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNotice, onPinMoveRequested, onPinDragStart }: PinLayerProps) {
+function PinLayer({
+  model,
+  bridge,
+  pins,
+  placementMode,
+  radius,
+  controls,
+  onNotice,
+  onPinMoveRequested,
+  onPinDragStart,
+  hoveredPinId,
+  onPinHoverChange,
+  onSelectedPinScreenPos,
+  onCanvasPinClick,
+  onPinDragStateChange,
+}: PinLayerProps) {
   const camera = useThree((s) => s.camera);
   const gl = useThree((s) => s.gl);
   const raycaster = useThree((s) => s.raycaster);
+  const canvasSize = useThree((s) => s.size);
   const [drag, setDrag] = useState<DragState | null>(null);
   /** The current press was cancelled (Escape): the click the browser sends on release must not select the pin. */
   const pressCancelled = useRef(false);
@@ -297,6 +497,74 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
 
   // While dragging, the dragged pin is drawn at its preview position (which stays put when the guard blocks).
   const rendered = useMemo(() => (drag ? pins.map((p, i) => (i === drag.index ? drag.preview : p)) : pins), [pins, drag]);
+
+  const selectedPin = rendered.find((p) => p.selected);
+
+  // The latest callbacks, for effect cleanups that run long after the render that created them.
+  const signals = useRef({ onPinHoverChange, onSelectedPinScreenPos, onPinDragStateChange });
+  useLayoutEffect(() => {
+    signals.current = { onPinHoverChange, onSelectedPinScreenPos, onPinDragStateChange };
+  });
+  const hoverReporter = useMemo(() => new PinScreenReporter(), []);
+  const selectedReporter = useMemo(() => new PinScreenReporter(), []);
+
+  const project = (pin: ViewportPinMarker): PinScreenPos => ({
+    annotationId: pin.id,
+    ...projectPinToScreen(pinDisplayPosition(pin, offset), model.matrixWorld, camera, canvasSize),
+  });
+  const reportHover = (pos: PinScreenPos | null) => {
+    const { onPinHoverChange: report } = signals.current;
+    if (report && hoverReporter.accept(pos)) report(pos && { annotationId: pos.annotationId, x: pos.x, y: pos.y });
+  };
+  const reportSelected = (pos: PinScreenPos | null) => {
+    const { onSelectedPinScreenPos: report } = signals.current;
+    if (report && selectedReporter.accept(pos)) report(pos);
+  };
+
+  /** The pin under the pointer. The ref is the truth for event handlers and frames; the state only draws the ring. */
+  const hoveredPin = useRef<string | null>(null);
+  const [localHoveredPinId, setLocalHoveredPinId] = useState<string | null>(null);
+  const setHover = (pin: ViewportPinMarker | null) => {
+    const id = pin?.id ?? null;
+    if (hoveredPin.current === id) return;
+    hoveredPin.current = id;
+    setLocalHoveredPinId(id);
+    // Never during a drag: the hover is cleared before the drag takes the cursor.
+    gl.domElement.style.cursor = id ? 'pointer' : restCursor(bridge.getSnapshot().placementMode);
+    reportHover(pin && project(pin));
+  };
+  const activeHoveredId = localHoveredPinId ?? hoveredPinId ?? null;
+  const highlightedPin = activeHoveredId === null ? undefined : rendered.find((p) => p.id === activeHoveredId);
+
+  // Placement mode started, or the hovered pin was deleted: the pointer did not move, so no event says so.
+  useEffect(() => {
+    if (placementMode || !pins.some((p) => p.id === hoveredPin.current)) setHover(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- setHover works on refs only
+  }, [placementMode, pins]);
+  // R3F sends no pointer-out for a removed mesh: the one replaced when the capacity grows, or on unmount.
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- setHover works on refs only
+  useEffect(() => () => setHover(null), [capacity]);
+  // Unmounted (another model, logout): the host must not keep a popover at the old place.
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- reportSelected works on refs only
+  useEffect(() => () => reportSelected(null), []);
+
+  // Not on the press: hiding the host's popover for the length of a plain click would make it flicker.
+  const dragMoved = drag?.moved ?? false;
+  useEffect(() => {
+    if (!dragMoved) return;
+    signals.current.onPinDragStateChange?.(true);
+    return () => signals.current.onPinDragStateChange?.(false);
+  }, [dragMoved]);
+
+  // Follow the camera, the model and the pins. The reporters drop everything the host does not need to know.
+  useFrame(() => {
+    if (onSelectedPinScreenPos) reportSelected(selectedPin && !dragMoved ? project(selectedPin) : null);
+    if (hoveredPin.current === null) return;
+    const pin = rendered.find((p) => p.id === hoveredPin.current);
+    const pos = pin && project(pin);
+    if (pos?.visible) reportHover(pos);
+    else setHover(null); // the camera flew away from it
+  });
 
   useLayoutEffect(() => {
     const mesh = meshRef.current;
@@ -345,7 +613,7 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
       if (!decision) return; // still a click (<= 5 px), or the pin was removed
       interaction.showDecision(drag.session, decision);
       const preview = drag.session.preview();
-      setDrag((d) => (d ? { ...d, preview: { ...d.preview, ...preview } } : d));
+      setDrag((d) => (d ? { ...d, moved: true, preview: { ...d.preview, ...preview } } : d));
     };
     const onUp = () => {
       const end = drag.session.release();
@@ -410,19 +678,142 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
           e.stopPropagation();
           if (pressCancelled.current) return;
           const id = e.instanceId === undefined ? undefined : layout.idAt(e.instanceId);
-          if (id) bridge.emitPinClick(id);
+          if (!id) return;
+          bridge.emitPinClick(id);
+          onCanvasPinClick?.(id);
         }}
+        onPointerMove={(e) => {
+          if (placementMode || drag || e.buttons !== 0) return setHover(null);
+          // Only the nearest of overlapping pins. First, because it sends the pointer-out of the others.
+          e.stopPropagation();
+          const id = e.instanceId === undefined ? undefined : layout.idAt(e.instanceId);
+          setHover(rendered.find((p) => p.id === id) ?? null);
+        }}
+        onPointerOut={() => setHover(null)}
         onPointerDown={(e) => {
           pressCancelled.current = false;
           const index = e.instanceId ?? -1;
           const pin = pins[index];
           if (!pin || e.button !== 0 || placementMode || drag) return;
           e.stopPropagation();
+          setHover(null);
           interaction.press();
           onPinDragStart?.(pin.id); // the save will be based on the version the drag starts from
-          setDrag({ index, session: new PinDragSession(pin), preview: pin, downX: e.nativeEvent.clientX, downY: e.nativeEvent.clientY, pointerId: e.nativeEvent.pointerId });
+          setDrag({ index, moved: false, session: new PinDragSession(pin), preview: pin, downX: e.nativeEvent.clientX, downY: e.nativeEvent.clientY, pointerId: e.nativeEvent.pointerId });
         }}
       />
+      {selectedPin ? <SelectionHalo pin={selectedPin} offset={offset} size={size} /> : null}
+      <HoverRing pin={highlightedPin ?? null} offset={offset} size={size} />
     </group>
+  );
+}
+
+const HALO_PULSE = 0.18;
+const HALO_PULSE_PERIOD_S = 1.6;
+
+/** Turns a ring to the camera. Its parent carries the model's transform, so that rotation is undone first. */
+function faceCamera(ring: Mesh, camera: Camera, parentRotation: Quaternion): void {
+  ring.parent?.getWorldQuaternion(parentRotation).invert();
+  ring.quaternion.copy(parentRotation).multiply(camera.quaternion);
+}
+
+/** Ring around the selected pin, facing the camera. Decoration only: clicks and drags go to the pin under it. */
+function SelectionHalo({ pin, offset, size }: { pin: ViewportPinMarker; offset: number; size: number }) {
+  const ringRef = useRef<Mesh>(null);
+  const parentRotation = useMemo(() => new Quaternion(), []);
+  const reducedMotion = useMemo(() => window.matchMedia('(prefers-reduced-motion: reduce)'), []);
+  const ringGeometry = useMemo(() => new RingGeometry(1.35, 1.82, 32), []);
+  // forceSinglePass: three.js otherwise draws a transparent double-sided material twice per frame.
+  const ringMaterial = useMemo(
+    () => new MeshBasicMaterial({ transparent: true, opacity: 0.85, depthTest: false, depthWrite: false, toneMapped: false, side: DoubleSide, forceSinglePass: true }),
+    [],
+  );
+  useEffect(() => retainDisposable(ringGeometry), [ringGeometry]);
+  useEffect(() => retainDisposable(ringMaterial), [ringMaterial]);
+  useLayoutEffect(() => {
+    ringMaterial.color.set(PIN_STATUS_COLORS[pin.status]);
+  }, [ringMaterial, pin.status]);
+
+  const baseScale = size * SELECTED_PIN_SCALE;
+  useFrame(({ camera, clock }) => {
+    const ring = ringRef.current;
+    if (!ring) return;
+    faceCamera(ring, camera, parentRotation);
+    const wave = reducedMotion.matches ? 0 : (1 - Math.cos((clock.elapsedTime * 2 * Math.PI) / HALO_PULSE_PERIOD_S)) / 2;
+    ring.scale.setScalar(baseScale * (1 + HALO_PULSE * wave));
+  });
+
+  return (
+    <mesh
+      ref={ringRef}
+      geometry={ringGeometry}
+      material={ringMaterial}
+      position={pinDisplayPosition(pin, offset)}
+      scale={baseScale}
+      renderOrder={11}
+      frustumCulled={false}
+      raycast={() => null}
+    />
+  );
+}
+
+/** The ring grows by this much when the pointer enters the pin. */
+const HOVER_GROWTH = 0.14;
+const HOVER_GROWTH_SPEED = 16;
+/** Extra size around a selected pin, so the ring stays outside the pulsing halo. */
+const HOVER_SELECTED_SCALE = 1.1;
+
+/**
+ * Bright ring around the hovered pin, on a slightly wider dark one that keeps it readable on light models.
+ * Decoration only, like the halo. It is hidden instead of unmounted
+ * between hovers: disposing the material would make the GPU compile its shader again on the next hover.
+ */
+function HoverRing({ pin, offset, size }: { pin: ViewportPinMarker | null; offset: number; size: number }) {
+  const ringRef = useRef<Mesh>(null);
+  /** 0 when the pointer enters a pin, then eases to 1. */
+  const growth = useRef(0);
+  const parentRotation = useMemo(() => new Quaternion(), []);
+  const reducedMotion = useMemo(() => window.matchMedia('(prefers-reduced-motion: reduce)'), []);
+  const ringGeometry = useMemo(() => new RingGeometry(1.32, 1.92, 32), []);
+  const ringMaterial = useMemo(
+    () => new MeshBasicMaterial({ color: '#e6fff4', transparent: true, opacity: 0.92, depthTest: false, depthWrite: false, toneMapped: false, side: DoubleSide, forceSinglePass: true }),
+    [],
+  );
+  const backingGeometry = useMemo(() => new RingGeometry(1.24, 2.02, 32), []);
+  const backingMaterial = useMemo(
+    () => new MeshBasicMaterial({ color: '#0b111a', transparent: true, opacity: 0.78, depthTest: false, depthWrite: false, toneMapped: false, side: DoubleSide, forceSinglePass: true }),
+    [],
+  );
+  useEffect(() => retainDisposable(ringGeometry), [ringGeometry]);
+  useEffect(() => retainDisposable(ringMaterial), [ringMaterial]);
+  useEffect(() => retainDisposable(backingGeometry), [backingGeometry]);
+  useEffect(() => retainDisposable(backingMaterial), [backingMaterial]);
+  useLayoutEffect(() => {
+    growth.current = 0;
+  }, [pin?.id]);
+
+  useFrame(({ camera }, delta) => {
+    const ring = ringRef.current;
+    if (!ring || !pin) return;
+    faceCamera(ring, camera, parentRotation);
+    growth.current = reducedMotion.matches ? 1 : MathUtils.damp(growth.current, 1, HOVER_GROWTH_SPEED, delta);
+    const baseScale = size * (pin.selected ? SELECTED_PIN_SCALE * HOVER_SELECTED_SCALE : 1);
+    ring.scale.setScalar(baseScale * (1 + HOVER_GROWTH * growth.current));
+  });
+
+  return (
+    <mesh
+      ref={ringRef}
+      geometry={ringGeometry}
+      material={ringMaterial}
+      position={pin ? pinDisplayPosition(pin, offset) : [0, 0, 0]}
+      visible={pin !== null}
+      renderOrder={12}
+      frustumCulled={false}
+      raycast={() => null}
+    >
+      {/* A child, so it shares the ring's place, rotation, growth and visibility. */}
+      <mesh geometry={backingGeometry} material={backingMaterial} renderOrder={11} frustumCulled={false} raycast={() => null} />
+    </mesh>
   );
 }

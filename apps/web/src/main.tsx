@@ -1,4 +1,4 @@
-import React, { Suspense, lazy } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import ReactDOM from 'react-dom/client';
 import { io } from 'socket.io-client';
 import { AnnotationWorkspaceStore, LiveModelSessionController, LiveWorkspaceShell } from './app/index.ts';
@@ -10,6 +10,7 @@ import { CollaborationWorkspace } from './features/annotations/CollaborationWork
 import { demoModelUrl } from './viewport/demo-model-url.ts';
 import type { PinMoveRequest } from './viewport/pin-drag-session.ts';
 import { createPinMoveSaver } from './viewport/pin-move-save.ts';
+import type { PinScreenPos } from './viewport/pin-projection.ts';
 import { ThreeViewportBridge } from './viewport/ThreeViewportBridge.ts';
 import { ViewportErrorBoundary } from './viewport/ViewportErrorBoundary.ts';
 
@@ -38,8 +39,44 @@ function createSocket(token: string) {
   return { socket: socket as unknown as SocketLike, disconnect: () => socket.disconnect() };
 }
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
+/** A pin under the pointer, in pixels from the top-left corner of the viewer. */
+type PinHover = Pick<PinScreenPos, 'annotationId' | 'x' | 'y'>;
+
+/** Holds the hover and popover state shared by the 3D canvas and the 2D workspace, which never import each other (R4). */
+function SpriterApp() {
+  const [canvasHoveredPin, setCanvasHoveredPin] = useState<PinHover | null>(null);
+  const [sidebarHoveredPinId, setSidebarHoveredPinId] = useState<string | null>(null);
+  const [selectedPinScreenPos, setSelectedPinScreenPos] = useState<PinScreenPos | null>(null);
+  const [pinPopoverOpen, setPinPopoverOpen] = useState(false);
+  const [isDraggingPin, setIsDraggingPin] = useState(false);
+
+  const handlePinHoverChange = useCallback((hover: PinHover | null) => setCanvasHoveredPin(hover), []);
+  const handleSidebarPinHover = useCallback((annotationId: string | null) => setSidebarHoveredPinId(annotationId), []);
+  const handleSelectedPinScreenPos = useCallback((pos: PinScreenPos | null) => setSelectedPinScreenPos(pos), []);
+  const handlePinDragStateChange = useCallback((dragging: boolean) => setIsDraggingPin(dragging), []);
+  const handleDismissPinPopover = useCallback(() => setPinPopoverOpen(false), []);
+  const handleCanvasPinClick = useCallback(() => {
+    // While a new pin is being placed the popover is hidden; opening it now would show it on that new pin later.
+    if (bridge.getSnapshot().placementMode || store.getPendingPick()) return;
+    setPinPopoverOpen(true);
+  }, []);
+
+  const resetPinOverlays = useCallback(() => {
+    setCanvasHoveredPin(null);
+    setSidebarHoveredPinId(null);
+    setSelectedPinScreenPos(null);
+    setPinPopoverOpen(false);
+    setIsDraggingPin(false);
+  }, []);
+
+  // The new pin is selected once it is saved: a popover left open would jump onto it.
+  useEffect(() => bridge.subscribe(() => {
+    if (!bridge.getSnapshot().placementMode) return;
+    setPinPopoverOpen(false);
+    setCanvasHoveredPin(null);
+  }), []);
+
+  return (
     <LiveWorkspaceShell
       controller={modelSession}
       renderViewport={({ modelId: activeModelId, modelUrl, urlRefreshCount, onRequestNewUrl, onNotice }) => (
@@ -55,6 +92,12 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
               onNotice={onNotice}
               onPinMoveRequested={onPinMoveRequested}
               onPinDragStart={pinMoves.beginDrag}
+              hoveredPinId={sidebarHoveredPinId}
+              onPinHoverChange={handlePinHoverChange}
+              onSelectedPinScreenPos={handleSelectedPinScreenPos}
+              onCanvasPinClick={handleCanvasPinClick}
+              onCanvasEmptyClick={handleDismissPinPopover}
+              onPinDragStateChange={handlePinDragStateChange}
             />
           </Suspense>
         </ViewportErrorBoundary>
@@ -71,12 +114,30 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
           mode={mode}
           createSocket={mode === 'live' ? createSocket : undefined}
           viewport={viewport}
-          onModelUploaded={onModelUploaded}
+          onModelUploaded={(model, localObjectUrl) => {
+            resetPinOverlays();
+            onModelUploaded(model, localObjectUrl);
+          }}
           onSelectModel={onSelectModel}
-          onLogoutReset={onLogoutReset}
+          onLogoutReset={() => {
+            resetPinOverlays();
+            onLogoutReset();
+          }}
           onDismissModelNotice={onDismissViewportNotice}
+          hoveredPin={canvasHoveredPin}
+          onSidebarPinHover={handleSidebarPinHover}
+          selectedPinScreenPos={selectedPinScreenPos}
+          pinPopoverOpen={pinPopoverOpen}
+          onDismissPinPopover={handleDismissPinPopover}
+          isDraggingPin={isDraggingPin}
         />
       )}
     />
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <SpriterApp />
   </React.StrictMode>,
 );

@@ -1,4 +1,7 @@
-import { type ReactNode, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  type ReactNode, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
+} from 'react';
+import { flushSync } from 'react-dom';
 import {
   ALLOWED_TRANSITIONS,
   type AnnotationDomainSnapshot,
@@ -7,6 +10,7 @@ import {
   type ExportFileV1,
   type ImportItemError,
   type ModelSummaryDto,
+  type UserRole,
   canActorModifyAnnotation,
   evaluateAnnotationMutation,
   validateExportPayload,
@@ -20,8 +24,8 @@ import { AnnotationThreadPanelController } from './AnnotationThreadController.ts
 import { fetchLatestAnnotation } from './latest-annotation.ts';
 import type { WorkspaceApiPort } from './workspace-ports.ts';
 import {
-  annotationListMessage, annotationTitle, countAnnotationsByStatus, displayName, formatDate, initials,
-  matchesAnnotationQuery, nextVisibleAnnotationId, statusLabels, workspaceShortcut,
+  annotationListMessage, annotationTitle, avatarTone, computeFloatingCardPosition, countAnnotationsByStatus, displayName,
+  formatDate, initials, matchesAnnotationQuery, nextVisibleAnnotationId, shortDisplayName, statusLabels, workspaceShortcut,
 } from './annotation-view.ts';
 import './collaboration.css';
 
@@ -65,7 +69,58 @@ function statusChangeError(error: unknown): string {
 }
 
 function Avatar({ name }: { name: string }) {
-  return <span className="avatar avatar--mint" aria-hidden="true">{initials(name)}</span>;
+  return <span className={`avatar avatar--${avatarTone(name)}`} aria-hidden="true">{initials(name)}</span>;
+}
+
+const iconPaths = {
+  arrow: 'M3 8h10M9 4l4 4-4 4',
+  export: 'M8 10V2M5 5l3-3 3 3M2.5 9.5v3a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-3',
+  focus: 'M2.5 5.5v-3h3M10.5 2.5h3v3M13.5 10.5v3h-3M5.5 13.5h-3v-3M8 6.4a1.6 1.6 0 1 0 0 3.2 1.6 1.6 0 0 0 0-3.2Z',
+  import: 'M8 2v8M5 7l3 3 3-3M2.5 9.5v3a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-3',
+  model: 'm8 1.8 5.4 3.1v6.2L8 14.2l-5.4-3.1V4.9L8 1.8ZM2.6 4.9 8 8l5.4-3.1M8 8v6.2',
+  pin: 'M8 14.2S3.2 10 3.2 6.5a4.8 4.8 0 0 1 9.6 0C12.8 10 8 14.2 8 14.2ZM8 8.1a1.6 1.6 0 1 0 0-3.2 1.6 1.6 0 0 0 0 3.2Z',
+  sidebar: 'M3.5 2.5h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1ZM10 2.5v11',
+  search: 'M7 12A5 5 0 1 0 7 2a5 5 0 0 0 0 10ZM10.6 10.6 14 14',
+} as const;
+
+function Icon({ name }: { name: keyof typeof iconPaths }) {
+  return <svg className="icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={iconPaths[name]} /></svg>;
+}
+
+type ElementSize = { width: number; height: number };
+const unknownSize: ElementSize = { width: 0, height: 0 };
+
+/** Layout size of an element, measured before paint and kept up to date. Pass the setter as the element's ref. */
+function useElementSize(): [ElementSize, (element: HTMLElement | null) => void] {
+  const [element, setElement] = useState<HTMLElement | null>(null);
+  const [size, setSize] = useState(unknownSize);
+  useLayoutEffect(() => {
+    if (!element) return;
+    const measure = () => {
+      const { offsetWidth: width, offsetHeight: height } = element;
+      setSize((current) => current.width === width && current.height === height ? current : { width, height });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [element]);
+  return [size, setElement];
+}
+
+function pinNumber(index: number): string {
+  return String(index + 1).padStart(2, '0');
+}
+
+/** Space kept free for the viewer's top line, footer and side edges. */
+const floatingMargin = { top: 64, bottom: 68, side: 18 };
+/** With the sidebar hidden, the floating controls take the space under the top line. */
+const floatingMarginBelowControls = { ...floatingMargin, top: 108 };
+
+const roleLabels: Record<UserRole, string> = { PROJECT_LEAD: 'Lead', REVIEWER: 'Reviewer' };
+
+function CoordinateChip({ position }: { position: readonly [number, number, number] }) {
+  return <span className="coord-chip"><span className="sr-only">Tọa độ: </span>{position.map((value, index) => <span key={index}><b>{'XYZ'[index]}</b> {value.toFixed(2)}</span>)}</span>;
 }
 
 function StatusBadge({ status }: { status: AnnotationStatus }) {
@@ -128,6 +183,15 @@ export interface CollaborationWorkspaceProps {
   onDemoPick?: () => void;
   /** Real 3D viewer (Stream B <ModelViewport />). When absent, the placeholder is shown. */
   viewport?: ReactNode;
+  /** Pin under the pointer, in pixels from the top-left corner of the viewer. */
+  hoveredPin?: { annotationId: string; x: number; y: number } | null;
+  /** The pointer entered or left a pin row of the sidebar. */
+  onSidebarPinHover?: (annotationId: string | null) => void;
+  /** Where the selected pin is drawn, in pixels from the top-left corner of the viewer. */
+  selectedPinScreenPos?: { annotationId: string; x: number; y: number; visible: boolean } | null;
+  pinPopoverOpen?: boolean;
+  onDismissPinPopover?: () => void;
+  isDraggingPin?: boolean;
 }
 
 export function CollaborationWorkspace(props: CollaborationWorkspaceProps) {
@@ -168,6 +232,7 @@ function WorkspaceSignIn({ api, onSignIn }: {
 
   return <div className="auth-screen"><form className="auth-card" onSubmit={(event) => void submitAuth(event)}>
     <div className="brand"><span className="brand__mark"><span /></span><span>spriter<span className="brand__period">.</span></span></div>
+    <p className="auth-card__tagline">Đánh giá mô hình 3D glTF/GLB cộng tác thời gian thực</p>
     <p className="eyebrow">KHÔNG GIAN CỘNG TÁC</p>
     <h1>{authMode === 'login' ? 'Đăng nhập để review' : 'Tạo tài khoản review'}</h1>
     {authMode === 'register' && <label>Họ tên<input required value={authName} onChange={(event) => setAuthName(event.target.value)} autoComplete="name" /></label>}
@@ -182,6 +247,7 @@ function WorkspaceSignIn({ api, onSignIn }: {
 function SignedInWorkspace({
   api, store, bridge, modelId, modelName, modelNotice, modelUrlError, onDismissModelNotice,
   onModelUploaded, onLogoutReset, mode, createSocket, onDemoPick, viewport, session, onSignOut,
+  hoveredPin, onSidebarPinHover, selectedPinScreenPos, pinPopoverOpen = false, onDismissPinPopover, isDraggingPin = false,
 }: CollaborationWorkspaceProps & {
   session: AuthSessionResponseDto;
   onSignOut: () => void;
@@ -213,6 +279,13 @@ function SignedInWorkspace({
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploadError, setUploadError] = useState('');
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [viewerSize, viewerRef] = useElementSize();
+  const [hoverPillSize, hoverPillRef] = useElementSize();
+  const [popoverSize, popoverRef] = useElementSize();
+  const sidebarRef = useRef<HTMLElement>(null);
+  const sidebarToggleRef = useRef<HTMLButtonElement>(null);
+  const detailsRef = useRef<HTMLElement>(null);
   const importInputRef = useRef<HTMLInputElement>(null);
   const annotationListRef = useRef<HTMLDivElement>(null);
   const filterRef = useRef<HTMLSelectElement>(null);
@@ -233,7 +306,8 @@ function SignedInWorkspace({
   const visible = useMemo(() => matches
     .filter((item) => filter === 'ALL' || item.status === filter)
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)), [matches, filter]);
-  const selectedIsVisible = visible.some((item) => item.id === selected?.id);
+  const selectedIndex = visible.findIndex((item) => item.id === selected?.id);
+  const selectedIsVisible = selectedIndex >= 0;
   const listMessage = annotationListMessage(isLoadingAnnotations, annotationLoadError,
     annotations.length, visible.length);
   const selectedHasConflict = selected !== undefined && conflicts.has(selected.id);
@@ -241,6 +315,18 @@ function SignedInWorkspace({
   const visibleConflict = conflictedPins.find((item) => item.id === conflictDialogId);
   const activeConflict = visibleConflict && conflicts.get(visibleConflict.id);
   const dialogOpen = Boolean(visibleConflict || pendingImport || importErrors || showUpload);
+
+  const canShowPinOverlays = viewerSize.width > 0 && !placementArmed && !pendingPick && !isDraggingPin && !dialogOpen;
+  const overlayMargin = sidebarOpen ? floatingMargin : floatingMarginBelowControls;
+  const popoverAnchor = canShowPinOverlays && pinPopoverOpen && selectedIsVisible && selectedPinScreenPos?.visible &&
+    selectedPinScreenPos.annotationId === selected?.id ? selectedPinScreenPos : null;
+  const popoverPosition = popoverAnchor &&
+    computeFloatingCardPosition(popoverAnchor, viewerSize, popoverSize, overlayMargin);
+  const hoveredIndex = hoveredPin ? visible.findIndex((item) => item.id === hoveredPin.annotationId) : -1;
+  const previewPin = canShowPinOverlays && !(pinPopoverOpen && selected?.id === hoveredPin?.annotationId)
+    ? visible[hoveredIndex] : undefined;
+  const previewPosition = previewPin && hoveredPin &&
+    computeFloatingCardPosition(hoveredPin, viewerSize, hoverPillSize, overlayMargin, { gap: 16, prefer: ['top', 'bottom'] });
 
   useEffect(() => { api.setAccessToken(session.accessToken); }, [api, session]);
 
@@ -307,7 +393,11 @@ function SignedInWorkspace({
     onSignOut();
   }
 
-  useEffect(() => { if (pendingPick) setPlacementArmed(false); }, [pendingPick]);
+  useEffect(() => {
+    if (!pendingPick) return;
+    setPlacementArmed(false);
+    setSidebarOpen(true); // the form for the new pin is in the sidebar
+  }, [pendingPick]);
 
   useEffect(() => {
     if (conflictedPins.length === conflicts.size) return;
@@ -402,6 +492,42 @@ function SignedInWorkspace({
     if (!selected || working || selectedHasConflict || !selectedIsVisible) return;
     const controller = new AnnotationThreadPanelController(selected, api, { onAnnotationUpdated: () => {} });
     await saveStatus(controller, () => controller.updateStatus(status));
+  }
+
+  /** Shared by the sidebar and the popover, so both always allow the same status changes for the same reasons. */
+  function statusTransition(pin: AnnotationDomainSnapshot, target: AnnotationStatus) {
+    const check = evaluateAnnotationMutation(pin, { status: target });
+    const canArchive = target !== 'ARCHIVED' || canActorModifyAnnotation(session.user, pin, 'ARCHIVE');
+    const reason = canArchive ? check.reasonCode : 'FORBIDDEN_OPERATION';
+    return {
+      disabled: working || selectedHasConflict || !check.allowed || !canArchive,
+      description: reason ? policyMessage(reason) : working ? 'Đang xử lý thao tác.' :
+        selectedHasConflict ? 'Hãy xử lý xung đột phiên bản của pin này trước.' : undefined,
+    };
+  }
+
+  function resolutionHint(pin: AnnotationDomainSnapshot): string | undefined {
+    if (!ALLOWED_TRANSITIONS[pin.status].includes('RESOLVED')) return;
+    const check = evaluateAnnotationMutation(pin, { status: 'RESOLVED' });
+    return check.allowed ? undefined : policyMessage(check.reasonCode);
+  }
+
+  function toggleSidebar() {
+    if (sidebarOpen) {
+      // A hidden row sends no mouseleave, and hidden controls cannot keep the focus.
+      onSidebarPinHover?.(null);
+      if (sidebarRef.current?.contains(document.activeElement)) sidebarToggleRef.current?.focus();
+    }
+    setSidebarOpen(!sidebarOpen);
+  }
+
+  function openPinDetails() {
+    flushSync(() => {
+      setSidebarOpen(true);
+      onDismissPinPopover?.();
+    });
+    detailsRef.current?.scrollIntoView({ block: 'nearest' });
+    detailsRef.current?.focus({ preventScroll: true });
   }
 
   function acceptServer() {
@@ -520,6 +646,7 @@ function SignedInWorkspace({
   }
 
   function restoreConflictFocus() {
+    if (!sidebarOpen) { sidebarToggleRef.current?.focus(); return; }
     const target = annotationListRef.current?.querySelector<HTMLButtonElement>('[tabindex="0"]') ??
       filterRef.current;
     target?.focus();
@@ -538,11 +665,14 @@ function SignedInWorkspace({
       });
       if (shortcut === 'cancel') {
         if (placementArmed || pendingPick) cancelPlacement();
+        else if (pinPopoverOpen) onDismissPinPopover?.();
         else if (store.getSelectedId()) store.selectAnnotation(null, false);
         else return;
       } else if (shortcut === 'place') {
         if (working || placementArmed || pendingPick) return;
         armPlacement();
+      } else if (shortcut === 'toggle-sidebar') {
+        toggleSidebar();
       } else if (shortcut === 'next' || shortcut === 'previous') {
         const focusedOption = target instanceof Element
           ? target.closest<HTMLButtonElement>('button[role="option"]')
@@ -560,10 +690,34 @@ function SignedInWorkspace({
     }
     window.addEventListener('keydown', handleWorkspaceKeyDown);
     return () => window.removeEventListener('keydown', handleWorkspaceKeyDown);
-  }, [placementArmed, pendingPick, sessionSignal, working, store, bridge, dialogOpen, visible]);
+  }, [placementArmed, pendingPick, sessionSignal, working, store, bridge, dialogOpen, visible, sidebarOpen,
+    pinPopoverOpen, onDismissPinPopover, onSidebarPinHover]);
 
   const attemptedSnapshot = activeConflict?.controller.getSnapshot();
   const pendingStatus = activeConflict?.controller.getPendingStatusAttempt();
+
+  // Shown in the sidebar, or over the viewer while the sidebar is hidden, so an error is never missed.
+  const notices = <>
+    {activeError && <div className="notice notice--error">
+      <span role="alert">{activeError}</span>
+      <button type="button" onClick={() => workspaceError ? setWorkspaceError('') : setRealtimeError(null)} aria-label="Đóng thông báo lỗi">×</button>
+    </div>}
+    {modelUrlError && <div className="notice notice--error"><span role="alert">{modelUrlError}</span></div>}
+    {modelNotice && <div className="notice">
+      <span role="status">{modelNotice}</span>
+      {onDismissModelNotice && <button type="button" onClick={onDismissModelNotice} aria-label="Đóng thông báo 3D">×</button>}
+    </div>}
+    {notice && <div className="notice">
+      <span role="status">{notice}</span>
+      <button type="button" onClick={() => setNotice('')} aria-label="Đóng thông báo">×</button>
+    </div>}
+    {conflictedPins.map((pin) => <div className="notice" key={pin.id}>
+      <div>
+        <span role="status">Pin có xung đột phiên bản: {annotationTitle(pin)}</span>
+        <button type="button" className="notice-link" onClick={() => setConflictDialogId(pin.id)}>Xem xung đột</button>
+      </div>
+    </div>)}
+  </>;
 
   return <div className="app-shell">
     <header className="topbar">
@@ -572,15 +726,22 @@ function SignedInWorkspace({
       <div className="project-title"><span>Không gian đánh giá</span><strong>{activeModelName}</strong></div>
       <div className="topbar__spacer" />
       <span className="demo-pill"><span /> {mode === 'demo' ? 'Dữ liệu mẫu' : 'API trực tiếp'}</span>
-      <button className="toolbar-button" type="button" onClick={() => void exportJson()} disabled={working}>Xuất JSON</button>
-      <button className="toolbar-button" type="button" onClick={() => importInputRef.current?.click()} disabled={working}>Nhập JSON</button>
+      <button className="toolbar-button" type="button" onClick={() => void exportJson()} disabled={working}><Icon name="export" /><span>Xuất JSON</span></button>
+      <button className="toolbar-button" type="button" onClick={() => importInputRef.current?.click()} disabled={working}><Icon name="import" /><span>Nhập JSON</span></button>
       <input ref={importInputRef} className="sr-only" tabIndex={-1} type="file" accept=".json,application/json" aria-label="Chọn file JSON để nhập" onChange={(event) => void readImport(event.target.files?.[0])} />
-      <button className="toolbar-button" type="button" onClick={() => setShowUpload(true)}>{isUploadingModel ? 'Đang tải model…' : 'Tải model'}</button>
-      <button className="avatar avatar--mint avatar-button" type="button" title="Đăng xuất" aria-label={`Đăng xuất ${session.user.name}`} onClick={signOut}>{initials(session.user.name)}</button>
+      <button className="toolbar-button" type="button" onClick={() => setShowUpload(true)}><Icon name="model" /><span>{isUploadingModel ? 'Đang tải model…' : 'Tải model'}</span></button>
+      <button ref={sidebarToggleRef} className="toolbar-button sidebar-toggle" type="button" onClick={toggleSidebar} aria-expanded={sidebarOpen} aria-controls="workspace-sidebar" aria-keyshortcuts="B" title={sidebarOpen ? 'Ẩn thanh bên (B)' : 'Hiện thanh bên (B)'}><Icon name="sidebar" /><span className="sidebar-toggle__label">{sidebarOpen ? 'Ẩn bảng' : 'Hiện bảng'}</span></button>
+      <div className="topbar__user">
+        <span className="user-chip" title={session.user.name}>
+          <span className="user-chip__name">{shortDisplayName(session.user.name)}</span>
+          <span className="role-pill" data-role={session.user.role}>{roleLabels[session.user.role]}</span>
+        </span>
+        <button className={`avatar avatar--${avatarTone(session.user.name)} avatar-button`} type="button" title="Đăng xuất" aria-label={`Đăng xuất ${session.user.name}`} onClick={signOut}>{initials(session.user.name)}</button>
+      </div>
     </header>
 
-    <main className="workspace">
-      <section className="viewer" aria-label="Vùng dành cho 3D viewer">
+    <main className={`workspace${sidebarOpen ? '' : ' workspace--sidebar-collapsed'}`}>
+      <section ref={viewerRef} className="viewer" aria-label="Vùng dành cho 3D viewer">
         <div className="viewer__topline"><span className="viewer__label"><span className="viewer__label-dot" /> VIEWPORT</span><span>{viewport ? '3D viewer' : mode === 'demo' ? 'FakeViewportBridge' : 'Chờ viewer của nhóm'}</span></div>
         {viewport ? (
           <div className="viewer__canvas">{viewport}</div>
@@ -593,39 +754,65 @@ function SignedInWorkspace({
           </div>
         )}
         <div className="viewer__footer"><span>SPRITER / COLLABORATION UI</span><span>{annotations.length} pin trong workspace</span></div>
+
+        {!sidebarOpen && <div className="viewer__floating-controls">
+          <div className="viewer__floating-buttons">
+            <button type="button" className="floating-pill" onClick={toggleSidebar}><Icon name="sidebar" /><span>Hiện bảng</span><span className="floating-pill__count">{annotations.length}</span></button>
+            <button type="button" className="floating-pill floating-pill--primary" onClick={armPlacement} disabled={working || placementArmed || Boolean(pendingPick)}>+ Thêm pin</button>
+          </div>
+          {notices}
+        </div>}
+
+        {/* Repeats what the sidebar row already says, so it is hidden from assistive technology. */}
+        {previewPin && previewPosition && <div ref={hoverPillRef} className="pin-hover-pill" data-pin-status={previewPin.status} data-placement={previewPosition.placement} style={{ left: previewPosition.left, top: previewPosition.top }} aria-hidden="true">
+          <div className="pin-hover-pill__title"><span className="pin-index">#{pinNumber(hoveredIndex)}</span><span className="pin-dot" /><strong>{annotationTitle(previewPin)}</strong></div>
+          <div className="pin-hover-pill__meta"><span>{previewPin.meshName ?? `${previewPin.comments.length} bình luận`}</span><span>Nhấn để xem nhanh</span></div>
+        </div>}
+
+        {selected && popoverPosition && <div ref={popoverRef} key={selected.id} className="pin-popover" role="region" aria-label="Tổng quan nhanh pin" data-pin-status={selected.status} data-placement={popoverPosition.placement} style={{ left: popoverPosition.left, top: popoverPosition.top, maxHeight: viewerSize.height - overlayMargin.top - overlayMargin.bottom }}>
+          <div className="pin-popover__header">
+            <span className="pin-index">#{pinNumber(selectedIndex)}</span>
+            <StatusBadge status={selected.status} />
+            <span className="pin-popover__version">v{selected.version}</span>
+            <span className="pin-popover__mesh" title={selected.meshName}>{selected.meshName ?? 'Pin 3D'}</span>
+            <button type="button" className="pin-popover__close" onClick={() => onDismissPinPopover?.()} aria-label="Đóng hộp xem nhanh">×</button>
+          </div>
+          <p className="pin-popover__title">{annotationTitle(selected)}</p>
+          <div className="pin-popover__meta">
+            <Avatar name={displayName(selected.authorName, selected.authorId)} />
+            <span className="pin-popover__author">{shortDisplayName(displayName(selected.authorName, selected.authorId))}</span>
+            <span className="pin-popover__comments">{selected.comments.length} bình luận</span>
+          </div>
+          <CoordinateChip position={selected.position} />
+          {selectedHasConflict && <div className="pin-popover__conflict"><span>Pin có xung đột phiên bản.</span><button type="button" onClick={() => setConflictDialogId(selected.id)}>Xem xung đột</button></div>}
+          {ALLOWED_TRANSITIONS[selected.status].length > 0 && <div className="pin-popover__actions" role="group" aria-label="Chuyển trạng thái nhanh">
+            {ALLOWED_TRANSITIONS[selected.status].map((target) => {
+              const { disabled, description } = statusTransition(selected, target);
+              return <button key={target} type="button" className="pin-popover__status" data-pin-status={target} disabled={disabled} title={description}
+                aria-label={`Thao tác nhanh: chuyển pin sang ${statusLabels[target]}`} onClick={() => void changeStatus(target)}><span className="pin-dot" />{statusLabels[target]}</button>;
+            })}
+          </div>}
+          {resolutionHint(selected) && <p className="pin-popover__hint">{resolutionHint(selected)}</p>}
+          <div className="pin-popover__footer">
+            <button type="button" onClick={() => store.selectAnnotation(selected.id, true)}><Icon name="focus" />Tập trung góc nhìn</button>
+            <button type="button" onClick={openPinDetails}>Mở chi tiết<Icon name="arrow" /></button>
+          </div>
+        </div>}
       </section>
 
-      <aside className="sidebar" aria-label="Annotations">
+      <aside ref={sidebarRef} id="workspace-sidebar" className="sidebar" aria-label="Annotations" hidden={!sidebarOpen}>
         <div className="sidebar__header">
           <h2>Annotations <span>{annotations.length}</span></h2>
-          <button type="button" className="primary-button" onClick={armPlacement} disabled={working || placementArmed || Boolean(pendingPick)} aria-label="Thêm annotation bằng cách chọn bề mặt 3D" aria-keyshortcuts="N">+ Thêm annotation</button>
+          <button type="button" className="primary-button" onClick={armPlacement} disabled={working || placementArmed || Boolean(pendingPick)} aria-label="Thêm annotation bằng cách chọn bề mặt 3D" aria-keyshortcuts="N"><Icon name="pin" /><span>+ Thêm annotation</span><kbd aria-hidden="true">N</kbd></button>
         </div>
         <div className="sidebar__controls">
-          <label className="search-field"><span className="sr-only">Tìm pin theo nội dung</span><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Tìm pin..." /></label>
+          <label className="search-field"><Icon name="search" /><span className="sr-only">Tìm pin theo nội dung</span><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Tìm pin..." /></label>
           <div className="filter-field"><select ref={filterRef} value={filter} onChange={(event) => setFilter(event.target.value as Filter)} aria-label="Lọc pin theo trạng thái"><option value="ALL">Tất cả trạng thái</option>{(Object.keys(statusLabels) as AnnotationStatus[]).map((status) => <option key={status} value={status}>{statusLabels[status]}</option>)}</select></div>
           <div className="status-counts" role="group" aria-label="Số pin theo trạng thái">
             {(Object.keys(statusLabels) as AnnotationStatus[]).map((status) => <button key={status} type="button" className="status-count" data-pin-status={status} aria-label={`${statusLabels[status]}: ${statusCounts[status]} pin`} aria-pressed={filter === status} onClick={() => setFilter(filter === status ? 'ALL' : status)}><span>{statusLabels[status]}</span><strong>{statusCounts[status]}</strong></button>)}
           </div>
         </div>
-        {activeError && <div className="notice notice--error">
-          <span role="alert">{activeError}</span>
-          <button type="button" onClick={() => workspaceError ? setWorkspaceError('') : setRealtimeError(null)} aria-label="Đóng thông báo lỗi">×</button>
-        </div>}
-        {modelUrlError && <div className="notice notice--error"><span role="alert">{modelUrlError}</span></div>}
-        {modelNotice && <div className="notice">
-          <span role="status">{modelNotice}</span>
-          {onDismissModelNotice && <button type="button" onClick={onDismissModelNotice} aria-label="Đóng thông báo 3D">×</button>}
-        </div>}
-        {notice && <div className="notice">
-          <span role="status">{notice}</span>
-          <button type="button" onClick={() => setNotice('')} aria-label="Đóng thông báo">×</button>
-        </div>}
-        {conflictedPins.map((pin) => <div className="notice" key={pin.id}>
-          <div>
-            <span role="status">Pin có xung đột phiên bản: {annotationTitle(pin)}</span>
-            <button type="button" className="notice-link" onClick={() => setConflictDialogId(pin.id)}>Xem xung đột</button>
-          </div>
-        </div>)}
+        {sidebarOpen && notices}
         <div className="list-section"><div className="section-heading"><h3>Danh sách pin</h3><span>{visible.length} pin</span></div>
           {listMessage?.kind === 'error' && <div className="list-message list-message--error">
             <p role="alert">{listMessage.text}</p>
@@ -637,23 +824,18 @@ function SignedInWorkspace({
           </div>}
           {listMessage && listMessage.kind !== 'error' && <p className="list-message" role="status">{listMessage.text}</p>}
           <div ref={annotationListRef} className="annotation-list" role="listbox" aria-label="Danh sách pin" aria-busy={isLoadingAnnotations} aria-keyshortcuts="ArrowUp ArrowDown J K">
-            {visible.map((item, index) => <button type="button" role="option" data-annotation-id={item.id} key={item.id} className={`annotation-item${selected?.id === item.id ? ' annotation-item--selected' : ''}`} aria-selected={selected?.id === item.id} tabIndex={selected?.id === item.id || (!selectedIsVisible && index === 0) ? 0 : -1} onClick={() => store.selectAnnotation(item.id, true)}>
-              <span className="pin-marker">{String(index + 1).padStart(2, '0')}</span>
-              <span className="annotation-item__body"><span className="annotation-item__title">{annotationTitle(item)}</span><span className="annotation-item__meta"><Avatar name={displayName(item.authorName, item.authorId)} />{displayName(item.authorName, item.authorId)}</span></span>
+            {visible.map((item, index) => <button type="button" role="option" data-annotation-id={item.id} key={item.id} className={`annotation-item${selected?.id === item.id ? ' annotation-item--selected' : ''}${hoveredPin?.annotationId === item.id ? ' annotation-item--hovered' : ''}`} aria-selected={selected?.id === item.id} tabIndex={selected?.id === item.id || (!selectedIsVisible && index === 0) ? 0 : -1} onClick={() => store.selectAnnotation(item.id, true)} onMouseEnter={() => onSidebarPinHover?.(item.id)} onMouseLeave={() => onSidebarPinHover?.(null)}>
+              <span className="pin-marker">{pinNumber(index)}</span>
+              <span className="annotation-item__body"><span className="annotation-item__title">{annotationTitle(item)}</span><span className="annotation-item__meta"><Avatar name={displayName(item.authorName, item.authorId)} /><span className="annotation-item__author">{displayName(item.authorName, item.authorId)}</span></span></span>
               <span className="annotation-item__right"><StatusBadge status={item.status} /><span className="comment-count">{item.comments.length} bình luận</span></span>
             </button>)}
           </div>
         </div>
-        <section className="details-section" aria-label="Chi tiết pin"><div className="section-heading"><h3>Chi tiết pin</h3><span>{selected && selectedIsVisible ? `v${selected.version}` : '—'}</span></div>
-          {pendingPick ? <form className="details-content" onSubmit={(event) => void createAnnotation(event)}><p className="eyebrow">PIN MỚI</p><h3>Thêm góp ý tại điểm đã chọn</h3><p className="details-description">Vị trí: {pendingPick.position.map((n) => n.toFixed(2)).join(', ')} · {pendingPick.meshName ?? 'Bề mặt 3D'}</p><label className="form-field">Bình luận đầu tiên<textarea required value={initialComment} onChange={(event) => setInitialComment(event.target.value)} rows={4} placeholder="Mô tả điều cần xem lại..." /></label><div className="actions"><button type="submit" className="primary-button" disabled={working || !initialComment.trim()}>Lưu pin</button><button type="button" className="secondary-button" onClick={cancelPlacement}>Hủy</button></div></form>
-          : selected && selectedIsVisible ? <div className="details-content"><div className="details-heading"><span className="eyebrow">{selected.meshName ?? 'PIN 3D'}</span><StatusBadge status={selected.status} /></div><h3>{annotationTitle(selected)}</h3><p className="details-description">Tọa độ: {selected.position.map((n) => n.toFixed(2)).join(', ')} · Cập nhật {formatDate(selected.updatedAt)}</p><div className="details-author"><Avatar name={displayName(selected.authorName, selected.authorId)} /><span><strong>{displayName(selected.authorName, selected.authorId)}</strong><small>Tạo ngày {formatDate(selected.createdAt)}</small></span></div>
+        <section ref={detailsRef} className="details-section" aria-label="Chi tiết pin" tabIndex={-1}><div className="section-heading"><h3>Chi tiết pin</h3><span>{selected && selectedIsVisible ? `v${selected.version}` : '—'}</span></div>
+          {pendingPick ? <form className="details-content" onSubmit={(event) => void createAnnotation(event)}><p className="eyebrow">PIN MỚI</p><h3>Thêm góp ý tại điểm đã chọn</h3><div className="details-meta"><CoordinateChip position={pendingPick.position} /><span>{pendingPick.meshName ?? 'Bề mặt 3D'}</span></div><label className="form-field">Bình luận đầu tiên<textarea required value={initialComment} onChange={(event) => setInitialComment(event.target.value)} rows={4} placeholder="Mô tả điều cần xem lại..." /></label><div className="actions"><button type="submit" className="primary-button" disabled={working || !initialComment.trim()}>Lưu pin</button><button type="button" className="secondary-button" onClick={cancelPlacement}>Hủy</button></div></form>
+          : selected && selectedIsVisible ? <div className="details-content"><div className="details-heading"><span className="eyebrow">{selected.meshName ?? 'PIN 3D'}</span><StatusBadge status={selected.status} /></div><h3>{annotationTitle(selected)}</h3><div className="details-meta"><CoordinateChip position={selected.position} /><span>Cập nhật {formatDate(selected.updatedAt)}</span></div><div className="details-author"><Avatar name={displayName(selected.authorName, selected.authorId)} /><span><strong>{displayName(selected.authorName, selected.authorId)}</strong><small>Tạo ngày {formatDate(selected.createdAt)}</small></span></div>
               <div className="status-actions"><h4>Chuyển trạng thái</h4><div className="actions">{ALLOWED_TRANSITIONS[selected.status].map((target) => {
-                const check = evaluateAnnotationMutation(selected, { status: target });
-                const canArchive = target !== 'ARCHIVED' || canActorModifyAnnotation(session.user, selected, 'ARCHIVE');
-                const reason = canArchive ? check.reasonCode : 'FORBIDDEN_OPERATION';
-                const disabled = working || selectedHasConflict || !check.allowed || !canArchive;
-                const description = reason ? policyMessage(reason) : working ? 'Đang xử lý thao tác.' :
-                  selectedHasConflict ? 'Hãy xử lý xung đột phiên bản của pin này trước.' : undefined;
+                const { disabled, description } = statusTransition(selected, target);
                 const descriptionId = `${statusDescriptionId}-${target}`;
                 return <div key={target}>
                   <button type="button" className="secondary-button" disabled={disabled} aria-disabled={disabled}
@@ -664,7 +846,7 @@ function SignedInWorkspace({
                   {description && <span className="sr-only" id={descriptionId}>{description}</span>}
                 </div>;
               })}{selected.status === 'ARCHIVED' && <span className="muted-text">Pin đã lưu trữ.</span>}</div>
-              {ALLOWED_TRANSITIONS[selected.status].includes('RESOLVED') && !evaluateAnnotationMutation(selected, { status: 'RESOLVED' }).allowed && <p className="policy-hint">{policyMessage(evaluateAnnotationMutation(selected, { status: 'RESOLVED' }).reasonCode)}</p>}
+              {resolutionHint(selected) && <p className="policy-hint">{resolutionHint(selected)}</p>}
               </div>
               <div className="comments-heading"><h4>Bình luận <span>{selected.comments.length}</span></h4></div>
               <div className="comments-list">{selected.comments.length === 0 ? <p className="empty-comments">Chưa có bình luận.</p> : selected.comments.map((comment) => <article className="comment" key={comment.id}><Avatar name={displayName(comment.authorName, comment.authorId)} /><div className="comment__body"><div className="comment__heading"><strong>{displayName(comment.authorName, comment.authorId)}</strong><time dateTime={comment.createdAt}>{formatDate(comment.createdAt)}</time></div><p>{comment.content}</p></div></article>)}</div>
