@@ -4,9 +4,11 @@ import type { AnnotationDomainSnapshot, RoomJoinAck, RoomJoinPayload, ServerReal
 import { AnnotationWorkspaceStore } from '../src/app/annotation-store.ts';
 import { FakeWorkspaceApi } from '../src/adapters/fake-workspace-api.ts';
 import { ApiClientError, HttpAnnotationApi } from '../src/adapters/http-annotation-api.ts';
+import { createModelDownloadFetch } from '../src/adapters/model-download.ts';
 import { ModelUploadService } from '../src/adapters/model-upload.ts';
 import { SocketRealtimeAdapter, type SocketLike } from '../src/adapters/socket-realtime-adapter.ts';
 import { AnnotationThreadPanelController } from '../src/features/annotations/AnnotationThreadController.ts';
+import { fetchLatestAnnotation } from '../src/features/annotations/latest-annotation.ts';
 import { annotationListMessage, countAnnotationsByStatus, matchesAnnotationQuery, nextVisibleAnnotationId, workspaceShortcut } from '../src/features/annotations/annotation-view.ts';
 import { FakeViewportBridge } from '../src/viewport/FakeViewportBridge.ts';
 import { ThreeViewportBridge } from '../src/viewport/ThreeViewportBridge.ts';
@@ -112,18 +114,33 @@ describe('Stream C — collaboration workflow', () => {
     const keyEvent = (key: string) => ({
       key, defaultPrevented: false, isComposing: false, altKey: false, ctrlKey: false, metaKey: false,
     });
+    const context = { editing: false, listFocused: true, placingPin: false };
     const shortcuts = [
       ['n', 'place'], ['N', 'place'], ['Escape', 'cancel'], ['ArrowDown', 'next'],
       ['ArrowUp', 'previous'], ['j', 'next'], ['k', 'previous'],
     ];
     for (const [key, command] of shortcuts) {
-      assert.equal(workspaceShortcut(keyEvent(key!), false), command);
-      assert.equal(workspaceShortcut(keyEvent(key!), true), undefined);
+      assert.equal(workspaceShortcut(keyEvent(key!), context), command);
+      assert.equal(workspaceShortcut(keyEvent(key!), { ...context, editing: true }), undefined);
     }
     for (const modifier of ['defaultPrevented', 'isComposing', 'altKey', 'ctrlKey', 'metaKey']) {
-      assert.equal(workspaceShortcut({ ...keyEvent('n'), [modifier]: true }, false), undefined);
+      assert.equal(workspaceShortcut({ ...keyEvent('n'), [modifier]: true }, context), undefined);
     }
-    assert.equal(workspaceShortcut(keyEvent('Enter'), false), undefined);
+    assert.equal(workspaceShortcut(keyEvent('Enter'), context), undefined);
+  });
+
+  it('UI-10: only moves the pin list with arrows from inside it and preserves pending placement', () => {
+    const event = { key: 'ArrowDown', defaultPrevented: false, isComposing: false, altKey: false, ctrlKey: false, metaKey: false };
+    const context = { editing: false, listFocused: false, placingPin: false };
+    assert.equal(workspaceShortcut(event, context), undefined);
+    assert.equal(workspaceShortcut(event, { ...context, listFocused: true }), 'next');
+    assert.equal(workspaceShortcut({ ...event, key: 'j' }, context), 'next');
+
+    const placing = { ...context, listFocused: true, placingPin: true };
+    for (const key of ['ArrowDown', 'ArrowUp', 'j', 'K']) {
+      assert.equal(workspaceShortcut({ ...event, key }, placing), undefined);
+    }
+    assert.equal(workspaceShortcut({ ...event, key: 'Escape' }, placing), 'cancel');
   });
 
   it('C9: distinguishes loading, fetch errors, an empty model and an empty filter', () => {
@@ -181,6 +198,35 @@ describe('Stream C — collaboration workflow', () => {
     assert.equal(blocked.getPendingStatusAttempt(), null);
   });
 
+  it('UI-07: retries on the newest observed version and preserves the intent after another 409 or a network failure', async () => {
+    const patchedVersions: number[] = [];
+    const controller = new AnnotationThreadPanelController(base, {
+      async patchAnnotation(_id, { expectedVersion }) {
+        patchedVersions.push(expectedVersion);
+        switch (patchedVersions.length) {
+          case 1:
+            return { ok: false, statusCode: 409, errorCode: 'CONCURRENCY_CONFLICT', serverSnapshot: { ...base, version: 5 } };
+          case 2:
+            return { ok: false, statusCode: 409, errorCode: 'CONCURRENCY_CONFLICT', serverSnapshot: { ...base, version: 8 } };
+          case 3:
+            throw new TypeError('Network unavailable');
+          default:
+            return { ok: true, data: { ...base, status: 'RESOLVED', version: 9 } };
+        }
+      },
+    }, { onAnnotationUpdated: () => {} });
+
+    await assert.rejects(controller.updateStatus('RESOLVED'), /CONCURRENCY_CONFLICT:v5/);
+    await assert.rejects(controller.retryPendingStatusOnLatestVersion({ ...base, version: 7 }), /CONCURRENCY_CONFLICT:v8/);
+    await assert.rejects(controller.retryPendingStatusOnLatestVersion({ ...base, version: 6 }), /Network unavailable/);
+    assert.equal(controller.getConflictState()?.version, 8);
+    assert.equal(controller.getPendingStatusAttempt(), 'RESOLVED');
+    await controller.retryPendingStatusOnLatestVersion();
+    assert.deepEqual(patchedVersions, [4, 7, 8, 8]);
+    assert.equal(controller.getSnapshot().status, 'RESOLVED');
+    assert.equal(controller.getConflictState(), null);
+  });
+
   it('C4: import checks file hash and reports invalid items before changing the mock workspace', async () => {
     const api = new FakeWorkspaceApi();
     const payload = await api.exportAnnotations('model-gltf-01');
@@ -192,6 +238,43 @@ describe('Stream C — collaboration workflow', () => {
     assert.equal((await api.listAnnotations('model-gltf-01')).totalCount, originalCount);
     const imported = await api.importAnnotations('model-gltf-01', { mode: 'FORCE_HASH_MISMATCH', payload: mismatch });
     assert.equal(imported.importedCount, payload.annotations.length);
+  });
+
+  it('C8: refreshes a conflict from the API before retry if its realtime update is delayed', async () => {
+    const conflict = { ...base, version: 5 };
+    const latest = { ...conflict, version: 6 };
+    const expectedVersions: number[] = [];
+    const controller = new AnnotationThreadPanelController(base, {
+      async patchAnnotation(_id, { expectedVersion }) {
+        expectedVersions.push(expectedVersion);
+        if (expectedVersion !== latest.version) {
+          return { ok: false, statusCode: 409, errorCode: 'CONCURRENCY_CONFLICT', serverSnapshot: conflict };
+        }
+        return { ok: true, data: { ...latest, version: 7, status: 'RESOLVED' } };
+      },
+    }, { onAnnotationUpdated: () => {} });
+    await assert.rejects(controller.updateStatus('RESOLVED'), /CONCURRENCY_CONFLICT:v5/);
+
+    const cursors: Array<string | undefined> = [];
+    const api = new HttpAnnotationApi('http://api.local', async (url, init) => {
+      const request = new URL(String(url));
+      assert.equal(request.pathname, `/api/v1/models/${base.modelId}/annotations`);
+      assert.equal(request.searchParams.get('updatedAfter'), conflict.updatedAt);
+      assert.equal(init?.cache, 'no-store');
+      const cursor = request.searchParams.get('cursor');
+      cursors.push(cursor ?? undefined);
+      return Response.json(cursor
+        ? { items: [latest], nextCursor: null }
+        : { items: [{ ...base, id: 'another-pin' }], nextCursor: 'another-pin' });
+    });
+    const fresh = await fetchLatestAnnotation(api, conflict, new AbortController().signal);
+    await controller.retryPendingStatusOnLatestVersion(fresh);
+
+    assert.deepEqual(cursors, [undefined, 'another-pin']);
+    assert.deepEqual(expectedVersions, [4, 6]);
+    assert.equal(controller.getSnapshot().version, 7);
+    assert.equal(controller.getSnapshot().status, 'RESOLVED');
+    assert.equal(controller.getConflictState(), null);
   });
 
   it('C5: HTTP adapter calls the default fetch with the global receiver', async (t) => {
@@ -226,6 +309,107 @@ describe('Stream C — collaboration workflow', () => {
     assert.equal(invalid.ok, false);
     if (!invalid.ok) assert.equal(invalid.errorCode, 'MISSING_RESOLUTION_COMMENT');
     assert.match(calls[0]!.url, /\/api\/v1\/annotations\/ann-c-test$/);
+  });
+
+  it('issue #53: loads the uploaded model by ID and authenticates the encoded metadata endpoint', async () => {
+    const fake = new FakeWorkspaceApi();
+    const seeded = await fake.getModel('model-gltf-01');
+    const file = new File(['fixture'], 'fixture.glb');
+    const uploader = new ModelUploadService(fake, async () => {}, async () => '0'.repeat(64));
+    const uploaded = await uploader.upload(file, () => {});
+    assert.equal(uploaded.name, file.name);
+    assert.deepEqual(await fake.getModel(uploaded.id), uploaded);
+    assert.deepEqual(await fake.getModel(seeded.id), seeded);
+
+    const serverModel = { ...uploaded, downloadUrl: 'https://storage.example/model.glb' };
+    const api = new HttpAnnotationApi('https://api.example', async (url, init) => {
+      assert.equal(String(url), 'https://api.example/api/v1/models/model%20%2F%2053');
+      assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer fixture-token');
+      return Response.json(serverModel);
+    });
+    api.setAccessToken('fixture-token');
+    assert.deepEqual(await api.getModel('model / 53'), serverModel);
+  });
+
+  it('issue #53: recovers from one 403, ignores superseded loads, and rearms after success', async () => {
+    const active = { activeModelId: 'model-53', modelUrl: '/expired.glb', isRefreshingUrl: false, urlRefreshCount: 0 };
+    let status = 403;
+    let requestCount = 0;
+    const fetchModel = createModelDownloadFetch(
+      () => active,
+      async () => {
+        requestCount += 1;
+        active.modelUrl = '/replacement-' + requestCount + '.glb';
+        active.urlRefreshCount += 1;
+        return active.modelUrl;
+      },
+      async () => new Response(null, { status }),
+    );
+
+    const aborted = new AbortController();
+    aborted.abort();
+    await fetchModel(active.modelUrl, { signal: aborted.signal });
+    await fetchModel('/superseded.glb');
+    active.isRefreshingUrl = true;
+    await fetchModel(active.modelUrl);
+    assert.equal(requestCount, 0);
+
+    active.isRefreshingUrl = false;
+    assert.equal((await fetchModel(active.modelUrl)).status, 403);
+    assert.equal(active.modelUrl, '/replacement-1.glb');
+    await fetchModel(active.modelUrl);
+    assert.equal(requestCount, 1, 'a second 403 leaves manual retry available');
+    status = 200;
+    await fetchModel(active.modelUrl);
+    status = 403;
+    await fetchModel(active.modelUrl);
+    assert.equal(requestCount, 2, 'success re-enables auto renewal');
+  });
+
+  it('ignores a delayed 403 after a successful renewal returns the same signed URL', async () => {
+    const initial = {
+      activeModelId: 'uploaded-model',
+      modelUrl: 'https://storage.example/uploaded.glb',
+      isRefreshingUrl: false,
+      urlRefreshCount: 0,
+    };
+    let active = initial;
+    let refreshes = 0;
+    const pending = Promise.withResolvers<Response>();
+    const fetchModel = createModelDownloadFetch(
+      () => active,
+      async () => {
+        refreshes += 1;
+        return active.modelUrl;
+      },
+      async (_input, init) => {
+        assert.equal(init?.cache, 'no-store');
+        return pending.promise;
+      },
+    );
+
+    const supersededLoad = fetchModel(initial.modelUrl);
+    active = { ...initial, urlRefreshCount: 1 };
+    pending.resolve(new Response(null, { status: 403 }));
+    assert.equal((await supersededLoad).status, 403);
+    assert.equal(refreshes, 0);
+  });
+
+  it('issue #53: realtime catch-up after stop cannot add pins from an old model', async () => {
+    const store = new AnnotationWorkspaceStore(new FakeViewportBridge());
+    const fake = new FakeWorkspaceApi();
+    const socket: SocketLike = { connected: false, on() {}, off() {}, emit() {} };
+    let resolvePage!: (page: Awaited<ReturnType<typeof fake.listAnnotations>>) => void;
+    fake.listAnnotations = () => new Promise((resolve) => { resolvePage = resolve; });
+    const adapter = new SocketRealtimeAdapter(socket, base.modelId, store, fake);
+    adapter.start();
+    const pending = adapter.catchUp();
+    adapter.stop();
+    const nextModelPin = { ...base, id: 'new-model-pin', modelId: 'new-model' };
+    store.upsertSnapshot(nextModelPin);
+    resolvePage({ items: [base], nextCursor: null, totalCount: 1, serverTime: base.updatedAt });
+    await pending;
+    assert.deepEqual(store.getAnnotations(), [nextModelPin]);
   });
 
   it('C6: upload flow hashes, requests URL, PUTs binary with progress, then confirms', async () => {
@@ -283,17 +467,114 @@ describe('Stream C — collaboration workflow', () => {
     let fetches = 0;
     const api = new FakeWorkspaceApi();
     api.listAnnotations = async () => { fetches += 1; return { items: [], nextCursor: null, totalCount: 0, serverTime: '2026-10-25T01:00:00.000Z' }; };
-    const adapter = new SocketRealtimeAdapter(socket, 'model-gltf-01', store, api);
+    let realtimeError: unknown;
+    const adapter = new SocketRealtimeAdapter(
+      socket, 'model-gltf-01', store, api,
+      (error) => { realtimeError = error; },
+      () => { realtimeError = undefined; },
+    );
     adapter.start();
     await new Promise((resolve) => setImmediate(resolve));
+    const disconnected = new Error('connection interrupted');
+    handlers.get('connect_error')?.(disconnected);
+    assert.equal(realtimeError, disconnected);
+    handlers.get('connect')?.();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(realtimeError, undefined, 'successful reconnect clears the connection error');
     handlers.get('annotation:updated')?.({ type: 'annotation:updated', eventId: 'old', modelId: 'model-gltf-01', emittedAt: '', previousVersion: 0, annotation: { ...base, version: 1 } } satisfies ServerRealtimeEvent);
     assert.equal(store.getAnnotations()[0]?.version, 1);
+    const fetchesBeforeGap = fetches;
     handlers.get('annotation:updated')?.({ type: 'annotation:updated', eventId: 'new', modelId: 'model-gltf-01', emittedAt: '', previousVersion: 3, annotation: { ...base, version: 4 } } satisfies ServerRealtimeEvent);
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(store.getAnnotations()[0]?.version, 4);
-    assert.ok(fetches >= 2, 'initial sync and version-gap catch-up should both fetch');
+    assert.equal(fetches, fetchesBeforeGap + 1, 'version-gap catch-up should fetch after reconnect');
     assert.equal(store.hasMissedVersionGap(), false);
     adapter.stop();
     assert.equal(handlers.size, 0);
   });
+
+  it('#51: an import updates existing demo pins on a new version and leaves unlisted pins intact', async () => {
+    const api = new FakeWorkspaceApi();
+    const payload = await api.exportAnnotations(base.modelId);
+    const previous = payload.annotations.at(-1)!;
+    const added = { ...base, id: 'imported-only' };
+    const result = await api.importAnnotations(base.modelId, {
+      payload: { ...payload, annotations: [{ ...previous, version: 1, position: [4, 0, 2] }, added] },
+    });
+    assert.equal(result.annotations[0]?.version, previous.version + 1);
+    assert.deepEqual(result.annotations[0]?.position, [4, 0, 2]);
+    assert.equal(result.annotations[1]?.version, added.version);
+    const reloaded = await api.listAnnotations(base.modelId);
+    assert.equal(reloaded.totalCount, payload.annotations.length + 1);
+    assert.ok(reloaded.items.some((pin) => pin.id === payload.annotations[0]?.id));
+  });
+
+  it('#51: switching credentials aborts outstanding API work without cancelling the new session', async () => {
+    const pending = Promise.withResolvers<Response>();
+    const calls: Array<{ token: string | null; signal?: AbortSignal | null }> = [];
+    const newPage = { items: [], nextCursor: null, totalCount: 0, serverTime: base.updatedAt };
+    const api = new HttpAnnotationApi('http://api.local', async (_url, request) => {
+      calls.push({ token: new Headers(request?.headers).get('Authorization'), signal: request?.signal });
+      return calls.length === 1 ? pending.promise : Response.json(newPage);
+    });
+    api.setAccessToken('session-a');
+    const stale = api.listAnnotations(base.modelId);
+    api.setAccessToken('session-a');
+    assert.equal(calls[0]?.signal?.aborted, false);
+    api.setAccessToken(null);
+    api.setAccessToken('session-b');
+    assert.equal(calls[0]?.signal?.aborted, true);
+    assert.deepEqual(await api.listAnnotations(base.modelId), newPage);
+    pending.resolve(Response.json({ ...newPage, items: [base], totalCount: 1 }));
+    await assert.rejects(stale, { name: 'AbortError' });
+    assert.deepEqual(calls.map(({ token }) => token), ['Bearer session-a', 'Bearer session-b']);
+  });
+
+  it('#51: logging out while an upload is pending prevents confirmation under the next session', async (t) => {
+    const api = new FakeWorkspaceApi();
+    const confirm = t.mock.method(api, 'confirmUpload');
+    const putStarted = Promise.withResolvers<void>();
+    const releasePut = Promise.withResolvers<void>();
+    const lifetime = new AbortController();
+    const uploader = new ModelUploadService(api, async () => {
+      putStarted.resolve();
+      return releasePut.promise;
+    }, async () => 'review-hash');
+    const uploading = uploader.upload(new File(['model'], 'scene.glb'), () => {}, lifetime.signal);
+    await putStarted.promise;
+    lifetime.abort();
+    releasePut.resolve();
+    await assert.rejects(uploading, { name: 'AbortError' });
+    assert.equal(confirm.mock.callCount(), 0);
+  });
+
+  it('#51: stopping realtime drops a late room acknowledgement and late catch-up page', async () => {
+    const joined = Promise.withResolvers<(ack: RoomJoinAck) => void>();
+    const pending = Promise.withResolvers<Awaited<ReturnType<FakeWorkspaceApi['listAnnotations']>>>();
+    const socket: SocketLike = {
+      on() {},
+      off() {},
+      emit(_event, _payload, ack) { joined.resolve(ack); },
+    };
+    const store = new AnnotationWorkspaceStore(new FakeViewportBridge());
+    const api = new FakeWorkspaceApi();
+    api.listAnnotations = () => pending.promise;
+    let synchronized = false;
+    const adapter = new SocketRealtimeAdapter(socket, base.modelId, store, api, undefined, () => {
+      synchronized = true;
+    });
+    adapter.start();
+    const lateAck = await joined.promise;
+    const catchUp = adapter.catchUp();
+    adapter.stop();
+    store.clearAll();
+    const nextSessionPin = { ...base, id: 'next-session' };
+    store.upsertSnapshot(nextSessionPin);
+    lateAck({ ok: true, room: 'model:' + base.modelId, serverTime: base.updatedAt, missedAnnotations: [base] });
+    pending.resolve({ items: [base], nextCursor: 'another-page', totalCount: 1, serverTime: base.updatedAt });
+    await catchUp;
+    assert.deepEqual(store.getAnnotations(), [nextSessionPin]);
+    assert.equal(synchronized, false);
+  });
+
 });

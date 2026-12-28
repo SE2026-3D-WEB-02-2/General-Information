@@ -51,13 +51,17 @@ export class ModelUploadService {
     this.hashFile = hashFile;
   }
 
-  async upload(file: File, onProgress: (percent: number) => void): Promise<ModelSummaryDto> {
+  async upload(file: File, onProgress: (percent: number) => void, signal?: AbortSignal): Promise<ModelSummaryDto> {
+    signal?.throwIfAborted();
     const contentType = modelContentType(file.name);
     if (file.size === 0) throw new Error('Tệp đã chọn rỗng. Hãy chọn tệp có dữ liệu.');
     const fileHash = await this.hashFile(file);
+    signal?.throwIfAborted();
     const request = { fileName: file.name, fileSize: file.size, fileHash, contentType };
     const presigned = await this.api.requestUploadUrl(request);
+    signal?.throwIfAborted();
     await this.uploadBinary(presigned.uploadUrl, file, onProgress);
+    signal?.throwIfAborted();
     return this.api.confirmUpload(presigned.modelId, { fileSize: file.size, fileHash });
   }
 }

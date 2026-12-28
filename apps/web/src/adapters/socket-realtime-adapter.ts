@@ -19,11 +19,13 @@ export class SocketRealtimeAdapter {
   private readonly handlers = new Map<string, (...args: unknown[]) => void>();
   private lastSyncIso = new Date(0).toISOString();
   private syncing: Promise<void> | null = null;
+  private lifetime = new AbortController();
   private readonly socket: SocketLike;
   private readonly modelId: string;
   private readonly store: AnnotationWorkspaceStore;
   private readonly api: WorkspaceApiPort;
   private readonly onError?: (error: unknown) => void;
+  private readonly onSynchronized?: () => void;
 
   constructor(
     socket: SocketLike,
@@ -31,43 +33,59 @@ export class SocketRealtimeAdapter {
     store: AnnotationWorkspaceStore,
     api: WorkspaceApiPort,
     onError?: (error: unknown) => void,
+    onSynchronized?: () => void,
   ) {
     this.socket = socket;
     this.modelId = modelId;
     this.store = store;
     this.api = api;
     this.onError = onError;
+    this.onSynchronized = onSynchronized;
   }
 
   start(): void {
     if (this.handlers.size) return;
+    if (this.lifetime.signal.aborted) this.lifetime = new AbortController();
+    const { signal } = this.lifetime;
+    const onError = (error: unknown) => { if (!signal.aborted) this.onError?.(error); };
     for (const type of ['annotation:created', 'annotation:updated', 'annotation:deleted', 'comment:created']) {
-      const handler = (...args: unknown[]) => { void this.handleEvent(args[0] as ServerRealtimeEvent).catch((error) => this.onError?.(error)); };
+      const handler = (...args: unknown[]) => {
+        if (!signal.aborted) void this.handleEvent(args[0] as ServerRealtimeEvent).catch(onError);
+      };
       this.handlers.set(type, handler);
       this.socket.on(type, handler);
     }
     // Socket.io fires `connect` on both the first connection and every reconnect.
-    const connect = () => { void this.join().then(() => this.catchUp()).catch((error) => this.onError?.(error)); };
+    const connect = () => {
+      void this.join().then(() => {
+        if (!signal.aborted) return this.catchUp();
+      }).catch(onError);
+    };
     this.handlers.set('connect', connect);
     this.socket.on('connect', connect);
-    const connectError = (...args: unknown[]) => this.onError?.(args[0]);
+    const connectError = (...args: unknown[]) => onError(args[0]);
     this.handlers.set('connect_error', connectError);
     this.socket.on('connect_error', connectError);
     if (this.socket.connected !== false) connect();
   }
 
   stop(): void {
+    this.lifetime.abort();
+    this.syncing = null;
     for (const [type, handler] of this.handlers) this.socket.off(type, handler);
     this.handlers.clear();
   }
 
   async join(): Promise<void> {
+    const { signal } = this.lifetime;
+    if (signal.aborted) return;
     const knownVersions = Object.fromEntries(this.store.getAnnotations().map((item) => [item.id, item.version]));
     const ack = await new Promise<RoomJoinAck>((resolve) => {
       this.socket.emit('room:join', { modelId: this.modelId, knownVersions }, resolve);
     });
+    if (signal.aborted) return;
     if (!ack.ok) throw new Error(ack.errorCode ?? 'Không thể vào phòng review.');
-    for (const item of ack.missedAnnotations ?? []) this.store.upsertSnapshot(item);
+    this.store.upsertMany(ack.missedAnnotations ?? []);
   }
 
   private async handleEvent(event: ServerRealtimeEvent): Promise<void> {
@@ -92,22 +110,28 @@ export class SocketRealtimeAdapter {
   }
 
   async catchUp(): Promise<void> {
+    if (this.lifetime.signal.aborted) return;
     if (this.syncing) return this.syncing;
-    this.syncing = this.fetchPages().finally(() => { this.syncing = null; });
-    return this.syncing;
+    const syncing = this.fetchPages(this.lifetime.signal).finally(() => {
+      if (this.syncing === syncing) this.syncing = null;
+    });
+    this.syncing = syncing;
+    return syncing;
   }
 
-  private async fetchPages(): Promise<void> {
+  private async fetchPages(signal: AbortSignal): Promise<void> {
     let cursor: string | undefined;
     let serverTime = this.lastSyncIso;
     do {
       const page = await this.api.listAnnotations(this.modelId, { updatedAfter: this.lastSyncIso, cursor, limit: 50 });
-      for (const item of page.items) this.store.upsertSnapshot(item);
+      if (signal.aborted) return;
+      this.store.upsertMany(page.items);
       serverTime = page.serverTime;
       cursor = page.nextCursor ?? undefined;
     } while (cursor);
     this.lastSyncIso = serverTime;
     this.store.clearMissedVersionGap();
+    if (!signal.aborted && this.socket.connected !== false) this.onSynchronized?.();
   }
 
   getLastSyncIso(): string { return this.lastSyncIso; }

@@ -1,9 +1,10 @@
 import React, { Suspense, lazy } from 'react';
 import ReactDOM from 'react-dom/client';
 import { io } from 'socket.io-client';
-import { AnnotationWorkspaceStore } from './app/annotation-store.ts';
+import { AnnotationWorkspaceStore, LiveModelSessionController, LiveWorkspaceShell } from './app/index.ts';
 import { FakeWorkspaceApi } from './adapters/fake-workspace-api.ts';
 import { HttpAnnotationApi } from './adapters/http-annotation-api.ts';
+import { createModelDownloadFetch } from './adapters/model-download.ts';
 import type { SocketLike } from './adapters/socket-realtime-adapter.ts';
 import { CollaborationWorkspace } from './features/annotations/CollaborationWorkspace.tsx';
 import { demoModelUrl } from './viewport/demo-model-url.ts';
@@ -19,11 +20,15 @@ const apiBaseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:4000';
 const mode = import.meta.env.VITE_DATA_MODE === 'live' ? 'live' : 'demo';
 const modelId = import.meta.env.VITE_MODEL_ID || 'model-gltf-01';
 const bridge = new ThreeViewportBridge();
-// TODO(Stream C): in live mode take ModelSummaryDto.downloadUrl from GET /api/v1/models/:id
-// (WorkspaceApiPort has no getModel yet) and pass onRequestNewUrl to ModelViewport for URL_EXPIRED.
-const modelUrl = import.meta.env.VITE_MODEL_URL || demoModelUrl;
+const fallbackModelUrl = import.meta.env.VITE_MODEL_URL || demoModelUrl;
 const store = new AnnotationWorkspaceStore(bridge);
 const api = mode === 'live' ? new HttpAnnotationApi(apiBaseUrl) : new FakeWorkspaceApi();
+const modelSession = new LiveModelSessionController({
+  mode, initialModelId: modelId, fallbackModelUrl, resolver: api, store, bridge,
+});
+const fetchModel = mode === 'live'
+  ? createModelDownloadFetch(modelSession.getSnapshot, modelSession.requestNewUrl)
+  : undefined;
 // [B7] Saves a dragged pin with the version the drag started from (409 if someone saved it meanwhile).
 const pinMoves = createPinMoveSaver({ api, store });
 const onPinMoveRequested = (move: PinMoveRequest) => pinMoves.save(move);
@@ -35,19 +40,42 @@ function createSocket(token: string) {
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <CollaborationWorkspace
-      api={api}
-      store={store}
-      bridge={bridge}
-      modelId={modelId}
-      mode={mode}
-      createSocket={mode === 'live' ? createSocket : undefined}
-      viewport={(
+    <LiveWorkspaceShell
+      controller={modelSession}
+      renderViewport={({ modelId: activeModelId, modelUrl, urlRefreshCount, onRequestNewUrl, onNotice }) => (
         <ViewportErrorBoundary>
           <Suspense fallback={null}>
-            <ModelViewport bridge={bridge} modelUrl={modelUrl} onPinMoveRequested={onPinMoveRequested} onPinDragStart={pinMoves.beginDrag} />
+            <ModelViewport
+              key={activeModelId}
+              bridge={bridge}
+              modelUrl={modelUrl}
+              urlRefreshCount={urlRefreshCount}
+              fetchImpl={fetchModel}
+              onRequestNewUrl={mode === 'live' ? () => { void onRequestNewUrl(); } : undefined}
+              onNotice={onNotice}
+              onPinMoveRequested={onPinMoveRequested}
+              onPinDragStart={pinMoves.beginDrag}
+            />
           </Suspense>
         </ViewportErrorBoundary>
+      )}
+      renderWorkspace={({ state, viewport, onModelUploaded, onSelectModel, onLogoutReset, onDismissViewportNotice }) => (
+        <CollaborationWorkspace
+          api={api}
+          store={store}
+          bridge={bridge}
+          modelId={state.activeModelId}
+          modelName={state.modelName}
+          modelNotice={state.viewportNotice}
+          modelUrlError={state.urlError}
+          mode={mode}
+          createSocket={mode === 'live' ? createSocket : undefined}
+          viewport={viewport}
+          onModelUploaded={onModelUploaded}
+          onSelectModel={onSelectModel}
+          onLogoutReset={onLogoutReset}
+          onDismissModelNotice={onDismissViewportNotice}
+        />
       )}
     />
   </React.StrictMode>,

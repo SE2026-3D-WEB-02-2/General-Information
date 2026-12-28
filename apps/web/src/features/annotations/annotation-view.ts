@@ -50,16 +50,16 @@ export function formatDate(value: string | undefined): string {
 
 export function workspaceShortcut(
   event: Pick<KeyboardEvent, 'key' | 'defaultPrevented' | 'isComposing' | 'altKey' | 'ctrlKey' | 'metaKey'>,
-  editing: boolean,
+  { editing, listFocused, placingPin }: { editing: boolean; listFocused: boolean; placingPin: boolean },
 ): 'place' | 'cancel' | 'next' | 'previous' | undefined {
   if (editing || event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
   switch (event.key.toLowerCase()) {
     case 'n': return 'place';
     case 'escape': return 'cancel';
-    case 'arrowdown':
-    case 'j': return 'next';
-    case 'arrowup':
-    case 'k': return 'previous';
+    case 'arrowdown': return listFocused && !placingPin ? 'next' : undefined;
+    case 'arrowup': return listFocused && !placingPin ? 'previous' : undefined;
+    case 'j': return placingPin ? undefined : 'next';
+    case 'k': return placingPin ? undefined : 'previous';
     default: return;
   }
 }
