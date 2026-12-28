@@ -26,12 +26,14 @@ import { disposeModel, ModelHolder } from './model-dispose.ts';
 import { initialModelLoadState, modelLoadReducer } from './model-load-state.ts';
 import { loadModelWithState } from './model-loader.ts';
 import { OCCLUSION_CHECKS_PER_FRAME, OcclusionScheduler } from './occlusion-scheduler.ts';
+import { DragInteraction } from './drag-interaction.ts';
 import { attachDragPointerListeners } from './drag-pointer-listeners.ts';
 import { describeDragEnd, PinDragSession, type PinMoveRequest } from './pin-drag-session.ts';
 import { PinInstanceLayout } from './pin-instances.ts';
 import { createPinMaterial, PIN_OPACITY_ATTRIBUTE } from './pin-material.ts';
 import { pinMarkerSize, pinSurfaceOffset } from './pin-presentation.ts';
-import { CLICK_MOVE_TOLERANCE_PX, cameraStateToWorld, placementPickFromClick, surfacePickFromIntersection } from './surface-pick.ts';
+import { retainDisposable } from './retain-disposable.ts';
+import { CLICK_MOVE_TOLERANCE_PX, cameraStateToModel, cameraStateToWorld, placementPickFromClick, surfacePickFromIntersection } from './surface-pick.ts';
 import { boundsFromObject, prepareModelForRaycast } from './three-model.ts';
 import type { ThreeViewportBridge } from './ThreeViewportBridge.ts';
 
@@ -126,7 +128,7 @@ export function ModelViewport({ bridge, modelUrl, onRequestNewUrl, onNotice, onP
         </div>
       ) : null}
       {ownNotice ? (
-        <div role="status" style={{ ...overlayStyle, bottom: 'auto', top: 12 }}>
+        <div role="status" style={{ ...overlayStyle, bottom: 'auto', top: 'var(--viewport-inset-top, 12px)' }}>
           {ownNotice}
         </div>
       ) : null}
@@ -139,7 +141,8 @@ const NOTICE_MS = 4000;
 const overlayStyle: React.CSSProperties = {
   position: 'absolute',
   left: 12,
-  bottom: 12,
+  // The host sets these when it draws its own bars over the top and bottom of the viewport.
+  bottom: 'var(--viewport-inset-bottom, 12px)',
   padding: '6px 10px',
   borderRadius: 6,
   background: 'rgba(0,0,0,0.65)',
@@ -193,7 +196,7 @@ function ViewportScene({ model, bridge, onNotice, onPinMoveRequested, onPinDragS
   );
 
   useEffect(() => {
-    gl.domElement.style.cursor = snapshot.placementMode ? 'crosshair' : '';
+    gl.domElement.style.cursor = restCursor(snapshot.placementMode);
   }, [gl, snapshot.placementMode]);
 
   // [B2] A real click (not an orbit drag) on the mesh in placement mode -> SurfacePick in model-local space.
@@ -229,6 +232,10 @@ function ViewportScene({ model, bridge, onNotice, onPinMoveRequested, onPinDragS
   );
 }
 
+function restCursor(placementMode: boolean): string {
+  return placementMode ? 'crosshair' : '';
+}
+
 interface PinLayerProps {
   model: Group;
   bridge: ThreeViewportBridge;
@@ -258,6 +265,8 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
   const gl = useThree((s) => s.gl);
   const raycaster = useThree((s) => s.raycaster);
   const [drag, setDrag] = useState<DragState | null>(null);
+  /** The current press was cancelled (Escape): the click the browser sends on release must not select the pin. */
+  const pressCancelled = useRef(false);
   const meshRef = useRef<InstancedMesh>(null);
   const layout = useMemo(() => new PinInstanceLayout(), []);
   const scheduler = useMemo(() => new OcclusionScheduler(OCCLUSION_CHECKS_PER_FRAME), []);
@@ -271,8 +280,15 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
   const offset = pinSurfaceOffset(radius);
   const size = pinMarkerSize(radius);
 
-  useEffect(() => () => geometry.dispose(), [geometry]);
-  useEffect(() => () => material.dispose(), [material]);
+  // Not dispose() in the cleanup: StrictMode cleans up and mounts again with the same geometry and material.
+  useEffect(() => retainDisposable(geometry), [geometry]);
+  useEffect(() => retainDisposable(material), [material]);
+  const interaction = useMemo(
+    () => new DragInteraction(controls, gl.domElement, () => restCursor(bridge.getSnapshot().placementMode)),
+    [controls, gl, bridge],
+  );
+  // Unmounted mid-drag (logout, another model): give the camera controls and the cursor back.
+  useEffect(() => () => interaction.end(), [interaction]);
   if (pins.length > capacity) setCapacity(Math.max(pins.length, capacity * 2));
 
   // While dragging, the dragged pin is drawn at its preview position (which stays put when the guard blocks).
@@ -323,33 +339,38 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
       const travel = Math.hypot(e.clientX - drag.downX, e.clientY - drag.downY);
       const decision = drag.session.move({ position: pick.position, normal: pick.normal }, travel);
       if (!decision) return; // still a click (<= 5 px), or the pin was removed
-      element.style.cursor = decision.cursor === 'not-allowed' ? 'not-allowed' : 'grabbing';
+      interaction.showDecision(drag.session, decision);
       const preview = drag.session.preview();
       setDrag((d) => (d ? { ...d, preview: { ...d.preview, ...preview } } : d));
     };
     const onUp = () => {
       const end = drag.session.release();
-      element.style.cursor = '';
-      controls.enabled = true;
+      interaction.end();
       setDrag(null);
       const message = describeDragEnd(end, Boolean(onPinMoveRequested));
       if (message) onNotice?.(message);
       if (end.outcome === 'MOVED' && onPinMoveRequested) {
-        const saved = onPinMoveRequested({ annotationId: drag.session.annotationId, position: end.position, normal: end.normal });
+        const view = { position: camera.position.toArray(), target: controls.getTarget(new Vector3()).toArray() };
+        const saved = onPinMoveRequested({
+          annotationId: drag.session.annotationId,
+          position: end.position,
+          normal: end.normal,
+          cameraState: cameraStateToModel(view, model),
+        });
         void Promise.resolve(saved).then((reply: string | null | void) => {
           if (typeof reply === 'string') onNotice?.(reply);
         });
       }
     };
     const onCancel = () => {
-      // pointercancel (touch scroll, focus loss...): drop the preview, restore cursor and camera, save nothing.
+      // pointercancel (touch scroll, focus loss...) or Escape: drop the preview, restore cursor and camera, save nothing.
       drag.session.cancel();
-      element.style.cursor = '';
-      controls.enabled = true;
+      pressCancelled.current = true;
+      interaction.end();
       setDrag(null);
     };
     return attachDragPointerListeners(element, window, { onMove: onMove as (e: Event) => void, onUp, onCancel }, drag.pointerId);
-  }, [drag?.session, gl, camera, raycaster, model, controls, onNotice, onPinMoveRequested]);
+  }, [drag?.session, gl, camera, raycaster, model, controls, interaction, onNotice, onPinMoveRequested]);
 
   // [B7] A realtime update during the drag (e.g. someone resolves the pin) re-checks the guard.
   useEffect(() => {
@@ -360,14 +381,13 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
       // Deleted by someone else mid-drag: end the drag now, nothing is saved.
       drag.session.revalidate(undefined);
       const message = describeDragEnd(drag.session.release(), Boolean(onPinMoveRequested));
-      gl.domElement.style.cursor = '';
-      controls.enabled = true;
+      interaction.end();
       setDrag(null);
       if (message) onNotice?.(message);
       return;
     }
     const decision = drag.session.revalidate(latest);
-    gl.domElement.style.cursor = decision.allowed ? 'grabbing' : 'not-allowed';
+    interaction.showDecision(drag.session, decision);
     setDrag((d) => (d ? { ...d, index, preview: { ...latest, ...d.session.preview() } } : d));
     // eslint-disable-next-line react-hooks/exhaustive-deps -- only when pins change during a drag
   }, [pins]);
@@ -384,15 +404,17 @@ function PinLayer({ model, bridge, pins, placementMode, radius, controls, onNoti
           // [B3] A click on a pin selects it and does not fall through to the surface behind it.
           if (e.delta > CLICK_MOVE_TOLERANCE_PX) return;
           e.stopPropagation();
+          if (pressCancelled.current) return;
           const id = e.instanceId === undefined ? undefined : layout.idAt(e.instanceId);
           if (id) bridge.emitPinClick(id);
         }}
         onPointerDown={(e) => {
+          pressCancelled.current = false;
           const index = e.instanceId ?? -1;
           const pin = pins[index];
           if (!pin || e.button !== 0 || placementMode || drag) return;
           e.stopPropagation();
-          controls.enabled = false;
+          interaction.press();
           onPinDragStart?.(pin.id); // the save will be based on the version the drag starts from
           setDrag({ index, session: new PinDragSession(pin), preview: pin, downX: e.nativeEvent.clientX, downY: e.nativeEvent.clientY, pointerId: e.nativeEvent.pointerId });
         }}

@@ -3,7 +3,7 @@ export interface DragPointerHandlers {
   onMove(event: Event): void;
   /** The drag ends normally (pointer released anywhere in the window). */
   onUp(event: Event): void;
-  /** The browser took the pointer away (touch scroll, alt-tab, pen leaving...): drop the drag, save nothing. */
+  /** The browser took the pointer away (touch scroll, alt-tab, pen leaving...) or the user pressed Escape: drop the drag, save nothing. */
   onCancel(event: Event): void;
 }
 
@@ -12,6 +12,9 @@ export interface DragPointerHandlers {
  * exactly once and detach every listener, so after a cancel a later pointerup (e.g. a click in the
  * sidebar) can never save the cancelled move. With `pointerId`, events of any other pointer (a second
  * finger) are ignored. Returns an idempotent detach for effect cleanup.
+ *
+ * Escape cancels the drag too. It is caught in the capture phase and stopped, because the workspace
+ * listens for Escape on the window and would deselect the pin (#50).
  */
 export function attachDragPointerListeners(element: EventTarget, win: EventTarget, handlers: DragPointerHandlers, pointerId?: number): () => void {
   let attached = true;
@@ -23,6 +26,7 @@ export function attachDragPointerListeners(element: EventTarget, win: EventTarge
     win.removeEventListener('pointerup', onUp);
     element.removeEventListener('pointercancel', onCancel);
     win.removeEventListener('pointercancel', onCancel);
+    win.removeEventListener('keydown', onKeyDown, true);
   };
   const onMove = (event: Event) => {
     if (isActive(event)) handlers.onMove(event);
@@ -37,9 +41,43 @@ export function attachDragPointerListeners(element: EventTarget, win: EventTarge
     detach();
     handlers.onCancel(event);
   };
+  const onKeyDown = (event: Event) => {
+    if (!attached || (event as KeyboardEvent).key !== 'Escape') return;
+    consume(event);
+    detach();
+    swallowEscapeRepeats(win);
+    handlers.onCancel(event);
+  };
   element.addEventListener('pointermove', onMove);
   win.addEventListener('pointerup', onUp);
   element.addEventListener('pointercancel', onCancel);
   win.addEventListener('pointercancel', onCancel);
+  win.addEventListener('keydown', onKeyDown, true);
   return detach;
+}
+
+function consume(event: Event): void {
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}
+
+/**
+ * While the Escape that cancelled a drag is still held, the browser keeps sending keydown (repeat).
+ * Those must not reach the workspace either. Ends at keyup, or at the next new press if keyup was lost.
+ */
+function swallowEscapeRepeats(win: EventTarget): void {
+  const stop = () => {
+    win.removeEventListener('keydown', onKeyDown, true);
+    win.removeEventListener('keyup', onKeyUp, true);
+  };
+  const onKeyDown = (event: Event) => {
+    if ((event as KeyboardEvent).key !== 'Escape') return;
+    if ((event as KeyboardEvent).repeat) consume(event);
+    else stop();
+  };
+  const onKeyUp = (event: Event) => {
+    if ((event as KeyboardEvent).key === 'Escape') stop();
+  };
+  win.addEventListener('keydown', onKeyDown, true);
+  win.addEventListener('keyup', onKeyUp, true);
 }
