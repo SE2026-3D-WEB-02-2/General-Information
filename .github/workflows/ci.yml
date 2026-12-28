@@ -48,7 +48,7 @@ jobs:
         run: npm audit --omit=dev --audit-level=high
 
   postgres-schema-verification:
-    name: PostgreSQL 16 Schema, Migrations & Live OCC Integration Suite
+    name: PostgreSQL 16 Schema & Migration Check
     runs-on: ubuntu-latest
     services:
       postgres:
