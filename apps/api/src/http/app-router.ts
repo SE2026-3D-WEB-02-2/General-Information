@@ -7,7 +7,11 @@ import {
   SocketRealtimeGateway,
 } from '../modules/annotations/adapters/socket-realtime.gateway.ts';
 import { AnnotationService } from '../modules/annotations/domain/annotation.service.ts';
-import { type ClockPort, type RealtimePublisherPort } from '../modules/annotations/domain/ports.ts';
+import {
+  type AnnotationRepositoryPort,
+  type ClockPort,
+  type RealtimePublisherPort,
+} from '../modules/annotations/domain/ports.ts';
 import { AnnotationController } from '../modules/annotations/http/annotation.controller.ts';
 import { InMemoryUserRepository } from '../modules/auth/adapters/in-memory-user.repository.ts';
 import { AuthService } from '../modules/auth/domain/auth.service.ts';
@@ -18,7 +22,10 @@ import {
   S3CompatiblePresignerAdapter,
 } from '../modules/models/adapters/s3-presigned-storage.adapter.ts';
 import { ModelService } from '../modules/models/domain/model.service.ts';
-import { type ObjectStoragePresignerPort } from '../modules/models/domain/ports.ts';
+import {
+  type ModelRepositoryPort,
+  type ObjectStoragePresignerPort,
+} from '../modules/models/domain/ports.ts';
 import { ModelController } from '../modules/models/http/model.controller.ts';
 
 export interface HttpRequestEnvelope {
@@ -45,13 +52,32 @@ function timingSafeTokenEquals(provided: string, expected: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+export interface SpriterApiApplicationOptions<
+  TAnnotationRepo extends AnnotationRepositoryPort = InMemoryAnnotationRepository,
+> {
+  clock?: ClockPort;
+  realtime?: RealtimePublisherPort;
+  annotationRepo?: TAnnotationRepo;
+  userRepo?: UserRepositoryPort;
+  modelRepo?: ModelRepositoryPort;
+  storage?: ObjectStoragePresignerPort;
+  storagePresigner?: ObjectStoragePresignerPort;
+  internalAdminToken?: string;
+  recordPublishedHistory?: boolean;
+  maxHistorySize?: number;
+  onClose?: () => Promise<void>;
+}
+
 /**
  * Unified Hexagonal Backend Application wiring Auth ([A3]), Models ([A5]), and Annotations ([A1, A2, A4, A6]).
  * Can be invoked directly in fast unit/integration tests OR mounted onto Node's HTTP server.
  */
-export class SpriterApiApplication {
-  public readonly annotationRepo: InMemoryAnnotationRepository;
+export class SpriterApiApplication<
+  TAnnotationRepo extends AnnotationRepositoryPort = InMemoryAnnotationRepository,
+> {
+  public readonly annotationRepo: TAnnotationRepo;
   public readonly userRepo: UserRepositoryPort;
+  public readonly modelRepo: ModelRepositoryPort;
   public readonly realtimeGateway: SocketRealtimeGateway;
   public readonly purgeWorker: OperationalLogPurgeWorker;
   public readonly authService: AuthService;
@@ -63,16 +89,10 @@ export class SpriterApiApplication {
   public readonly annotationController: AnnotationController;
   public readonly publishedEvents: ServerRealtimeEvent[] = [];
   private readonly internalAdminToken?: string;
+  private readonly onClose?: () => Promise<void>;
+  private closed = false;
 
-  constructor(options?: {
-    clock?: ClockPort;
-    realtime?: RealtimePublisherPort;
-    userRepo?: UserRepositoryPort;
-    storage?: ObjectStoragePresignerPort;
-    internalAdminToken?: string;
-    recordPublishedHistory?: boolean;
-    maxHistorySize?: number;
-  }) {
+  constructor(options?: SpriterApiApplicationOptions<TAnnotationRepo>) {
     const nowFn = options?.clock ? () => options.clock!.now() : () => new Date();
     const recordHistory = options?.recordPublishedHistory ?? true;
     const maxHistory = recordHistory
@@ -83,17 +103,26 @@ export class SpriterApiApplication {
       configuredInternalToken && configuredInternalToken.trim().length > 0
         ? configuredInternalToken.trim()
         : undefined;
+    this.onClose = options?.onClose;
 
-    this.annotationRepo = new InMemoryAnnotationRepository();
+    const defaultInMemoryAnnotationRepo = options?.annotationRepo
+      ? undefined
+      : new InMemoryAnnotationRepository();
+    this.annotationRepo = (options?.annotationRepo ??
+      defaultInMemoryAnnotationRepo!) as TAnnotationRepo;
     this.userRepo = options?.userRepo ?? new InMemoryUserRepository();
     this.realtimeGateway = new SocketRealtimeGateway({
       recordHistory,
       maxHistorySize: maxHistory,
     });
 
-    const modelRepo = new InMemoryModelRepository((readyModel) => {
-      this.annotationRepo.seedModel(readyModel);
-    });
+    this.modelRepo =
+      options?.modelRepo ??
+      new InMemoryModelRepository((readyModel) => {
+        if (this.annotationRepo instanceof InMemoryAnnotationRepository) {
+          this.annotationRepo.seedModel(readyModel);
+        }
+      });
 
     const realtime: RealtimePublisherPort = options?.realtime ?? {
       publishToModelRoom: (modelId, event) => {
@@ -109,8 +138,8 @@ export class SpriterApiApplication {
 
     this.authService = new AuthService(this.userRepo, undefined, nowFn);
     this.modelService = new ModelService(
-      modelRepo,
-      options?.storage ?? new S3CompatiblePresignerAdapter(),
+      this.modelRepo,
+      options?.storagePresigner ?? options?.storage ?? new S3CompatiblePresignerAdapter(),
       nowFn,
     );
     this.annotationService = new AnnotationService(
@@ -128,6 +157,17 @@ export class SpriterApiApplication {
     this.authController = new AuthController(this.authService);
     this.modelController = new ModelController(this.modelService);
     this.annotationController = new AnnotationController(this.annotationService);
+  }
+
+  public async close(): Promise<void> {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    this.purgeWorker.stop();
+    if (this.onClose) {
+      await this.onClose();
+    }
   }
 
   private hasValidInternalAdminToken(providedToken?: string): boolean {
@@ -173,7 +213,7 @@ export class SpriterApiApplication {
       if (isMetricsRoute) {
         return {
           statusCode: 200,
-          body: this.annotationService.getOperationalTelemetry(),
+          body: await this.annotationService.getOperationalTelemetryAsync(),
         };
       }
       const summary = await this.purgeWorker.runOnce();
@@ -201,7 +241,7 @@ export class SpriterApiApplication {
       if (isMetricsRoute) {
         return {
           statusCode: 200,
-          body: this.annotationService.getOperationalTelemetry(),
+          body: await this.annotationService.getOperationalTelemetryAsync(),
         };
       }
       const summary = await this.purgeWorker.runOnce();

@@ -156,6 +156,18 @@ export class AnnotationService {
     };
   }
 
+  /**
+   * [A10] Async operational telemetry entrypoint: delegates to live SQL aggregation when the
+   * configured repository provides `getOperationalTelemetryFromDb` (PostgreSQL mode) and falls
+   * back to synchronous in-memory aggregation otherwise.
+   */
+  public async getOperationalTelemetryAsync(): Promise<OperationalTelemetryDto> {
+    if (typeof this.repo.getOperationalTelemetryFromDb === 'function') {
+      return this.repo.getOperationalTelemetryFromDb(this.clock.now());
+    }
+    return this.getOperationalTelemetry();
+  }
+
   private toDomainSnapshot(row: InternalDbAnnotationRecord): AnnotationDomainSnapshot {
     // Information Hiding: strips `internal_storage_bucket_token` and maps DB snake_case to domain contract
     return {
@@ -829,11 +841,13 @@ export class AnnotationService {
       if (actorRole === 'PROJECT_LEAD') {
         resolvedComments = (item.comments ?? []).map((c) => ({ ...c }));
       } else {
+        // Case-insensitive like the PostgreSQL UUID key: otherwise re-casing a stored id would skip the
+        // restore below and let a REVIEWER overwrite that comment through the persistence upsert.
         const existingCommentsById = new Map(
-          (existing?.comments ?? []).map((c) => [c.id, c] as const),
+          (existing?.comments ?? []).map((c) => [c.id.toLowerCase(), c] as const),
         );
         resolvedComments = (item.comments ?? []).map((c) => {
-          const stored = existingCommentsById.get(c.id);
+          const stored = existingCommentsById.get(c.id.toLowerCase());
           if (stored) {
             return { ...stored };
           }

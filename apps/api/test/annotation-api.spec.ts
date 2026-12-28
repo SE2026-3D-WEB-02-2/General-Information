@@ -11,6 +11,7 @@ import {
   AnnotationService,
   OPERATIONAL_LOG_TTL_DAYS,
 } from '../src/modules/annotations/domain/annotation.service.ts';
+import { ImportVersionGuardError } from '../src/modules/annotations/domain/ports.ts';
 import { AnnotationController } from '../src/modules/annotations/http/annotation.controller.ts';
 
 describe('@spriter/api — Full Stream A Backend Suite (M1–M4: [A1]–[A10])', () => {
@@ -795,10 +796,16 @@ describe('@spriter/api — Full Stream A Backend Suite (M1–M4: [A1]–[A10])',
   it('13. [A6] PostgresAnnotationRepository.bulkReplaceOrInsert guards ON CONFLICT by model_id + monotonic version and rolls back on a skipped row', async () => {
     const executedQueries: string[] = [];
     let skipAnnotationUpsert = false;
+    const modelUuid = '00000000-0000-4000-8000-000000000102';
+    const annUuid = '00000000-0000-4000-8000-000000000201';
+    const userUuid = '00000000-0000-4000-8000-000000000002';
     const fakeSqlDriver: SqlExecutorPort = {
       async query(sql) {
         const normalized = sql.replace(/\s+/g, ' ').trim();
         executedQueries.push(normalized);
+        if (normalized.startsWith('SELECT id FROM users')) {
+          return { rows: [{ id: userUuid } as any], rowCount: 1 };
+        }
         if (normalized.startsWith('INSERT INTO annotations') && skipAnnotationUpsert) {
           return { rows: [], rowCount: 0 };
         }
@@ -810,9 +817,9 @@ describe('@spriter/api — Full Stream A Backend Suite (M1–M4: [A1]–[A10])',
     };
     const pgRepo = new PostgresAnnotationRepository(fakeSqlDriver);
     const record = {
-      id: 'ann-pg-import',
-      model_id: 'model-b',
-      author_id: 'user-b',
+      id: annUuid,
+      model_id: modelUuid,
+      author_id: userUuid,
       status: 'OPEN' as const,
       version: 2,
       position: [0, 0, 0] as [number, number, number],
@@ -821,15 +828,20 @@ describe('@spriter/api — Full Stream A Backend Suite (M1–M4: [A1]–[A10])',
       updated_at: '2026-11-15T00:00:00.000Z',
     };
 
-    await pgRepo.bulkReplaceOrInsert('model-b', [record], []);
+    await pgRepo.bulkReplaceOrInsert(modelUuid, [record], []);
+    const upsertQuery = executedQueries.find((q) => q.startsWith('INSERT INTO annotations'));
+    assert.ok(upsertQuery);
     assert.ok(
-      executedQueries[0]!.includes(
+      upsertQuery.includes(
         'WHERE annotations.model_id = EXCLUDED.model_id AND annotations.version < EXCLUDED.version',
       ),
     );
 
     skipAnnotationUpsert = true;
-    await assert.rejects(() => pgRepo.bulkReplaceOrInsert('model-b', [record], []), /ann-pg-import/);
+    await assert.rejects(
+      () => pgRepo.bulkReplaceOrInsert(modelUuid, [record], []),
+      (err: unknown) => err instanceof ImportVersionGuardError && err.annotationId === annUuid,
+    );
   });
 
   it('14. [A6] Import rejects duplicate annotation ids inside one file (422 per duplicate, nothing written)', async () => {
