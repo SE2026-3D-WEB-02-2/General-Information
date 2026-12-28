@@ -43,7 +43,17 @@ docker compose -f infra/docker-compose.yml up -d
   Kiểm tra nhanh API đã sẵn sàng:
   ```bash
   curl http://localhost:4000/health
-  curl http://localhost:4000/api/v1/metrics
+  ```
+  `/api/v1/metrics` yêu cầu quyền `PROJECT_LEAD` hoặc token nội bộ (gọi không kèm header sẽ nhận `401 UNAUTHORIZED`):
+  ```bash
+  # Cách 1: đăng nhập tài khoản lead, rồi thay <LEAD_TOKEN> bằng "accessToken" trong kết quả
+  curl -X POST http://localhost:4000/api/v1/auth/login \
+    -H "Content-Type: application/json" \
+    -d '{"email":"lead@spriter.local","password":"SpriterLead#2026"}'
+  curl -H "Authorization: Bearer <LEAD_TOKEN>" http://localhost:4000/api/v1/metrics
+
+  # Cách 2: dùng token nội bộ (API phải được khởi chạy với cùng biến môi trường INTERNAL_ADMIN_TOKEN)
+  curl -H "x-internal-token: $INTERNAL_ADMIN_TOKEN" http://localhost:4000/api/v1/metrics
   ```
 - **Terminal 2 — Web Client (`VITE_DATA_MODE=live`):**
   ```bash
@@ -103,17 +113,19 @@ docker compose -f infra/docker-compose.yml up -d
 | **1:45 – 2:45** | **3. Xung đột `409 Conflict` & Retry (`[A2/A4/C3/C8]`):** | Tab A thêm bình luận mới khiến annotation tăng `v1 -> v2`. Trên Tab B (vẫn đang mở bản `v1`), bấm chuyển trạng thái `RESOLVED` $\rightarrow$ Server trả **`409 CONCURRENCY_CONFLICT`** kèm `serverSnapshot (v2)`. Giải thích **vì sao không auto-merge từng trường** (tránh vi phạm bất biến chéo), sau đó bấm **Áp dụng lại trên bản mới nhất** $\rightarrow$ thành công `200 OK` lên `v3 (RESOLVED)`. |
 | **2:45 – 3:30** | **4. Khóa tọa độ 3D (`[A2/B7]`):** | Trên pin đang `RESOLVED (v3)`, minh họa cả hai tầng bảo vệ dùng chung **Single Source of Truth** (`@spriter/shared`): Viewport khóa thao tác kéo thả (`not-allowed`) và Backend từ chối mọi `PATCH` sửa `position/normal` với `422 SPATIAL_LOCKED_WHEN_RESOLVED` (muốn dời pin bắt buộc mở lại `IN_PROGRESS`). |
 | **3:30 – 4:20** | **5. Export / Import JSON v1 & RBAC Archive (`[A3/A6/C4]`):** | Xuất JSON v1 từ Tab A. Minh họa nạp file sai `fileHash` $\rightarrow$ hộp thoại cảnh báo `409 IMPORT_MODEL_HASH_MISMATCH`; nạp file có phần tử vi phạm $\rightarrow$ báo lỗi chi tiết theo từng dòng (`422` + rollback toàn bộ). Trên Tab B (`PROJECT_LEAD`), chuyển pin sang `ARCHIVED` (chỉ tác giả hoặc Lead được phép; `huy@spriter.local` bị chặn `403`) $\rightarrow$ pin trở thành bất biến hoàn toàn (`422 ANNOTATION_ARCHIVED_IMMUTABLE`). |
-| **4:20 – 5:00** | **6. Telemetry `/api/v1/metrics` & Chứng minh tự động (`[A8–A10]`):** | Mở `http://localhost:4000/api/v1/metrics` cho hội đồng thấy `windowDays: 7`, `conflictCount`, `invariantViolationCount`, `conflictRatePercent` và cờ cảnh báo **ADR-001 (`> 8%`)**. Cuối cùng chạy nhanh `npm run test:e2e && npm run test:load` trên Terminal 3 để chứng minh toàn bộ 9 kịch bản Full-Stack E2E (< 0.2s) và 984 tác vụ đồng thời (`0 Lost Updates`, `p95 <= 2.5s`). |
+| **4:20 – 5:00** | **6. Telemetry `/api/v1/metrics` & Chứng minh tự động (`[A8–A10]`):** | Trên Terminal 3, chạy `curl -H "Authorization: Bearer <LEAD_TOKEN>" http://localhost:4000/api/v1/metrics` (hoặc `-H "x-internal-token: $INTERNAL_ADMIN_TOKEN"`; mở thẳng URL trên trình duyệt sẽ nhận `401`, xem mục 2.2) cho hội đồng thấy `windowDays: 7`, `conflictCount`, `invariantViolationCount`, `conflictRatePercent` và cờ cảnh báo **ADR-001 (`> 8%`)**. Cuối cùng chạy nhanh `npm run test:e2e && npm run test:load` trên Terminal 3 để chứng minh toàn bộ 9 kịch bản Full-Stack E2E (< 0.2s) và 984 tác vụ đồng thời (`0 Lost Updates`, `p95 <= 2.5s`). |
 
 ---
 
 ## 5. Ghi chú các Điểm Tích hợp Đang Hoàn thiện (Known Gaps)
 
-Nhóm cần nắm rõ 2 điểm hiện trạng sau để chủ động khi chạy demo trực tiếp:
+Nhóm cần nắm rõ 3 điểm hiện trạng sau để chủ động khi chạy demo trực tiếp:
 
-1. **Model 3D ở chế độ Live (issue `#53`):**
-   - 3D Canvas thật đã được nối vào `apps/web/src/main.tsx` từ PR `#46`: trang chính dùng `ThreeViewportBridge` và `ModelViewport` (framing, raycast Model-Local Space, `focusCamera`, kéo pin có `expectedVersion`) ở cả chế độ demo và live.
-   - Trước khi PR `#63` được merge, `main.tsx` lấy model từ `VITE_MODEL_URL`, nếu không đặt thì dùng model demo đi kèm. PR `#63` (issue `#53`) bổ sung việc lấy `downloadUrl` từ `GET /api/v1/models/:id`, đổi model sau khi upload và làm mới URL hết hạn.
+1. **Model 3D ở chế độ Live (issue `#53`) — đã hoàn thiện và nối trong `apps/web/src/main.tsx`:**
+   - **Tải model thật:** sau khi đăng nhập, `LiveModelSessionController` lấy presigned `downloadUrl` từ `GET /api/v1/models/:id` rồi đưa vào `ModelViewport`. Trước khi đăng nhập và sau khi đăng xuất, viewport để trống nên không còn nháy model demo.
+   - **Đổi model:** Model Switcher trên topbar lấy danh sách từ `GET /api/v1/models` (model `READY`, mới nhất trước). Khi đổi model, các lớp phủ pin (hover, popover, trạng thái kéo) được đặt lại.
+   - **Upload & URL hết hạn:** model vừa upload qua presigned URL được mở ngay; khi lượt tải trả `403` do URL hết hạn, web client tự xin URL mới một lần, sau đó người dùng có thể thử lại thủ công.
+   - **Điều kiện khi demo:** file `.glb` được tải trực tiếp từ MinIO/S3, nên cần chạy hạ tầng Docker ở mục 2.1. `VITE_MODEL_URL` (hoặc model demo đi kèm) chỉ còn là phương án dự phòng khi server không trả `downloadUrl`.
 2. **Backend HTTP + Socket.io server & cấu hình MinIO / CORS local:**
    - `apps/api/src/server.ts` hiện đã gắn trực tiếp **`socket.io` server** lên cùng cổng HTTP (`4000`) với xác thực JWT handshake và xử lý `room:join` + catch-up `missedAnnotations`, đồng thời mặc định dùng kho in-memory để `npm run dev:api` khởi chạy tức thì (adapter `PostgresAnnotationRepository` đã sẵn sàng cho kết nối PostgreSQL 16).
    - `S3CompatiblePresignerAdapter` ký URL theo chuẩn **AWS SigV4** (ràng buộc `content-length` + `host`) và khớp sẵn mặc định với `infra/docker-compose.yml` (`http://localhost:9000`, bucket `models`, `spriter_minio` / `spriter_minio_password`).

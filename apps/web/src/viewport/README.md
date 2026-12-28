@@ -14,7 +14,7 @@ flowchart LR
     Bridge[ThreeViewportBridge<br/>implements ViewportBridge]
     MV[ModelViewport.tsx<br/>R3F Canvas, chỉ là glue]
     Load[model-loader / model-load-state<br/>gltf-loader / model-dispose]
-    Frame[camera-framing / camera-focus]
+    Frame[camera-framing / camera-focus / camera-flight]
     Pick[surface-pick]
     Pins[pin-instances / pin-material<br/>occlusion-scheduler / pin-diff]
   end
@@ -54,13 +54,13 @@ flowchart LR
 
 | Issue | User story | Given / When / Then | Test |
 |---|---|---|---|
-| #11 B1 | Là reviewer, tôi muốn model hiện vừa khung hình ngay khi mở, để không phải tự tìm model. | Given model lệch tâm, cỡ 0.01 m đến 1000 m; When tải xong; Then camera nhìn vào tâm hộp bao, `near = max(r/1000, 0.001)`, `far = max(r·100, 100)`, đỉnh không bị sửa | B1-1…B1-9 |
-| #12 B2 | Là reviewer, tôi muốn click lên bề mặt để đặt pin đúng chỗ. | Given đang bật đặt pin; When click (lệch ≤ 5 px); Then phát `SurfacePick` model-local, pháp tuyến đơn vị. When kéo > 5 px; Then không tạo pick | B2-1…B2-10 |
+| #11 B1 | Là reviewer, tôi muốn model hiện vừa khung hình ngay khi mở, để không phải tự tìm model. | Given model lệch tâm, cỡ 0.01 m đến 1000 m; When tải xong; Then camera nhìn vào tâm hộp bao, `near = max(r/1000, 0.001)`, `far = max(r·100, 100)`, đỉnh không bị sửa | B1-1…B1-11 |
+| #12 B2 | Là reviewer, tôi muốn click lên bề mặt để đặt pin đúng chỗ. | Given đang bật đặt pin; When click (lệch ≤ 5 px); Then phát `SurfacePick` model-local, pháp tuyến đơn vị. When kéo > 5 px; Then không tạo pick | B2-1…B2-11 |
 | #13 B3 | Là reviewer, tôi muốn nhìn màu pin là biết trạng thái. | Given 4 pin 4 trạng thái; Then màu `#ef4444 #f59e0b #10b981 #6b7280`; pin chọn to 1.35 lần; pin bị che opacity 0.25 | B3-*, B8-5…B8-7 |
-| #14 B4 | Là reviewer, tôi muốn chọn annotation ở sidebar thì camera bay về góc nhìn của tác giả. | Given annotation có `cameraState` hợp lệ; When chọn ở sidebar; Then `setLookAt(6 số, true)`. Given toạ độ `NaN`; Then camera không nhận lệnh | B4-1…B4-8 |
+| #14 B4 | Là reviewer, tôi muốn chọn annotation ở sidebar thì camera bay về góc nhìn của tác giả. | Given annotation có `cameraState` hợp lệ; When chọn ở sidebar; Then `setLookAt(6 số, true)`. Given toạ độ `NaN`; Then camera không nhận lệnh. Given camera đang bay; When người dùng kéo hoặc cuộn; Then camera dừng ngay tại chỗ và theo tay người dùng | B4-1…B4-16 |
 | #15 B5 | Là reviewer, tôi muốn thấy tiến độ tải model lớn và biết khi link hết hạn. | Given presigned URL; When tải; Then `IDLE → LOADING(progressPercent) → READY`. Given URL trả 403; Then `ERROR` với `URL_EXPIRED` và nút lấy link mới | B5-1…B5-10, B5-L1…L7, B5-F1…F9, B5-D1…D5, B5-C1…C2 |
 | #16 B6 | Là reviewer, tôi muốn pin của người khác cập nhật mà góc nhìn của tôi không bị giật. | Given đang xoay camera; When pin đổi qua realtime; Then chỉ pin đó được vẽ lại, camera giữ nguyên | B6-* |
-| #17 B7 | Là reviewer, tôi muốn kéo pin sang chỗ đúng hơn, nhưng pin đã chốt thì không ai dời được. | Given pin `OPEN`/`IN_PROGRESS`; When kéo; Then được đề xuất vị trí mới. Given pin `RESOLVED`/`ARCHIVED`; When kéo; Then con trỏ `not-allowed`, pin đứng yên, lý do `SPATIAL_LOCKED_WHEN_RESOLVED`/`ANNOTATION_ARCHIVED_IMMUTABLE`. Nhấn rồi nhích ≤ 5 px là click, không kéo; pin bị xoá giữa lúc kéo thì dừng kéo và báo. Nhấn `Escape` giữa lúc kéo thì hủy kéo, pin về chỗ cũ, vẫn được chọn, không gửi PATCH | drag-guard, B7-1…B7-27, B7-S1…S16, viewer-layers |
+| #17 B7 | Là reviewer, tôi muốn kéo pin sang chỗ đúng hơn, nhưng pin đã chốt thì không ai dời được. | Given pin `OPEN`/`IN_PROGRESS`; When kéo; Then được đề xuất vị trí mới. Given pin `RESOLVED`/`ARCHIVED`; When kéo; Then con trỏ `not-allowed`, pin đứng yên, lý do `SPATIAL_LOCKED_WHEN_RESOLVED`/`ANNOTATION_ARCHIVED_IMMUTABLE`. Nhấn rồi nhích ≤ 5 px là click, không kéo; pin bị xoá giữa lúc kéo thì dừng kéo và báo. Nhấn `Escape` giữa lúc kéo thì hủy kéo, pin về chỗ cũ, vẫn được chọn, không gửi PATCH | drag-guard, B7-1…B7-30, B7-S1…S18, viewer-layers |
 | #18 B8 | Là reviewer, tôi muốn model có 500 pin vẫn mượt. | Given 500 pin; Then tính buffer < 5 ms, ≤ 40 raycast/frame, đủ 500 pin sau 13 frame | B8-1…B8-15 |
 
 ## 4. Trang dev

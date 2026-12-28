@@ -1,19 +1,31 @@
 import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
-import type { AnnotationDomainSnapshot, RoomJoinAck, RoomJoinPayload, ServerRealtimeEvent } from '@spriter/shared';
+import fs from 'node:fs';
+import { after, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { Raycaster, Vector3 } from 'three';
+import { createServer } from 'vite';
+import type { AnnotationDomainSnapshot, AuthSessionResponseDto, ModelSummaryDto, RoomJoinAck, RoomJoinPayload, ServerRealtimeEvent } from '@spriter/shared';
 import { AnnotationWorkspaceStore } from '../src/app/annotation-store.ts';
 import { FakeWorkspaceApi } from '../src/adapters/fake-workspace-api.ts';
 import { ApiClientError, HttpAnnotationApi } from '../src/adapters/http-annotation-api.ts';
 import { createModelDownloadFetch } from '../src/adapters/model-download.ts';
-import { ModelUploadService } from '../src/adapters/model-upload.ts';
+import { ModelUploadService, uploadBinaryWithProgress } from '../src/adapters/model-upload.ts';
 import { SocketRealtimeAdapter, type SocketLike } from '../src/adapters/socket-realtime-adapter.ts';
 import { AnnotationThreadPanelController } from '../src/features/annotations/AnnotationThreadController.ts';
+import { trappedFocusTarget } from '../src/features/annotations/focus-trap.ts';
+import { importErrorText, parseImportFile } from '../src/features/annotations/import-file.ts';
 import { fetchLatestAnnotation } from '../src/features/annotations/latest-annotation.ts';
+import { loadModelAnnotations } from '../src/features/annotations/load-annotations.ts';
+import { mergeModels } from '../src/features/annotations/model-list.ts';
 import {
   annotationListMessage, avatarTone, computeFloatingCardPosition, countAnnotationsByStatus, initials, matchesAnnotationQuery,
   nextVisibleAnnotationId, shortDisplayName, workspaceShortcut,
 } from '../src/features/annotations/annotation-view.ts';
+import type { WorkspaceApiPort } from '../src/features/annotations/workspace-ports.ts';
 import { FakeViewportBridge } from '../src/viewport/FakeViewportBridge.ts';
+import { createGltfLoader } from '../src/viewport/gltf-loader.ts';
 import { ThreeViewportBridge } from '../src/viewport/ThreeViewportBridge.ts';
 import type { SurfacePick } from '../src/viewport/bridge.ts';
 
@@ -511,7 +523,7 @@ describe('Stream C — collaboration workflow', () => {
   it('#51: an import updates existing demo pins on a new version and leaves unlisted pins intact', async () => {
     const api = new FakeWorkspaceApi();
     const payload = await api.exportAnnotations(base.modelId);
-    const previous = payload.annotations.at(-1)!;
+    const previous = payload.annotations.find((pin) => pin.status === 'IN_PROGRESS')!;
     const added = { ...base, id: 'imported-only' };
     const result = await api.importAnnotations(base.modelId, {
       payload: { ...payload, annotations: [{ ...previous, version: 1, position: [4, 0, 2] }, added] },
@@ -691,5 +703,415 @@ describe('Stream C — floating pin cards', () => {
       { gap: 16, prefer: ['top', 'bottom'] });
     assert.deepEqual(above(350), { left: 400, top: 350 - 16 - 60, placement: 'top' });
     assert.deepEqual(above(80), { left: 400, top: 96, placement: 'bottom' });
+  });
+});
+
+/** Rejects with an ApiClientError of this status and code. */
+const apiError = (statusCode: number, errorCode: string) => (error: unknown) => {
+  assert.ok(error instanceof ApiClientError, String(error));
+  assert.deepEqual([error.statusCode, error.detail.errorCode], [statusCode, errorCode]);
+  return true;
+};
+const importReasons = (...reasons: string[]) => (error: unknown) => {
+  assert.ok(error instanceof ApiClientError, String(error));
+  assert.equal(error.detail.errorCode, 'IMPORT_VALIDATION_FAILED');
+  assert.deepEqual(error.detail.itemErrors?.map((item) => item.reasonCode), reasons);
+  return true;
+};
+const modelId = base.modelId;
+
+async function uploadDemoModel(api: FakeWorkspaceApi, name: string, hash = '1'.repeat(64)): Promise<ModelSummaryDto> {
+  return new ModelUploadService(api, async () => {}, async () => hash).upload(new File(['glTF'], name), () => {});
+}
+
+describe('Stream C — demo pins on demo-model.glb', () => {
+  it('every seeded pin touches the mesh it names, faces outwards, and is not hidden from its own camera', async () => {
+    const glb = fs.readFileSync(new URL('../src/viewport/assets/demo-model.glb', import.meta.url));
+    const { scene } = await createGltfLoader().parseAsync(new Uint8Array(glb).buffer, '');
+    scene.updateMatrixWorld(true);
+    const { items } = await new FakeWorkspaceApi().listAnnotations(modelId);
+    assert.equal(items.length, 3);
+    for (const pin of items) {
+      const position = new Vector3(...pin.position);
+      const normal = new Vector3(...pin.normal);
+      const surface = new Raycaster(position.clone().addScaledVector(normal, 0.5), normal.clone().negate()).intersectObject(scene, true)[0];
+      assert.equal(surface?.object.name, pin.meshName, pin.id);
+      assert.ok(surface.point.distanceTo(position) < 1e-3, `${pin.id} is off the surface`);
+      const faceNormal = surface.face!.normal.clone().transformDirection(surface.object.matrixWorld);
+      assert.ok(faceNormal.distanceTo(normal) < 1e-3, `${pin.id} normal`);
+
+      const camera = new Vector3(...pin.cameraState.position);
+      const toPin = position.clone().sub(camera).normalize();
+      const seen = new Raycaster(camera, toPin).intersectObject(scene, true)[0];
+      assert.ok(seen && seen.point.distanceTo(position) < 1e-3, `${pin.id} is hidden from its camera`);
+      const view = new Vector3(...pin.cameraState.target).sub(camera).normalize();
+      assert.ok(toPin.angleTo(view) < Math.PI / 9, `${pin.id} is framed`);
+    }
+  });
+});
+
+describe('Stream C — delete a pin', () => {
+  it('the demo API lets only the author or a lead delete, as the shared policy says', async () => {
+    const api = new FakeWorkspaceApi();
+    assert.deepEqual(await api.deleteAnnotation('ann-demo-1'), { deletedId: 'ann-demo-1' });
+    await assert.rejects(api.deleteAnnotation('ann-demo-1'), apiError(404, 'ANNOTATION_NOT_FOUND'));
+    await assert.rejects(api.deleteAnnotation('ann-demo-2'), apiError(403, 'FORBIDDEN_OPERATION'));
+    assert.deepEqual((await api.listAnnotations(modelId)).items.map((pin) => pin.id), ['ann-demo-2', 'ann-demo-3']);
+  });
+
+  it('the HTTP adapter sends an authenticated DELETE to the encoded pin', async () => {
+    const api = new HttpAnnotationApi('http://api.local', async (url, init) => {
+      assert.equal(String(url), 'http://api.local/api/v1/annotations/pin%20%2F1');
+      assert.equal(init?.method, 'DELETE');
+      assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer t');
+      return Response.json({ deletedId: 'pin /1' });
+    });
+    api.setAccessToken('t');
+    assert.deepEqual(await api.deleteAnnotation('pin /1'), { deletedId: 'pin /1' });
+  });
+});
+
+describe('Stream C — several models', () => {
+  it('the demo API keeps every uploaded model, and pins, export and import belong to one of them', async () => {
+    const api = new FakeWorkspaceApi();
+    const first = await uploadDemoModel(api, 'first.glb', '1'.repeat(64));
+    const second = await uploadDemoModel(api, 'second.glb', '2'.repeat(64));
+    assert.deepEqual((await api.listModels()).items.map((model) => model.id), [modelId, first.id, second.id]);
+    assert.deepEqual(await api.getModel(first.id), first);
+
+    const exported = await api.exportAnnotations(first.id);
+    assert.deepEqual(exported.modelMeta, { name: 'first.glb', fileHash: first.fileHash });
+    assert.deepEqual(exported.annotations, []);
+    const payload = { ...exported, annotations: [{ ...base, id: 'only-first' }] };
+    await api.importAnnotations(first.id, { payload });
+    assert.equal((await api.listAnnotations(first.id)).totalCount, 1);
+    await assert.rejects(api.importAnnotations(second.id, { payload }), apiError(409, 'IMPORT_MODEL_HASH_MISMATCH'));
+
+    for (const call of [api.getModel('nope'), api.exportAnnotations('nope'), api.importAnnotations('nope', { payload })]) {
+      await assert.rejects(call, apiError(404, 'MODEL_NOT_FOUND'));
+    }
+  });
+
+  it('the HTTP adapter reads GET /api/v1/models', async () => {
+    const api = new HttpAnnotationApi('http://api.local', async (url) => {
+      assert.equal(String(url), 'http://api.local/api/v1/models');
+      return Response.json({ items: [] });
+    });
+    assert.deepEqual(await api.listModels(), { items: [] });
+  });
+
+  it('the switcher list replaces a model by ID and leaves out unfinished uploads', () => {
+    const model = (id: string, over: Partial<ModelSummaryDto> = {}): ModelSummaryDto => ({
+      id, name: `${id}.glb`, storageKey: id, fileSize: 1, fileHash: 'h', status: 'READY', uploadedBy: 'u', createdAt: base.updatedAt, ...over,
+    });
+    const merged = mergeModels([model('a'), model('b')], [model('b', { name: 'new.glb' }), model('c', { status: 'UPLOAD_PENDING' })]);
+    assert.deepEqual(merged.map((item) => item.name), ['a.glb', 'new.glb']);
+  });
+});
+
+describe('Stream C — import and pagination of the demo API match the backend', () => {
+  it('rejects duplicate IDs, pins of another model, archived pins and moved resolved pins, and writes nothing', async () => {
+    const api = new FakeWorkspaceApi();
+    const other = await uploadDemoModel(api, 'other.glb');
+    const payload = await api.exportAnnotations(modelId);
+    const resolved = payload.annotations.find((pin) => pin.status === 'RESOLVED')!;
+    const load = (annotations: AnnotationDomainSnapshot[], target = modelId) =>
+      api.importAnnotations(target, { mode: 'FORCE_HASH_MISMATCH', payload: { ...payload, annotations } });
+
+    const added = { ...base, id: 'added' };
+    await assert.rejects(load([added, added]), importReasons('DUPLICATE_ANNOTATION_ID'));
+    await assert.rejects(load([added, resolved], other.id), importReasons('ANNOTATION_ID_OWNED_BY_OTHER_MODEL'));
+    await assert.rejects(load([added, { ...resolved, position: [0, 0, 0] }]), importReasons('SPATIAL_LOCKED_WHEN_RESOLVED'));
+    await assert.rejects(load([added, { ...resolved, status: 'ARCHIVED', position: [0, 0, 0] }]), importReasons('SPATIAL_LOCKED_WHEN_RESOLVED'));
+    assert.equal((await api.listAnnotations(modelId)).totalCount, 3, 'all or nothing');
+
+    const reopenedAsOpen = await new FakeWorkspaceApi().importAnnotations(modelId, {
+      payload: { ...payload, annotations: [{ ...resolved, status: 'OPEN', position: [0, 0, 0] }] },
+    });
+    assert.deepEqual([reopenedAsOpen.annotations[0]?.status, reopenedAsOpen.annotations[0]?.position], ['OPEN', [0, 0, 0]]);
+    const reopened = await load([{ ...resolved, status: 'IN_PROGRESS', position: [0, 0, 0] }]);
+    assert.equal(reopened.annotations[0]?.version, resolved.version + 1, 'moving is allowed when the pin is reopened');
+    await load([{ ...resolved, position: [0, 0, 0], status: 'ARCHIVED' }]);
+    await assert.rejects(load([{ ...resolved, position: [0, 0, 0] }]), importReasons('ANNOTATION_ARCHIVED_IMMUTABLE'));
+  });
+
+  it('reports a file without modelMeta or without a payload object instead of crashing', async () => {
+    const api = new FakeWorkspaceApi();
+    const { modelMeta: _, ...payload } = await api.exportAnnotations(modelId);
+    await assert.rejects(api.importAnnotations(modelId, { payload: payload as never }), apiError(409, 'IMPORT_MODEL_HASH_MISMATCH'));
+    for (const broken of [null, [], 'text']) {
+      await assert.rejects(api.importAnnotations(modelId, { payload: broken as never }), importReasons('INVALID_SCHEMA'));
+    }
+  });
+
+  it('exports more than 1000 pins', async () => {
+    const api = new FakeWorkspaceApi();
+    const payload = await api.exportAnnotations(modelId);
+    const many = Array.from({ length: 1100 }, (_, index) => ({ ...base, id: `bulk-${index}` }));
+    await api.importAnnotations(modelId, { payload: { ...payload, annotations: many } });
+    const { annotations } = await api.exportAnnotations(modelId);
+    assert.equal(new Set(annotations.map((pin) => pin.id)).size, 1103);
+  });
+
+  it('continues after a cursor whose pin was deleted, and includes a change at exactly updatedAfter', async () => {
+    const api = new FakeWorkspaceApi();
+    const first = await api.listAnnotations(modelId, { limit: 1 });
+    assert.equal(first.nextCursor, 'ann-demo-1');
+    await api.deleteAnnotation('ann-demo-1');
+    const second = await api.listAnnotations(modelId, { limit: 1, cursor: first.nextCursor! });
+    assert.deepEqual(second.items.map((pin) => pin.id), ['ann-demo-2']);
+    const since = second.items[0]!.updatedAt;
+    assert.deepEqual((await api.listAnnotations(modelId, { updatedAfter: since })).items.map((pin) => pin.id), ['ann-demo-2']);
+  });
+});
+
+describe('Stream C — reading an import file', () => {
+  const file = { schemaVersion: '1.0', exportedAt: base.updatedAt, modelMeta: { name: 'm', fileHash: 'h' }, annotations: [base] };
+
+  it('refuses text that is not an export file with a readable message', () => {
+    assert.throws(() => parseImportFile('<html>'), /không phải JSON/);
+    for (const value of [null, [], 3, 'x', {}, { ...file, modelMeta: undefined }, { ...file, schemaVersion: '2.0' }]) {
+      assert.throws(() => parseImportFile(JSON.stringify(value)), /không đúng cấu trúc ExportFileV1/);
+    }
+  });
+
+  it('returns the payload, or the pins that are wrong', () => {
+    assert.equal(parseImportFile(JSON.stringify(file)).payload?.annotations[0]?.id, base.id);
+    const { itemErrors } = parseImportFile(JSON.stringify({ ...file, annotations: [base, { ...base, normal: [0, 2, 0] }] }));
+    assert.deepEqual(itemErrors?.map((item) => item.index), [1]);
+  });
+
+  it('numbers pins from 1 and never shows "Dòng 0"', () => {
+    assert.equal(importErrorText({ index: 0, message: 'sai' }), 'Dòng 1: sai');
+    assert.equal(importErrorText({ index: -1, message: 'sai' }), 'Lỗi cấu trúc: sai');
+  });
+});
+
+describe('Stream C — cancelling an upload', () => {
+  it('aborts the PUT request, rejects with AbortError and never confirms', async (t) => {
+    const requests: FakeXhr[] = [];
+    class FakeXhr {
+      upload = {};
+      aborted = false;
+      onloadend?: () => void;
+      constructor() { requests.push(this); }
+      open() {}
+      setRequestHeader() {}
+      send() {}
+      abort() { this.aborted = true; this.onloadend?.(); }
+    }
+    const original = globalThis.XMLHttpRequest;
+    globalThis.XMLHttpRequest = FakeXhr as never;
+    t.after(() => { globalThis.XMLHttpRequest = original; });
+
+    const api = new FakeWorkspaceApi();
+    const confirm = t.mock.method(api, 'confirmUpload');
+    const cancel = new AbortController();
+    const uploading = new ModelUploadService(api, uploadBinaryWithProgress, async () => 'hash')
+      .upload(new File(['x'], 'big.glb'), () => {}, cancel.signal);
+    const rejected = assert.rejects(uploading, { name: 'AbortError' });
+    while (requests.length === 0) await new Promise((resolve) => setImmediate(resolve));
+    cancel.abort();
+    await rejected;
+    assert.equal(requests[0]!.aborted, true);
+    assert.equal(confirm.mock.callCount(), 0);
+
+    await assert.rejects(uploadBinaryWithProgress('u', new File(['x'], 'a.glb'), () => {}, cancel.signal), { name: 'AbortError' });
+    assert.equal(requests.length, 1, 'no request for a signal that is already aborted');
+  });
+});
+
+type Page = Awaited<ReturnType<FakeWorkspaceApi['listAnnotations']>>;
+const page = (items: AnnotationDomainSnapshot[], nextCursor: string | null = null, serverTime = base.updatedAt): Page =>
+  ({ items, nextCursor, totalCount: items.length, serverTime });
+const pinAt = (id: string, version = 1) => ({ ...base, id, version });
+
+describe('Stream C — loading many pins', () => {
+  it('shows each page as it arrives and does not restore a pin deleted while a page was on its way', async () => {
+    const store = new AnnotationWorkspaceStore(new FakeViewportBridge());
+    const removedIds = new Set<string>();
+    const limits: Array<number | undefined> = [];
+    const shown: string[][] = [];
+    await loadModelAnnotations({
+      api: {
+        async listAnnotations(_model, query = {}) {
+          limits.push(query.limit);
+          shown.push(store.getAnnotations().map((pin) => pin.id));
+          if (!query.cursor) return page([pinAt('a'), pinAt('b')], 'b');
+          store.removeAnnotation('c');
+          removedIds.add('c');
+          return page([pinAt('c'), pinAt('d')]);
+        },
+      },
+      store, modelId, removedIds, isCancelled: () => false,
+    });
+    assert.deepEqual(limits, [200, 200]);
+    assert.deepEqual(shown, [[], ['a', 'b']]);
+    assert.deepEqual(store.getAnnotations().map((pin) => pin.id), ['a', 'b', 'd']);
+  });
+
+  it('a cancelled load adds nothing more', async () => {
+    const store = new AnnotationWorkspaceStore(new FakeViewportBridge());
+    let calls = 0;
+    await loadModelAnnotations({
+      api: { async listAnnotations() { calls += 1; return page([pinAt(`p${calls}`)], `p${calls}`); } },
+      store, modelId, removedIds: new Set(), isCancelled: () => calls === 2,
+    });
+    assert.equal(calls, 2);
+    assert.deepEqual(store.getAnnotations().map((pin) => pin.id), ['p1']);
+  });
+});
+
+describe('Stream C — realtime catch-up', () => {
+  function setUp(listAnnotations: WorkspaceApiPort['listAnnotations']) {
+    const handlers = new Map<string, (...args: unknown[]) => void>();
+    const socket: SocketLike = {
+      connected: false, on(event, handler) { handlers.set(event, handler); }, off() {}, emit() {},
+    };
+    const store = new AnnotationWorkspaceStore(new FakeViewportBridge());
+    const api = new FakeWorkspaceApi();
+    api.listAnnotations = listAnnotations;
+    const deleted: string[] = [];
+    const adapter = new SocketRealtimeAdapter(socket, modelId, store, api, undefined, undefined, (id) => deleted.push(id));
+    adapter.start();
+    return { adapter, store, deleted, emit: (event: { type: string; [key: string]: unknown }) => handlers.get(event.type)!({ modelId, ...event }) };
+  }
+
+  it('runs once more when a comment arrives during a catch-up that already read past it', async () => {
+    const firstPage = Promise.withResolvers<Page>();
+    let calls = 0;
+    const { adapter, store, emit } = setUp(async () => {
+      calls += 1;
+      return calls === 1 ? firstPage.promise : page([pinAt('a', 2)]);
+    });
+    const syncing = adapter.catchUp();
+    emit({ type: 'comment:created', annotationId: 'a', previousVersion: 1, annotationVersion: 2 });
+    emit({ type: 'comment:created', annotationId: 'a', previousVersion: 1, annotationVersion: 2 });
+    firstPage.resolve(page([pinAt('a', 1)]));
+    await syncing;
+    assert.equal(calls, 2, 'requests made during one pass share the next pass');
+    assert.equal(store.getAnnotations()[0]?.version, 2);
+  });
+
+  it('a request made during a failing catch-up is still served', async () => {
+    const firstPage = Promise.withResolvers<Page>();
+    let calls = 0;
+    const { adapter, store } = setUp(async () => {
+      calls += 1;
+      return calls === 1 ? firstPage.promise : page([pinAt('a')]);
+    });
+    const syncing = adapter.catchUp();
+    void adapter.catchUp();
+    firstPage.reject(new Error('network'));
+    await syncing;
+    assert.equal(store.getAnnotations().length, 1);
+  });
+
+  it('continues from the server time of the first page, not the last', async () => {
+    const since: Array<string | undefined> = [];
+    const { adapter } = setUp(async (_model, query = {}) => {
+      since.push(query.updatedAfter);
+      return query.cursor ? page([], null, '2026-01-01T00:00:09.000Z') : page([pinAt('a')], 'a', '2026-01-01T00:00:01.000Z');
+    });
+    await adapter.catchUp();
+    assert.equal(adapter.getLastSyncIso(), '2026-01-01T00:00:01.000Z');
+    await adapter.catchUp();
+    assert.equal(since[2], '2026-01-01T00:00:01.000Z');
+  });
+
+  it('reports a deletion and does not restore the pin from a page read before it', async () => {
+    const pending = Promise.withResolvers<Page>();
+    const { adapter, store, deleted, emit } = setUp(() => pending.promise);
+    const syncing = adapter.catchUp();
+    emit({ type: 'annotation:deleted', annotationId: 'gone' });
+    pending.resolve(page([pinAt('gone'), pinAt('kept')]));
+    await syncing;
+    assert.deepEqual(store.getAnnotations().map((pin) => pin.id), ['kept']);
+    assert.deepEqual(deleted, ['gone']);
+  });
+});
+
+describe('Stream C — HTTP errors', () => {
+  it('turns an HTML gateway page and an unreadable success into a clean ApiClientError', async () => {
+    const answer = (status: number, body: string) =>
+      new HttpAnnotationApi('http://api.local', async () => new Response(body, { status })).listAnnotations(modelId);
+    for (const status of [502, 504]) {
+      await assert.rejects(answer(status, '<html>Bad gateway</html>'), (error: unknown) => {
+        apiError(status, 'INTERNAL_SERVER_ERROR')(error);
+        assert.match((error as Error).message, new RegExp(`HTTP ${status}`));
+        return true;
+      });
+    }
+    await assert.rejects(answer(404, ''), apiError(404, 'NOT_FOUND'));
+    await assert.rejects(answer(500, 'null'), apiError(500, 'INTERNAL_SERVER_ERROR'));
+    await assert.rejects(answer(200, '<html>'), apiError(200, 'INTERNAL_SERVER_ERROR'));
+  });
+
+  it('reports a 401 only for a request of the signed-in session, not for a wrong password', async () => {
+    const api = new HttpAnnotationApi('http://api.local', async () =>
+      Response.json({ errorCode: 'UNAUTHORIZED', message: 'no' }, { status: 401 }));
+    let expired = 0;
+    api.onUnauthorized = () => { expired += 1; };
+    await assert.rejects(api.login({ email: 'a@b.c', password: 'wrong' }), apiError(401, 'UNAUTHORIZED'));
+    assert.equal(expired, 0);
+    api.setAccessToken('expired');
+    await assert.rejects(api.patchAnnotation(base.id, { expectedVersion: 1 }), apiError(401, 'UNAUTHORIZED'));
+    assert.equal(expired, 1);
+  });
+});
+
+describe('Stream C — workspace markup', async () => {
+  // Node cannot load .tsx or .css, so Vite compiles the component as it does for the browser.
+  const vite = await createServer({
+    root: fileURLToPath(new URL('..', import.meta.url)), appType: 'custom', logLevel: 'error',
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null }, optimizeDeps: { noDiscovery: true },
+  });
+  after(() => vite.close());
+  const { CollaborationWorkspace } = await vite.ssrLoadModule('/src/features/annotations/CollaborationWorkspace.tsx');
+
+  function render(authorId: string, api: WorkspaceApiPort = new FakeWorkspaceApi()): string {
+    const bridge = new FakeViewportBridge();
+    const store = new AnnotationWorkspaceStore(bridge);
+    store.upsertSnapshot({ ...base, authorId });
+    store.selectAnnotation(base.id, false);
+    return renderToStaticMarkup(createElement(CollaborationWorkspace, { api, store, bridge, modelId, mode: 'demo' }));
+  }
+  const deleteButton = (html: string) => html.match(/<button[^>]*class="danger-button"[^>]*>.*?<\/button>/)?.[0] ?? '';
+
+  it('"Xóa pin" is enabled for the author, and disabled with the reason for anyone else', () => {
+    const own = deleteButton(render('user-ui-hieu'));
+    assert.match(own, /<svg[^>]*aria-hidden="true".*Xóa pin/);
+    assert.doesNotMatch(own, /disabled/);
+
+    const html = render('someone-else');
+    const blocked = deleteButton(html);
+    assert.match(blocked, /disabled=""/);
+    assert.match(blocked, /title="Bạn không có quyền xóa pin này\."/);
+    const reasonId = blocked.match(/aria-describedby="([^"]+)"/)![1]!;
+    assert.ok(html.includes(`<span class="sr-only" id="${reasonId}">Bạn không có quyền xóa pin này.</span>`));
+  });
+
+  it('there is no delete button when the API cannot delete, and no model switcher for one model', () => {
+    const api = new FakeWorkspaceApi() as WorkspaceApiPort;
+    api.deleteAnnotation = undefined;
+    const html = render('user-ui-hieu', api);
+    assert.equal(deleteButton(html), '');
+    assert.doesNotMatch(html, /Chọn mô hình 3D/);
+    assert.match(html, /<strong>turbine_housing_v1\.glb<\/strong>/);
+  });
+});
+
+describe('Stream C — keyboard focus in dialogs', () => {
+  it('Tab wraps at both ends, and comes back when focus is on nothing that can be used', () => {
+    const controls = ['close', 'cancel', 'confirm'];
+    assert.equal(trappedFocusTarget(controls, 'confirm', false), 'close');
+    assert.equal(trappedFocusTarget(controls, 'close', true), 'confirm');
+    assert.equal(trappedFocusTarget(controls, 'cancel', false), undefined);
+    assert.equal(trappedFocusTarget(controls, 'cancel', true), undefined);
+    for (const outside of ['page text', null]) {
+      assert.equal(trappedFocusTarget(controls, outside, false), 'close');
+      assert.equal(trappedFocusTarget(controls, outside, true), 'confirm');
+    }
+    assert.equal(trappedFocusTarget([], null, false), undefined);
   });
 });

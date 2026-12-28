@@ -1,5 +1,6 @@
 import {
   type AnnotationDomainSnapshot,
+  type ApiErrorCode,
   type AuthSessionResponseDto,
   type ConfirmModelUploadDto,
   type CreateAnnotationRequestDto,
@@ -7,6 +8,7 @@ import {
   type ExportFileV1,
   type ImportAnnotationsRequestDto,
   type ImportAnnotationsResponseDto,
+  type ImportItemError,
   type ListAnnotationsQueryDto,
   type LoginRequestDto,
   type ModelSummaryDto,
@@ -16,6 +18,8 @@ import {
   type RegisterRequestDto,
   type RequestModelUploadUrlDto,
   type UserSummary,
+  type Vec3,
+  canActorModifyAnnotation,
   evaluateAnnotationMutation,
   validateExportPayload,
   validateSurfacePick,
@@ -26,12 +30,13 @@ import { ApiClientError } from './http-annotation-api.ts';
 const MODEL_ID = 'model-gltf-01';
 const FILE_HASH = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 
+// Pins sit on the surfaces of viewport/assets/demo-model.glb, in model-local space (see viewport/dev/make-demo-glb.mjs).
 const seed: AnnotationDomainSnapshot[] = [
   {
     id: 'ann-demo-1', modelId: MODEL_ID, authorId: 'user-ui-hieu', authorName: 'Hồ Trọng Hiếu',
-    status: 'OPEN', version: 1, position: [1.2, 0.9, -0.4], normal: [0, 1, 0],
-    cameraState: { position: [3.5, 2.1, 4], target: [1.2, 0.9, -0.4] },
-    meshName: 'Front_Housing_Flange',
+    status: 'OPEN', version: 1, position: [13.5, 2.2, -7.4], normal: [0, 0, 1],
+    cameraState: { position: [14.8, 3.3, -2.6], target: [12.8, 1.8, -8.0] },
+    meshName: 'Body_Tower',
     comments: [
       { id: 'c-demo-1', authorId: 'user-ui-hieu', authorName: 'Hồ Trọng Hiếu', content: 'Kiểm tra lại khoảng hở ở mép trước của cụm vỏ.', createdAt: '2026-10-24T08:15:00.000Z' },
       { id: 'c-demo-2', authorId: 'user-3d-huy', authorName: 'Hoàng Đức Huy', content: 'Mình sẽ đối chiếu vị trí này trên mô hình mới.', createdAt: '2026-10-24T09:10:00.000Z' },
@@ -40,24 +45,28 @@ const seed: AnnotationDomainSnapshot[] = [
   },
   {
     id: 'ann-demo-2', modelId: MODEL_ID, authorId: 'user-3d-huy', authorName: 'Hoàng Đức Huy',
-    status: 'IN_PROGRESS', version: 2, position: [-0.8, 1.3, 0.5], normal: [0, 0, 1],
-    cameraState: { position: [-2, 2, 4], target: [-0.8, 1.3, 0.5] },
-    meshName: 'Door_Panel',
+    status: 'IN_PROGRESS', version: 2, position: [13.5, 3.6, -8.0], normal: [0, 1, 0],
+    cameraState: { position: [16.8, 5.6, -3.4], target: [13.2, 2.4, -8.0] },
+    meshName: 'Roof_Wing',
     comments: [{ id: 'c-demo-3', authorId: 'user-3d-huy', authorName: 'Hoàng Đức Huy', content: 'Cần làm mềm đường bo ở cạnh dưới tay nắm.', createdAt: '2026-10-23T04:20:00.000Z' }],
     createdAt: '2026-10-23T04:20:00.000Z', updatedAt: '2026-10-24T07:10:00.000Z',
   },
   {
     id: 'ann-demo-3', modelId: MODEL_ID, authorId: 'user-lead-nekover2', authorName: 'Nekover2',
-    status: 'RESOLVED', version: 3, position: [0.1, 1.8, -1.1], normal: [0, 1, 0],
-    cameraState: { position: [2, 3, 2], target: [0.1, 1.8, -1.1] },
-    meshName: 'Top_Cover',
+    status: 'RESOLVED', version: 3, position: [10.4, 0.4, -6.8], normal: [0, 1, 0],
+    cameraState: { position: [9.8, 3.4, -2.4], target: [11.6, 1.1, -7.8] },
+    meshName: 'Base_Plinth',
     comments: [{ id: 'c-demo-4', authorId: 'user-lead-nekover2', authorName: 'Nekover2', content: 'Đã chỉnh đường nối nắp theo bản CAD mới nhất.', createdAt: '2026-10-22T05:45:00.000Z' }],
     createdAt: '2026-10-21T10:00:00.000Z', updatedAt: '2026-10-22T05:45:00.000Z',
   },
 ];
 
-function clientError(statusCode: number, errorCode: 'VALIDATION_FAILED' | 'ANNOTATION_NOT_FOUND' | 'MODEL_NOT_FOUND' | 'IMPORT_MODEL_HASH_MISMATCH' | 'IMPORT_VALIDATION_FAILED', message: string, extra: Record<string, unknown> = {}) {
+function clientError(statusCode: number, errorCode: ApiErrorCode, message: string, extra: Record<string, unknown> = {}) {
   return new ApiClientError(statusCode, { errorCode, message, ...extra });
+}
+
+function sameVec3(a: Vec3, b: Vec3): boolean {
+  return a.every((value, index) => value === b[index]);
 }
 
 /** Browser demo adapter. It deliberately keeps all data in memory. */
@@ -70,26 +79,43 @@ export class FakeWorkspaceApi implements WorkspaceApiPort {
     fileHash: FILE_HASH, status: 'READY', uploadedBy: 'user-lead-nekover2', createdAt: '2026-10-24T00:00:00.000Z',
   };
 
-  private model = this.initialModel;
+  private readonly models = new Map<string, ModelSummaryDto>([[MODEL_ID, this.initialModel]]);
+
+  private findModel(modelId: string): ModelSummaryDto {
+    const model = this.models.get(modelId);
+    if (!model) throw clientError(404, 'MODEL_NOT_FOUND', 'Không tìm thấy model.');
+    return model;
+  }
 
   setAccessToken(_token: string | null): void {}
 
   async getModel(modelId: string): Promise<ModelSummaryDto> {
-    const model = modelId === MODEL_ID ? this.initialModel : this.model;
-    if (model.id !== modelId) throw clientError(404, 'MODEL_NOT_FOUND', 'Không tìm thấy model.');
-    return { ...model };
+    return { ...this.findModel(modelId) };
+  }
+
+  async listModels(): Promise<{ items: ModelSummaryDto[] }> {
+    return { items: Array.from(this.models.values(), (model) => ({ ...model })) };
   }
 
   async listAnnotations(modelId: string, query: ListAnnotationsQueryDto = {}): Promise<PaginatedAnnotationsResponseDto> {
     let items = Array.from(this.annotations.values()).filter((item) => item.modelId === modelId);
     if (query.status) items = items.filter((item) => item.status === query.status);
-    if (query.updatedAfter) items = items.filter((item) => item.updatedAt > query.updatedAfter!);
-    items.sort((a, b) => a.id.localeCompare(b.id));
+    if (query.updatedAfter) {
+      // Inclusive like the server: a change in the same millisecond as the last sync is not lost.
+      const threshold = Date.parse(query.updatedAfter);
+      items = items.filter((item) => Date.parse(item.updatedAt) >= threshold);
+    }
     const totalCount = items.length;
-    const start = query.cursor ? Math.max(0, items.findIndex((item) => item.id === query.cursor) + 1) : 0;
-    const limit = query.limit ?? 50;
-    const page = items.slice(start, start + limit);
-    return { items: structuredClone(page), nextCursor: start + limit < items.length ? page.at(-1)?.id ?? null : null, totalCount, serverTime: new Date().toISOString() };
+    // Keyset cursor: it still works after the pin it names is deleted. Sort and filter must use the same order.
+    items.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    const { cursor } = query;
+    if (cursor) items = items.filter((item) => item.id > cursor);
+    const limit = Math.min(Math.max(query.limit ?? 50, 1), 200);
+    const page = items.slice(0, limit);
+    return {
+      items: structuredClone(page), nextCursor: items.length > limit ? page.at(-1)?.id ?? null : null,
+      totalCount, serverTime: new Date().toISOString(),
+    };
   }
 
   async createAnnotation(modelId: string, body: CreateAnnotationRequestDto): Promise<AnnotationDomainSnapshot> {
@@ -135,23 +161,82 @@ export class FakeWorkspaceApi implements WorkspaceApiPort {
     return { ok: true as const, data: next };
   }
 
+  async deleteAnnotation(annotationId: string): Promise<{ deletedId: string }> {
+    const pin = this.annotations.get(annotationId);
+    if (!pin) throw clientError(404, 'ANNOTATION_NOT_FOUND', 'Không tìm thấy pin.');
+    if (!canActorModifyAnnotation(this.user, pin, 'DELETE')) {
+      throw clientError(403, 'FORBIDDEN_OPERATION', 'Bạn không có quyền xóa pin này.');
+    }
+    this.annotations.delete(annotationId);
+    return { deletedId: annotationId };
+  }
+
   async exportAnnotations(modelId: string): Promise<ExportFileV1> {
-    return { schemaVersion: '1.0', exportedAt: new Date().toISOString(), modelMeta: { name: this.model.name, fileHash: this.model.fileHash }, annotations: (await this.listAnnotations(modelId, { limit: 1000 })).items };
+    const { name, fileHash } = this.findModel(modelId);
+    const annotations: AnnotationDomainSnapshot[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await this.listAnnotations(modelId, { cursor, limit: 200 });
+      annotations.push(...page.items);
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor);
+    return { schemaVersion: '1.0', exportedAt: new Date().toISOString(), modelMeta: { name, fileHash }, annotations };
   }
 
   async importAnnotations(modelId: string, body: ImportAnnotationsRequestDto): Promise<ImportAnnotationsResponseDto> {
-    if (body.mode !== 'FORCE_HASH_MISMATCH' && body.payload.modelMeta.fileHash !== this.model.fileHash) {
-      throw clientError(409, 'IMPORT_MODEL_HASH_MISMATCH', 'Mã băm model không khớp.', { expectedFileHash: this.model.fileHash, actualFileHash: body.payload.modelMeta.fileHash });
-    }
+    const model = this.findModel(modelId);
+    const reject = (itemErrors: ImportItemError[]) =>
+      clientError(422, 'IMPORT_VALIDATION_FAILED', 'Dữ liệu import không hợp lệ.', { itemErrors });
     const check = validateExportPayload(body.payload);
-    if (!check.valid) throw clientError(422, 'IMPORT_VALIDATION_FAILED', 'Dữ liệu import không hợp lệ.', { itemErrors: check.itemErrors });
+    if (!check.valid && check.itemErrors.some((item) => item.index < 0)) throw reject(check.itemErrors);
+    // The payload comes from a user file: modelMeta may be missing whatever its type says.
+    const actualFileHash = body.payload.modelMeta?.fileHash ?? '';
+    if (body.mode !== 'FORCE_HASH_MISMATCH' && actualFileHash !== model.fileHash) {
+      throw clientError(409, 'IMPORT_MODEL_HASH_MISMATCH', 'Mã băm model không khớp.', { expectedFileHash: model.fileHash, actualFileHash });
+    }
+    if (!check.valid) throw reject(check.itemErrors);
+
+    const itemErrors = this.importConflicts(modelId, body.payload.annotations);
+    if (itemErrors.length > 0) throw reject(itemErrors);
+
+    const updatedAt = new Date().toISOString();
     const annotations = body.payload.annotations.map((item) => {
       const current = this.annotations.get(item.id);
-      const version = current?.modelId === modelId ? current.version + 1 : item.version;
-      return { ...structuredClone(item), modelId, version };
+      return { ...structuredClone(item), modelId, version: current ? current.version + 1 : item.version, updatedAt };
     });
-    for (const item of annotations) this.annotations.set(item.id, item);
+    for (const item of annotations) this.annotations.set(item.id, structuredClone(item));
     return { importedCount: annotations.length, annotations };
+  }
+
+  /** Reasons why the pins of a valid file cannot be written over the pins already stored. */
+  private importConflicts(modelId: string, items: readonly AnnotationDomainSnapshot[]): ImportItemError[] {
+    const errors: ImportItemError[] = [];
+    const seen = new Set<string>();
+    for (const [index, item] of items.entries()) {
+      const fail = (reasonCode: ImportItemError['reasonCode'], message: string) =>
+        errors.push({ index, annotationId: item.id, reasonCode, message });
+      if (seen.has(item.id)) {
+        fail('DUPLICATE_ANNOTATION_ID', `Pin "${item.id}" xuất hiện nhiều lần trong file.`);
+        continue;
+      }
+      seen.add(item.id);
+      const current = this.annotations.get(item.id);
+      if (!current) continue;
+      if (current.modelId !== modelId) {
+        fail('ANNOTATION_ID_OWNED_BY_OTHER_MODEL', `Pin "${item.id}" thuộc model khác.`);
+        continue;
+      }
+      const { reasonCode } = evaluateAnnotationMutation(current, {
+        // Like the server, an import may reopen a RESOLVED pin as OPEN and move it, just as it may with IN_PROGRESS.
+        status: item.status === 'OPEN' ? 'IN_PROGRESS' : item.status,
+        position: sameVec3(item.position, current.position) ? undefined : item.position,
+        normal: sameVec3(item.normal, current.normal) ? undefined : item.normal,
+      });
+      // An import may restore any status, so a transition that is not allowed by hand is not an error here.
+      if (reasonCode === 'ANNOTATION_ARCHIVED_IMMUTABLE') fail(reasonCode, `Pin "${item.id}" đã lưu trữ, không thể ghi đè.`);
+      else if (reasonCode === 'SPATIAL_LOCKED_WHEN_RESOLVED') fail(reasonCode, `Pin "${item.id}" đã giải quyết, không thể đổi vị trí 3D.`);
+    }
+    return errors;
   }
 
   private session(): AuthSessionResponseDto {
@@ -179,8 +264,13 @@ export class FakeWorkspaceApi implements WorkspaceApiPort {
 
   async confirmUpload(modelId: string, body: ConfirmModelUploadDto): Promise<ModelSummaryDto> {
     const upload = this.pendingUploads.get(modelId);
-    if (upload) this.pendingUploads.delete(modelId);
-    this.model = { ...this.model, ...upload, id: modelId, fileSize: body.fileSize, fileHash: body.fileHash, status: 'READY' };
-    return { ...this.model };
+    if (!upload) return { ...this.findModel(modelId) };
+    this.pendingUploads.delete(modelId);
+    const model: ModelSummaryDto = {
+      ...upload, id: modelId, fileSize: body.fileSize, fileHash: body.fileHash, status: 'READY',
+      uploadedBy: this.user.id, createdAt: new Date().toISOString(),
+    };
+    this.models.set(modelId, model);
+    return { ...model };
   }
 }

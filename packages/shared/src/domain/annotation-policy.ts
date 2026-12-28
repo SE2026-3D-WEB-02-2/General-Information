@@ -41,6 +41,7 @@ export type PolicyReasonCode =
   | 'INVALID_STATE_TRANSITION'
   | 'MISSING_RESOLUTION_COMMENT'
   | 'INVALID_UNIT_NORMAL_VECTOR'
+  | 'INVALID_POSITION_VECTOR'
   | 'SPATIAL_LOCKED_WHEN_RESOLVED';
 
 export interface PolicyEvaluationResult {
@@ -69,12 +70,19 @@ export const CONTRACT_VERSION = '1.1.0';
 
 /**
  * Validates that a 3D surface normal vector is finite and normalized (unit length ~ 1.0).
+ * Components must be real numbers: arithmetic alone would coerce tuples like ["0", "1", "0"].
  */
 export function validateUnitNormal(normal: Vec3): boolean {
   if (!Array.isArray(normal) || normal.length !== 3) {
     return false;
   }
   const [nx, ny, nz] = normal;
+  if (
+    !(typeof nx === 'number' && typeof ny === 'number' && typeof nz === 'number') ||
+    !(Number.isFinite(nx) && Number.isFinite(ny) && Number.isFinite(nz))
+  ) {
+    return false;
+  }
   const magnitude = Math.sqrt(nx * nx + ny * ny + nz * nz);
   return Number.isFinite(magnitude) && Math.abs(magnitude - 1.0) <= NORMAL_VECTOR_TOLERANCE;
 }
@@ -121,7 +129,15 @@ export function evaluateAnnotationMutation(
     };
   }
 
-  const nextNormal = patch.normal ?? current.normal;
+  if (patch.position !== undefined && !validateVec3(patch.position)) {
+    return {
+      allowed: false,
+      reasonCode: 'INVALID_POSITION_VECTOR',
+      message: 'Position must be a finite [x, y, z] tuple.',
+    };
+  }
+
+  const nextNormal = patch.normal !== undefined ? patch.normal : current.normal;
   if (!validateUnitNormal(nextNormal)) {
     return {
       allowed: false,
@@ -130,7 +146,7 @@ export function evaluateAnnotationMutation(
     };
   }
 
-  if (patch.status && patch.status !== current.status) {
+  if (patch.status !== undefined && patch.status !== current.status) {
     const allowedNext = ALLOWED_TRANSITIONS[current.status] ?? [];
     if (!allowedNext.includes(patch.status)) {
       return {

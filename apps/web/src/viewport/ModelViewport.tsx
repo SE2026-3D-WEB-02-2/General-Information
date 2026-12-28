@@ -28,8 +28,8 @@ import {
 } from 'three';
 import type { Vec3 } from '@spriter/shared';
 import type { SurfacePick, ViewportPinMarker } from './bridge.ts';
-import { type CameraFraming, computeCameraFraming } from './camera-framing.ts';
-import { focusCameraWithControls } from './camera-focus.ts';
+import { CameraFlight } from './camera-flight.ts';
+import { type CameraFraming, computeCameraFraming, viewportAspect } from './camera-framing.ts';
 import { disposeModel, ModelHolder } from './model-dispose.ts';
 import { initialModelLoadState, modelLoadReducer } from './model-load-state.ts';
 import { loadModelWithState } from './model-loader.ts';
@@ -42,7 +42,7 @@ import { createPinMaterial, PIN_OPACITY_ATTRIBUTE } from './pin-material.ts';
 import { PIN_STATUS_COLORS, pinDisplayPosition, pinMarkerSize, pinSurfaceOffset, SELECTED_PIN_SCALE } from './pin-presentation.ts';
 import { type PinScreenPos, PinScreenReporter, projectPinToScreen } from './pin-projection.ts';
 import { retainDisposable } from './retain-disposable.ts';
-import { CLICK_MOVE_TOLERANCE_PX, cameraStateToModel, cameraStateToWorld, placementPickFromClick, surfacePickFromIntersection } from './surface-pick.ts';
+import { CLICK_MOVE_TOLERANCE_PX, cameraStateToModel, cameraStateToWorld, handlePlacementClick, surfacePickFromIntersection } from './surface-pick.ts';
 import { boundsFromObject, prepareModelForRaycast } from './three-model.ts';
 import type { ThreeViewportBridge } from './ThreeViewportBridge.ts';
 
@@ -67,7 +67,7 @@ type PendingPick = NonNullable<ModelViewportProps['pendingPick']>;
 
 export interface ModelViewportProps extends CanvasSignals {
   bridge: ThreeViewportBridge;
-  /** .glb URL, e.g. the presigned GET URL (`downloadUrl`) from GET /api/v1/models/:id. */
+  /** .glb URL, e.g. the presigned GET URL (`downloadUrl`) from GET /api/v1/models/:id. Empty while there is none yet: nothing is fetched. */
   modelUrl: string;
   /** A successful renewal may return the same URL, so rerun the load for each renewal. */
   urlRefreshCount?: number;
@@ -138,6 +138,10 @@ export function ModelViewport({
     const controller = new AbortController();
     let loaded: Group | null = null;
     setModel(null);
+    if (!modelUrl) {
+      dispatch({ type: 'RESET' });
+      return;
+    }
     void loadModelWithState(modelUrl, loadId, dispatch, { signal: controller.signal, fetchImpl }).then((scene) => {
       if (!scene || controller.signal.aborted) return;
       prepareModelForRaycast(scene);
@@ -296,7 +300,7 @@ interface SceneProps extends CanvasSignals {
   bridge: ThreeViewportBridge;
   resetViewRef: React.RefObject<(() => void) | null>;
   onNotice?: (message: string) => void;
-  onPinMoveRequested?: (move: PinMoveRequest) => void;
+  onPinMoveRequested?: ModelViewportProps['onPinMoveRequested'];
   onPinDragStart?: (annotationId: string) => void;
   hoveredPinId?: string | null;
   pendingPick?: PendingPick | null;
@@ -317,23 +321,34 @@ function ViewportScene({ model, bridge, resetViewRef, onCanvasEmptyClick, ...pin
   // Created without a DOM element and connected in an effect: under StrictMode React runs effect
   // cleanups once after mount, and dispose() in a cleanup would leave the controls disconnected.
   const controls = useMemo(() => new CameraControls(camera), [camera]);
+  const flight = useMemo(() => new CameraFlight(controls), [controls]);
   const [extent, setExtent] = useState<ModelExtent | null>(null);
   const initialFraming = useRef<CameraFraming | null>(null);
   const snapshot = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot);
 
   useEffect(() => {
+    const disconnectFlight = flight.connect(gl.domElement); // before the controls, see CameraFlight.connect
     controls.connect(gl.domElement);
-    return () => controls.disconnect();
-  }, [controls, gl]);
+    return () => {
+      controls.disconnect();
+      disconnectFlight();
+    };
+  }, [controls, flight, gl]);
   // Priority -1: before the pin layer, which runs first otherwise and would project with the last frame's camera.
   useFrame((_, delta) => {
     controls.update(delta);
   }, -1);
 
-  // [B1] Frame once per model. Pin updates and resizes never re-frame (B6: no camera reset).
+  // [B1] Frame once per model. Pin updates and resizes never re-frame (B6: no camera reset). A viewport
+  // without an area cannot be framed (aspect 0 puts the camera at infinity): that waits for its first real size.
+  const aspect = viewportAspect(size);
+  const framedFor = useRef<{ model: Group; controls: CameraControls } | null>(null);
   useLayoutEffect(() => {
+    if (aspect === null) return;
+    if (framedFor.current?.model === model && framedFor.current.controls === controls) return;
+    framedFor.current = { model, controls };
     const bounds = boundsFromObject(model);
-    const framing = computeCameraFraming(bounds, { fovDeg: camera.fov, aspect: size.width / Math.max(size.height, 1) });
+    const framing = computeCameraFraming(bounds, { fovDeg: camera.fov, aspect });
     camera.near = framing.near;
     camera.far = framing.far;
     camera.updateProjectionMatrix();
@@ -342,25 +357,27 @@ function ViewportScene({ model, bridge, resetViewRef, onCanvasEmptyClick, ...pin
     void controls.setLookAt(...framing.position, ...framing.target, false);
     initialFraming.current = framing;
     setExtent({ center: framing.center, minY: bounds.min[1], radius: framing.radius });
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- intentionally only when the model changes
-  }, [model, controls]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- intentionally only when the model changes or the first real size arrives
+  }, [model, controls, aspect === null]);
 
   // "Đặt lại góc nhìn": back to the framing the model opened with, only when the user asks for it.
   useEffect(() => {
     resetViewRef.current = () => {
       const framing = initialFraming.current;
-      if (framing) void controls.setLookAt(...framing.position, ...framing.target, true);
+      if (framing) flight.flyTo(framing);
     };
     return () => {
       resetViewRef.current = null;
     };
-  }, [controls, resetViewRef]);
+  }, [flight, resetViewRef]);
 
-  // [B4] focusCamera(cameraState) -> setLookAt(..., true); cameraState is model-local.
-  useEffect(
-    () => bridge.attachCameraDriver((state) => void focusCameraWithControls(controls, cameraStateToWorld(state, model))),
-    [bridge, controls, model],
-  );
+  // [B4] focusCamera(cameraState) -> setLookAt(..., true); cameraState is model-local. Not before the
+  // framing, which would overwrite it: until then the bridge keeps the request.
+  const framed = extent !== null;
+  useEffect(() => {
+    if (!framed) return;
+    return bridge.attachCameraDriver((state) => flight.flyTo(cameraStateToWorld(state, model)));
+  }, [bridge, flight, model, framed]);
 
   useEffect(() => {
     gl.domElement.style.cursor = restCursor(snapshot.placementMode);
@@ -377,15 +394,17 @@ function ViewportScene({ model, bridge, resetViewRef, onCanvasEmptyClick, ...pin
       return;
     }
     event.stopPropagation();
-    const pick = placementPickFromClick({
-      placementMode: snapshot.placementMode,
-      pointerMovePx: event.delta,
-      hit: event as unknown as Intersection,
-      modelRoot: model,
-      camera: { position: camera.position.toArray(), target: controls.getTarget(new Vector3()).toArray() },
-    });
-    if (!pick) return; // orbit drag, not a click
-    if (!bridge.emitSurfacePick(pick)) onNotice?.('Không đặt được pin tại điểm này.');
+    handlePlacementClick(
+      {
+        placementMode: snapshot.placementMode,
+        pointerMovePx: event.delta,
+        hit: event as unknown as Intersection,
+        modelRoot: model,
+        camera: { position: camera.position.toArray(), target: controls.getTarget(new Vector3()).toArray() },
+      },
+      (pick) => bridge.emitSurfacePick(pick),
+      () => onNotice?.('Không đặt được pin tại điểm này.'),
+    );
   };
 
   // Live preview of the point a click would pick. A ref, not state: it changes on every pointer move.
@@ -434,10 +453,16 @@ function ViewportScene({ model, bridge, resetViewRef, onCanvasEmptyClick, ...pin
 }
 
 const GRID_DIVISIONS = 18;
+/** Grid size and its gap below the model follow the model radius, so tiny and huge models get the same look. */
+const GRID_SIZE_PER_RADIUS = 4.5;
+const MIN_GRID_SIZE = 0.2;
+const GRID_GAP_PER_RADIUS = 0.002;
+const MIN_GRID_GAP = 0.0005;
 
 /** CAD-style floor just below the model. Decoration only: it is never a raycast target. */
 function ReferenceGrid({ extent }: { extent: ModelExtent }) {
-  const size = Math.max(Math.ceil(extent.radius * 4.5), 6);
+  const size = Math.max(extent.radius * GRID_SIZE_PER_RADIUS, MIN_GRID_SIZE);
+  const gap = Math.max(extent.radius * GRID_GAP_PER_RADIUS, MIN_GRID_GAP);
   const grid = useMemo(() => {
     const helper = new GridHelper(size, GRID_DIVISIONS, '#2b3d52', '#1c2736');
     helper.material.transparent = true;
@@ -448,7 +473,7 @@ function ReferenceGrid({ extent }: { extent: ModelExtent }) {
   }, [size]);
   // GridHelper.dispose() frees its geometry and its material.
   useEffect(() => retainDisposable(grid), [grid]);
-  return <primitive object={grid} position={[extent.center[0], extent.minY - 0.004, extent.center[2]]} raycast={() => null} />;
+  return <primitive object={grid} position={[extent.center[0], extent.minY - gap, extent.center[2]]} raycast={() => null} />;
 }
 
 function restCursor(placementMode: boolean): string {
@@ -466,7 +491,7 @@ interface PinLayerProps extends Omit<CanvasSignals, 'onCanvasEmptyClick'> {
   radius: number;
   controls: CameraControls;
   onNotice?: (message: string) => void;
-  onPinMoveRequested?: (move: PinMoveRequest) => void;
+  onPinMoveRequested?: ModelViewportProps['onPinMoveRequested'];
   onPinDragStart?: (annotationId: string) => void;
   hoveredPinId?: string | null;
   pendingPick?: PendingPick | null;
@@ -648,12 +673,13 @@ function PinLayer({
       ndc.set(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
       raycaster.setFromCamera(ndc, camera);
       const hit = raycaster.intersectObject(model, true)[0];
-      if (!hit) return;
-      const pick = surfacePickFromIntersection(hit, model, { position: camera.position.toArray(), target: controls.getTarget(new Vector3()).toArray() });
-      if (!pick) return;
+      const view = { position: camera.position.toArray(), target: controls.getTarget(new Vector3()).toArray() };
+      const pick = hit ? surfacePickFromIntersection(hit, model, view) : null;
       const travel = Math.hypot(e.clientX - drag.downX, e.clientY - drag.downY);
-      const decision = drag.session.move({ position: pick.position, normal: pick.normal }, travel);
-      if (!decision) return; // still a click (<= 5 px), or the pin was removed
+      const decision = pick
+        ? drag.session.move({ position: pick.position, normal: pick.normal }, travel)
+        : drag.session.moveOffSurface(travel);
+      if (!decision) return; // still a click (<= 5 px), the pin was removed, or an open pin is off the model
       interaction.showDecision(drag.session, decision);
       const preview = drag.session.preview();
       setDrag((d) => (d ? { ...d, moved: true, preview: { ...d.preview, ...preview } } : d));

@@ -19,6 +19,10 @@ export class SocketRealtimeAdapter {
   private readonly handlers = new Map<string, (...args: unknown[]) => void>();
   private lastSyncIso = new Date(0).toISOString();
   private syncing: Promise<void> | null = null;
+  /** Set when a catch-up is requested during another one, which may already have read past the change. */
+  private catchUpAgain = false;
+  /** Pins deleted since the current catch-up pass started: a page read before the deletion must not restore them. */
+  private deletedDuringSync = new Set<string>();
   private lifetime = new AbortController();
   private readonly socket: SocketLike;
   private readonly modelId: string;
@@ -26,6 +30,7 @@ export class SocketRealtimeAdapter {
   private readonly api: WorkspaceApiPort;
   private readonly onError?: (error: unknown) => void;
   private readonly onSynchronized?: () => void;
+  private readonly onAnnotationDeleted?: (annotationId: string) => void;
 
   constructor(
     socket: SocketLike,
@@ -34,6 +39,7 @@ export class SocketRealtimeAdapter {
     api: WorkspaceApiPort,
     onError?: (error: unknown) => void,
     onSynchronized?: () => void,
+    onAnnotationDeleted?: (annotationId: string) => void,
   ) {
     this.socket = socket;
     this.modelId = modelId;
@@ -41,6 +47,7 @@ export class SocketRealtimeAdapter {
     this.api = api;
     this.onError = onError;
     this.onSynchronized = onSynchronized;
+    this.onAnnotationDeleted = onAnnotationDeleted;
   }
 
   start(): void {
@@ -72,6 +79,7 @@ export class SocketRealtimeAdapter {
   stop(): void {
     this.lifetime.abort();
     this.syncing = null;
+    this.catchUpAgain = false;
     for (const [type, handler] of this.handlers) this.socket.off(type, handler);
     this.handlers.clear();
   }
@@ -91,6 +99,8 @@ export class SocketRealtimeAdapter {
   private async handleEvent(event: ServerRealtimeEvent): Promise<void> {
     if (!event || event.modelId !== this.modelId) return;
     if (event.type === 'annotation:deleted') {
+      this.deletedDuringSync.add(event.annotationId);
+      this.onAnnotationDeleted?.(event.annotationId);
       this.store.removeAnnotation(event.annotationId);
       return;
     }
@@ -111,27 +121,44 @@ export class SocketRealtimeAdapter {
 
   async catchUp(): Promise<void> {
     if (this.lifetime.signal.aborted) return;
-    if (this.syncing) return this.syncing;
-    const syncing = this.fetchPages(this.lifetime.signal).finally(() => {
+    if (this.syncing) {
+      this.catchUpAgain = true;
+      return this.syncing;
+    }
+    const syncing = this.runCatchUp(this.lifetime.signal).finally(() => {
       if (this.syncing === syncing) this.syncing = null;
     });
     this.syncing = syncing;
     return syncing;
   }
 
-  private async fetchPages(signal: AbortSignal): Promise<void> {
-    let cursor: string | undefined;
-    let serverTime = this.lastSyncIso;
+  private async runCatchUp(signal: AbortSignal): Promise<void> {
     do {
-      const page = await this.api.listAnnotations(this.modelId, { updatedAfter: this.lastSyncIso, cursor, limit: 50 });
+      this.catchUpAgain = false;
+      try {
+        await this.fetchPages(signal);
+      } catch (error) {
+        if (signal.aborted || !this.catchUpAgain) throw error;
+      }
+    } while (!signal.aborted && this.catchUpAgain);
+    if (signal.aborted) return;
+    this.store.clearMissedVersionGap();
+    if (this.socket.connected !== false) this.onSynchronized?.();
+  }
+
+  private async fetchPages(signal: AbortSignal): Promise<void> {
+    this.deletedDuringSync.clear();
+    let cursor: string | undefined;
+    let firstPageServerTime: string | undefined;
+    do {
+      const page = await this.api.listAnnotations(this.modelId, { updatedAfter: this.lastSyncIso, cursor, limit: 200 });
       if (signal.aborted) return;
-      this.store.upsertMany(page.items);
-      serverTime = page.serverTime;
+      this.store.upsertMany(page.items.filter((item) => !this.deletedDuringSync.has(item.id)));
+      // A pin on an earlier page may change while later pages load, so the next sync starts from the first page.
+      firstPageServerTime ??= page.serverTime;
       cursor = page.nextCursor ?? undefined;
     } while (cursor);
-    this.lastSyncIso = serverTime;
-    this.store.clearMissedVersionGap();
-    if (!signal.aborted && this.socket.connected !== false) this.onSynchronized?.();
+    this.lastSyncIso = firstPageServerTime;
   }
 
   getLastSyncIso(): string { return this.lastSyncIso; }

@@ -31,7 +31,17 @@ const fetchModel = mode === 'live'
   ? createModelDownloadFetch(modelSession.getSnapshot, modelSession.requestNewUrl)
   : undefined;
 // [B7] Saves a dragged pin with the version the drag started from (409 if someone saved it meanwhile).
-const pinMoves = createPinMoveSaver({ api, store });
+const pinMoves = createPinMoveSaver({
+  api,
+  store,
+  onConflict: (serverSnapshot, attemptedPatch) => {
+    modelSession.handleDragConflict(
+      serverSnapshot,
+      attemptedPatch,
+      'Pin vừa được người khác cập nhật; đã tải lại bản mới nhất.',
+    );
+  },
+});
 const onPinMoveRequested = (move: PinMoveRequest) => pinMoves.save(move);
 const getPendingPick = () => store.getPendingPick();
 
@@ -121,7 +131,10 @@ function SpriterApp() {
             resetPinOverlays();
             onModelUploaded(model, localObjectUrl);
           }}
-          onSelectModel={onSelectModel}
+          onSelectModel={(selectedId, fallbackName) => {
+            resetPinOverlays();
+            return onSelectModel(selectedId, fallbackName);
+          }}
           onLogoutReset={() => {
             resetPinOverlays();
             onLogoutReset();

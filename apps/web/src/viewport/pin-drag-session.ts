@@ -72,6 +72,17 @@ export class PinDragSession {
   }
 
   /**
+   * One pointer move that is not over the surface, so there is no new place to propose. An open pin waits
+   * at its last place (null). A locked pin is still reported as blocked: its cursor and message must not
+   * depend on where the pointer is.
+   */
+  public moveOffSurface(pointerTravelPx: number): PinDragDecision | null {
+    const { reasonCode } = evaluatePinDrag(this.pin, this.current);
+    if (reasonCode !== 'SPATIAL_LOCKED_WHEN_RESOLVED' && reasonCode !== 'ANNOTATION_ARCHIVED_IMMUTABLE') return null;
+    return this.move(this.current, pointerTravelPx);
+  }
+
+  /**
    * Re-checks the drag against the latest pin (e.g. a realtime update made it RESOLVED). Pass undefined
    * when the pin is gone (deleted by someone else): the drag then ends as REMOVED.
    *

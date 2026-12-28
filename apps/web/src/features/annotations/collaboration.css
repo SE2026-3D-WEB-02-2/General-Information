@@ -118,6 +118,7 @@ textarea:focus-visible {
 /* ---------- Buttons ---------- */
 .primary-button,
 .secondary-button,
+.danger-button,
 .toolbar-button,
 .icon-button,
 .text-button {
@@ -128,6 +129,7 @@ textarea:focus-visible {
 
 .primary-button,
 .secondary-button,
+.danger-button,
 .toolbar-button {
   display: inline-flex;
   align-items: center;
@@ -167,6 +169,9 @@ textarea:focus-visible {
 .toolbar-button:hover:not(:disabled) { border-color: #79cba4; background: #2b433f; }
 .secondary-button:active:not(:disabled),
 .toolbar-button:active:not(:disabled) { background: #243934; }
+.danger-button { padding: 9px 12px; border: 1px solid #80524d; background: #392928; color: #ffd0c6; white-space: nowrap; }
+.danger-button:hover:not(:disabled) { border-color: #d97a6c; background: #57332f; color: white; }
+.danger-button:active:not(:disabled) { background: #452b28; }
 .toolbar-button { white-space: nowrap; }
 .toolbar-button .icon { color: #9fb2c3; transition: color var(--ease); }
 .toolbar-button:hover:not(:disabled) .icon { color: var(--mint); }
@@ -252,6 +257,19 @@ textarea:focus-visible {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.project-title select {
+  max-width: 220px;
+  margin-left: -8px;
+  padding: 3px 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: var(--surface-3);
+  color: #dce4ee;
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+}
+.project-title select:hover:not(:disabled) { border-color: #4d5f75; }
 
 .demo-pill {
   display: flex;
@@ -497,7 +515,8 @@ textarea:focus-visible {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.pin-popover__close {
+.pin-popover__close,
+.pin-popover__delete {
   flex: none;
   width: 26px;
   height: 26px;
@@ -513,6 +532,8 @@ textarea:focus-visible {
   line-height: 1;
 }
 .pin-popover__close:hover { background: #ffffff14; color: white; }
+.pin-popover__delete { margin-right: -6px; }
+.pin-popover__delete:hover:not(:disabled) { background: #d97a6c2e; color: #ffd0c6; }
 .pin-popover__title { margin: 0; color: #f4f7fa; font: 600 15px/1.4 var(--font-ui); overflow-wrap: anywhere; }
 .pin-popover__meta { display: flex; align-items: center; gap: 8px; color: var(--text-muted); font-size: 11px; }
 .pin-popover__meta .avatar { width: 22px; height: 22px; font-size: 8px; }
@@ -830,7 +851,8 @@ textarea:focus-visible {
 .coord-chip > span + span:not(:nth-child(2))::before { content: '·'; margin: 0 7px; color: #6d7f92; }
 
 .details-author { display: flex; align-items: center; gap: 10px; padding: 12px 0; border-bottom: 1px solid var(--line); }
-.details-author > span:last-child { display: flex; flex-direction: column; gap: 3px; }
+.details-author > .danger-button { margin-left: auto; padding: 7px 10px; }
+.details-author > .avatar + span { display: flex; flex-direction: column; gap: 3px; }
 .details-author strong,
 .comment__heading strong { color: #eaf0f5; font-size: 13px; }
 .details-author small { color: var(--text-muted); font-size: 12px; }
@@ -997,7 +1019,7 @@ textarea:focus-visible {
   .topbar { gap: 10px; }
   .topbar__divider { margin-inline: 0; }
   .toolbar-button { gap: 5px; padding: 8px; font-size: 11px; }
-  .project-title strong { max-width: 150px; }
+  .project-title strong, .project-title select { max-width: 150px; }
   .user-chip { padding: 0; border: 0; background: none; }
   .user-chip__name { display: none; }
   /* The label stays available to assistive technology. */
@@ -1007,9 +1029,18 @@ textarea:focus-visible {
 
 @media (max-width: 900px) {
   .topbar { padding: 0 20px; }
-  .topbar__divider, .project-title { display: none; }
+  .topbar__divider, .project-title:not(.project-title--switcher), .project-title--switcher > span { display: none; }
   .sidebar { flex-basis: 400px; }
   .viewer__topline, .viewer__footer { padding-left: 20px; padding-right: 20px; }
+}
+
+/* One row must also hold the model switcher here: drop what only decorates. */
+@media (min-width: 721px) and (max-width: 900px) {
+  .topbar:has(.project-title--switcher) { gap: 8px; }
+  .project-title--switcher { flex: 1 0 104px; }
+  .project-title--switcher select { width: 100%; max-width: 200px; margin-left: 0; }
+  .project-title--switcher ~ .demo-pill,
+  .project-title--switcher ~ .toolbar-button:not(.sidebar-toggle) .icon { display: none; }
 }
 
 @media (max-width: 720px) {
@@ -1023,6 +1054,8 @@ textarea:focus-visible {
   .topbar__spacer { display: none; }
   .topbar .brand { grid-column: 1; font-size: 22px; }
   .topbar .demo-pill { grid-column: 2; justify-self: center; padding: 8px; font-size: 10px; }
+  .topbar .project-title--switcher { grid-column: 1 / -1; grid-row: 2; }
+  .topbar .project-title--switcher select { max-width: none; margin-left: 0; }
   .topbar__user { grid-column: 3 / -1; grid-row: 1; justify-self: end; gap: 7px; }
   .topbar .toolbar-button { min-width: 0; white-space: normal; }
   .primary-button kbd { display: none; }

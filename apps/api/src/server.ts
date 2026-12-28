@@ -135,7 +135,7 @@ export function startSpriterHttpServer<
         }
 
         let parsedBody: unknown = undefined;
-        if (chunks.length > 0 && contentType.includes('application/json')) {
+        if (chunks.length > 0 && contentType.toLowerCase().includes('application/json')) {
           try {
             parsedBody = JSON.parse(Buffer.concat(chunks).toString('utf8'));
           } catch {
@@ -176,7 +176,9 @@ export function startSpriterHttpServer<
 
         res.writeHead(response.statusCode, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(response.body));
-      } catch {
+      } catch (err) {
+        // Log the path without its query string so tokens or filters never reach the logs.
+        console.error(`Unhandled error on ${req.method} ${req.url?.split('?')[0]}:`, err);
         if (!res.headersSent) {
           res.writeHead(500, { 'Content-Type': 'application/json' });
           res.end(

@@ -43,6 +43,11 @@ const MIN_DISTANCE_PER_RADIUS = 0.05;
 const MIN_DISTANCE_PER_NEAR = 2;
 const MAX_DISTANCE_PER_FIT = 10;
 
+/** Width / height of the viewport, or null while it has no area (hidden or not laid out yet): nothing can be framed then. */
+export function viewportAspect(size: { width: number; height: number }): number | null {
+  return size.width > 0 && size.height > 0 ? size.width / size.height : null;
+}
+
 /**
  * Computes camera placement and clip planes that fit a model's bounding box in view.
  * Pure function: the camera moves to the model; the model (and its vertices) never moves.

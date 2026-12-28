@@ -191,6 +191,7 @@ export class AnnotationWorkspaceStore {
   public removeAnnotation(annotationId: string): void {
     if (!this.byId.delete(annotationId)) return;
     if (this.selectedId === annotationId) this.selectedId = null;
+    if (this.activeConflict?.annotationId === annotationId) this.activeConflict = null;
     this.syncPinsToBridge();
     this.notify();
   }

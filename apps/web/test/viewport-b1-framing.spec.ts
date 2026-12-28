@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { describe, it } from 'node:test';
 import { BoxGeometry, Group, Mesh, MeshBasicMaterial, PerspectiveCamera, Vector3 } from 'three';
-import { computeCameraFraming } from '../src/viewport/camera-framing.ts';
+import { computeCameraFraming, viewportAspect } from '../src/viewport/camera-framing.ts';
 import { boundsFromObject } from '../src/viewport/three-model.ts';
 
 type Vec3 = [number, number, number];
@@ -95,6 +96,23 @@ describe('[B1] computeCameraFraming(boundingBox)', () => {
     const box = { min: [1, 2, 3] as Vec3, max: [4, 5, 6] as Vec3 };
     computeCameraFraming(box);
     assert.deepEqual(box, { min: [1, 2, 3], max: [4, 5, 6] });
+  });
+
+  it('B1-10 a viewport without an area has no aspect to frame with; any real size frames to finite values', () => {
+    for (const size of [{ width: 0, height: 600 }, { width: 800, height: 0 }, { width: 0, height: 0 }]) {
+      assert.equal(viewportAspect(size), null, JSON.stringify(size));
+    }
+    assert.equal(viewportAspect({ width: 800, height: 400 }), 2);
+    const aspect = viewportAspect({ width: 1, height: 600 })!;
+    const framing = computeCameraFraming({ min: [0, 0, 0], max: [1, 1, 1] }, { aspect });
+    for (const value of [...framing.position, framing.distance, framing.maxDistance]) assert.ok(Number.isFinite(value));
+  });
+
+  it('B1-11 the scene frames only with a real size, once per model, and takes focus requests only after that', () => {
+    const source = fs.readFileSync(new URL('../src/viewport/ModelViewport.tsx', import.meta.url), 'utf8');
+    assert.match(source, /if \(aspect === null\) return;\s*if \(framedFor\.current\?\.model === model && framedFor\.current\.controls === controls\) return;/);
+    assert.match(source, /\[model, controls, aspect === null\]/);
+    assert.match(source, /if \(!framed\) return;\s*return bridge\.attachCameraDriver\(/);
   });
 
   it('B1-6 boundsFromObject keeps original mesh vertices and node transforms untouched', () => {

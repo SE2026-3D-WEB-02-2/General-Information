@@ -2,10 +2,17 @@ import {
   type AnnotationStatus,
   type OperationalAuditLogEntry,
   type AnnotationRepositoryPort,
+  ImportPersistenceValidationError,
   ImportVersionGuardError,
   type InternalDbAnnotationRecord,
   type ModelMetadataRecord,
 } from '../domain/ports.ts';
+import { findDuplicateCommentErrors, findForeignCommentErrors } from './import-comment-checks.ts';
+
+/** Code-unit order: matches PostgreSQL UUID ordering and the `>` keyset cursor (localeCompare does not). */
+function compareIds(a: { id: string }, b: { id: string }): number {
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
 
 export class InMemoryAnnotationRepository implements AnnotationRepositoryPort {
   private readonly dbStore = new Map<string, InternalDbAnnotationRecord>();
@@ -62,15 +69,15 @@ export class InMemoryAnnotationRepository implements AnnotationRepositoryPort {
       // clients remain idempotent via monotonic `shouldApplyIncomingSnapshot` version guards.
       all = all.filter((r) => Date.parse(r.updated_at) >= threshold);
     }
-    all.sort((a, b) => a.id.localeCompare(b.id));
+    all.sort(compareIds);
     const totalCount = all.length;
 
     let startIdx = 0;
     if (options.cursor) {
-      const foundIdx = all.findIndex((r) => r.id === options.cursor);
-      if (foundIdx >= 0) {
-        startIdx = foundIdx + 1;
-      }
+      // Keyset, not lookup: the cursor row may have been deleted since the previous page.
+      const cursor = options.cursor;
+      const nextIdx = all.findIndex((r) => r.id > cursor);
+      startIdx = nextIdx >= 0 ? nextIdx : all.length;
     }
 
     const slice = all.slice(startIdx, startIdx + options.limit);
@@ -89,7 +96,7 @@ export class InMemoryAnnotationRepository implements AnnotationRepositoryPort {
         entries.push({ id: record.id, version: record.version });
       }
     }
-    entries.sort((a, b) => a.id.localeCompare(b.id));
+    entries.sort(compareIds);
     return entries;
   }
 
@@ -130,7 +137,21 @@ export class InMemoryAnnotationRepository implements AnnotationRepositoryPort {
     records: InternalDbAnnotationRecord[],
     audits: OperationalAuditLogEntry[],
   ): Promise<void> {
-    // Mirror the Postgres guard: validate every row first so the batch stays all-or-nothing.
+    // Mirror the Postgres guards: validate every row first so the batch stays all-or-nothing.
+    const duplicateCommentErrors = findDuplicateCommentErrors(records);
+    if (duplicateCommentErrors.length > 0) {
+      throw new ImportPersistenceValidationError(duplicateCommentErrors);
+    }
+    const ownerByCommentId = new Map<string, string>();
+    for (const stored of this.dbStore.values()) {
+      for (const c of stored.comments) {
+        ownerByCommentId.set(c.id.toLowerCase(), stored.id.toLowerCase());
+      }
+    }
+    const foreignCommentErrors = findForeignCommentErrors(records, ownerByCommentId);
+    if (foreignCommentErrors.length > 0) {
+      throw new ImportPersistenceValidationError(foreignCommentErrors);
+    }
     for (const r of records) {
       const current = this.dbStore.get(r.id);
       if (current && (current.model_id !== r.model_id || current.version >= r.version)) {

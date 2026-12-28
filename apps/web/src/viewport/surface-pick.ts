@@ -98,3 +98,13 @@ export function placementPickFromClick(click: PlacementClick): SurfacePick | nul
   if (!click.placementMode || click.pointerMovePx > CLICK_MOVE_TOLERANCE_PX || !click.hit) return null;
   return surfacePickFromIntersection(click.hit, click.modelRoot, click.camera);
 }
+
+/**
+ * [B2] One click on the model in placement mode: emits the pick, or reports a click on a point no pin can
+ * be placed on (no face, degenerate normal, refused by the bridge). An orbit drag stays silent.
+ */
+export function handlePlacementClick(click: PlacementClick, emitPick: (pick: SurfacePick) => boolean, onInvalidPoint: () => void): void {
+  if (!click.placementMode || click.pointerMovePx > CLICK_MOVE_TOLERANCE_PX) return;
+  const pick = placementPickFromClick(click);
+  if (!pick || !emitPick(pick)) onInvalidPoint();
+}

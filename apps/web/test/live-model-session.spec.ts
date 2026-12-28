@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import type { AnnotationDomainSnapshot, ModelSummaryDto } from '@spriter/shared';
+import { createModelDownloadFetch } from '../src/adapters/model-download.ts';
 import { AnnotationWorkspaceStore } from '../src/app/annotation-store.ts';
 import {
   LiveModelSessionController,
@@ -105,7 +106,7 @@ describe('@spriter/web — LiveModelSessionController (Track 3B: Live 3D Lifecyc
     });
 
     assert.equal(liveController.getSnapshot().activeModelId, 'model-gltf-01');
-    assert.equal(liveController.getSnapshot().modelUrl, '/assets/demo-model.glb');
+    assert.equal(liveController.getSnapshot().modelUrl, '', 'no demo model before the first live load');
     assert.equal(liveController.getSnapshot().urlError, null);
 
     await liveController.loadModel('model-rotor-2');
@@ -396,7 +397,7 @@ describe('@spriter/web — LiveModelSessionController (Track 3B: Live 3D Lifecyc
       'blob:https://app.spriter.local/unused-preview-4',
       'blob:https://app.spriter.local/preview-5',
     ]);
-    assert.equal(controller.getSnapshot().modelUrl, '/assets/demo-model.glb');
+    assert.equal(controller.getSnapshot().modelUrl, '');
   });
 
   it('4. requestNewUrl() recovers from 403 URL_EXPIRED (P0-2), deduplicates concurrent calls, and handles failures gracefully', async () => {
@@ -640,7 +641,7 @@ describe('@spriter/web — LiveModelSessionController (Track 3B: Live 3D Lifecyc
     const afterLogout = controller.getSnapshot();
     assert.equal(afterLogout.activeModelId, 'model-default');
     assert.equal(afterLogout.modelName, 'default_turbine.glb');
-    assert.equal(afterLogout.modelUrl, '/assets/demo-model.glb');
+    assert.equal(afterLogout.modelUrl, '');
     assert.equal(afterLogout.isRefreshingUrl, false);
     assert.equal(afterLogout.urlError, null);
     assert.equal(afterLogout.viewportNotice, null);
@@ -665,7 +666,7 @@ describe('@spriter/web — LiveModelSessionController (Track 3B: Live 3D Lifecyc
 
     assert.equal(controller.getSnapshot().activeModelId, 'model-default');
     assert.equal(controller.getSnapshot().modelName, 'default_turbine.glb');
-    assert.equal(controller.getSnapshot().modelUrl, '/assets/demo-model.glb');
+    assert.equal(controller.getSnapshot().modelUrl, '');
     assert.equal(controller.getSnapshot().urlError, null);
   });
 
@@ -791,6 +792,77 @@ describe('@spriter/web — LiveModelSessionController (Track 3B: Live 3D Lifecyc
     assert.equal(raceController.getSnapshot().activeModelId, 'model-new-upload');
     assert.equal(raceController.getSnapshot().modelUrl, 'https://minio.local/fresh_upload.glb?sig=new');
     assert.equal(raceController.getSnapshot().urlRefreshCount, 0);
+  });
+
+  it('10. live mode never exposes the demo model: not before sign-in, while loading, after a failed load, or across logout and sign-in', async () => {
+    const seen = new Set<string>();
+    let answer = createDeferred<ModelSummaryDto>();
+    const controller = new LiveModelSessionController({
+      mode: 'live',
+      initialModelId: 'model-1',
+      fallbackModelUrl: '/assets/demo-model.glb',
+      resolver: { getModel: () => answer.promise },
+    });
+    const record = () => seen.add(controller.getSnapshot().modelUrl);
+    record();
+    controller.subscribe(record);
+
+    const failing = controller.loadModel('model-1');
+    assert.equal(controller.getSnapshot().isRefreshingUrl, true);
+    assert.equal(controller.getSnapshot().modelUrl, '');
+    answer.reject(new Error('503'));
+    await failing;
+    assert.match(controller.getSnapshot().urlError ?? '', /503/);
+
+    for (const signature of ['first', 'second']) {
+      answer = createDeferred<ModelSummaryDto>();
+      const loading = controller.loadModel('model-1');
+      assert.equal(controller.getSnapshot().modelUrl, '');
+      answer.resolve(makeModel({ id: 'model-1', downloadUrl: `https://s3.local/1.glb?sig=${signature}` }));
+      await loading;
+      controller.resetOnLogout();
+    }
+    assert.deepEqual([...seen], ['', 'https://s3.local/1.glb?sig=first', 'https://s3.local/1.glb?sig=second']);
+  });
+
+  it('11. demo mode still opens on the demo model, also after logout', () => {
+    const controller = new LiveModelSessionController({
+      mode: 'demo',
+      initialModelId: 'model-1',
+      fallbackModelUrl: '/assets/demo-model.glb',
+    });
+    assert.equal(controller.getSnapshot().modelUrl, '/assets/demo-model.glb');
+    controller.resetOnLogout();
+    assert.equal(controller.getSnapshot().modelUrl, '/assets/demo-model.glb');
+  });
+
+  it('12. signing in again to the same model gets a new automatic 403 refresh, still only one per session', async () => {
+    let requests = 0;
+    const controller = new LiveModelSessionController({
+      mode: 'live',
+      initialModelId: 'model-1',
+      fallbackModelUrl: '/assets/demo-model.glb',
+      resolver: {
+        async getModel(id) {
+          requests += 1;
+          return makeModel({ id, downloadUrl: `https://s3.local/1.glb?sig=${requests}` });
+        },
+      },
+    });
+    const download = createModelDownloadFetch(
+      controller.getSnapshot,
+      controller.requestNewUrl,
+      async () => new Response(null, { status: 403 }),
+    );
+    for (const session of [1, 2]) {
+      requests = 0;
+      await controller.loadModel('model-1');
+      await download(controller.getSnapshot().modelUrl);
+      assert.equal(requests, 2, `session ${session}: the 403 is refreshed automatically`);
+      await download(controller.getSnapshot().modelUrl);
+      assert.equal(requests, 2, `session ${session}: a second 403 is left to the manual retry`);
+      controller.resetOnLogout();
+    }
   });
 
   it('9. apps/web/src/app/** stays strictly hexagonal (R4/R5: zero three, @react-three/*, features/, adapters/, or viewport/ imports)', () => {

@@ -248,7 +248,24 @@ export class SpriterApiApplication<
       return { statusCode: 200, body: summary };
     }
 
+    // Every parameterized route is /api/v1/(models|annotations)/<id>[/...], so decode <id> once here.
+    let routeId = '';
+    const rawRouteId = /^\/api\/v1\/(?:models|annotations)\/([^/]+)/.exec(cleanPath)?.[1];
+    if (rawRouteId !== undefined) {
+      try {
+        routeId = decodeURIComponent(rawRouteId);
+      } catch {
+        return {
+          statusCode: 400,
+          body: { errorCode: 'VALIDATION_FAILED', message: 'Malformed percent-encoding in URL path.' },
+        };
+      }
+    }
+
     // 4. Models & Presigned Upload Routes ([A5])
+    if (req.method === 'GET' && cleanPath === '/api/v1/models') {
+      return this.modelController.listModels();
+    }
     if (req.method === 'POST' && cleanPath === '/api/v1/models/upload-url') {
       return this.modelController.requestUploadUrl({
         actorId: actor.id,
@@ -257,10 +274,9 @@ export class SpriterApiApplication<
       });
     }
 
-    const confirmMatch = /^\/api\/v1\/models\/([^/]+)\/confirm$/.exec(cleanPath);
-    if (req.method === 'POST' && confirmMatch) {
+    if (req.method === 'POST' && /^\/api\/v1\/models\/[^/]+\/confirm$/.test(cleanPath)) {
       return this.modelController.confirmUpload({
-        params: { id: confirmMatch[1]! },
+        params: { id: routeId },
         actorId: actor.id,
         actorRole: actor.role,
         body: (req.body ?? {}) as any,
@@ -269,17 +285,17 @@ export class SpriterApiApplication<
 
     // 5. Export / Import Routes ([A6]) — supports both canonical contract paths (/models/:id/export|import)
     // and nested paths (/models/:id/annotations/export|import) used by HttpAnnotationApi.
-    const exportMatch = /^\/api\/v1\/models\/([^/]+)(?:\/annotations)?\/export$/.exec(cleanPath);
-    if (req.method === 'GET' && exportMatch) {
+    const isExportRoute = /^\/api\/v1\/models\/[^/]+(?:\/annotations)?\/export$/.test(cleanPath);
+    if (req.method === 'GET' && isExportRoute) {
       return this.annotationController.exportAnnotations({
-        params: { modelId: exportMatch[1]! },
+        params: { modelId: routeId },
       });
     }
 
-    const importMatch = /^\/api\/v1\/models\/([^/]+)(?:\/annotations)?\/import$/.exec(cleanPath);
-    if (req.method === 'POST' && importMatch) {
+    const isImportRoute = /^\/api\/v1\/models\/[^/]+(?:\/annotations)?\/import$/.test(cleanPath);
+    if (req.method === 'POST' && isImportRoute) {
       return this.annotationController.importAnnotations({
-        params: { modelId: importMatch[1]! },
+        params: { modelId: routeId },
         actorId: actor.id,
         actorRole: actor.role,
         actorName: actor.name,
@@ -288,12 +304,10 @@ export class SpriterApiApplication<
     }
 
     // 6. Model Annotations List & Create ([A4])
-    const modelAnnMatch = /^\/api\/v1\/models\/([^/]+)\/annotations$/.exec(cleanPath);
-    if (modelAnnMatch) {
-      const modelId = modelAnnMatch[1]!;
+    if (/^\/api\/v1\/models\/[^/]+\/annotations$/.test(cleanPath)) {
       if (req.method === 'GET') {
         return this.annotationController.listAnnotations({
-          params: { modelId },
+          params: { modelId: routeId },
           query: {
             status: req.query?.status as any,
             cursor: req.query?.cursor,
@@ -304,7 +318,7 @@ export class SpriterApiApplication<
       }
       if (req.method === 'POST') {
         return this.annotationController.createAnnotation({
-          params: { modelId },
+          params: { modelId: routeId },
           actorId: actor.id,
           actorName: actor.name,
           body: (req.body ?? {}) as any,
@@ -312,28 +326,24 @@ export class SpriterApiApplication<
       }
     }
 
-    const modelGetMatch = /^\/api\/v1\/models\/([^/]+)$/.exec(cleanPath);
-    if (req.method === 'GET' && modelGetMatch) {
-      return this.modelController.getModel({ params: { id: modelGetMatch[1]! } });
+    if (req.method === 'GET' && /^\/api\/v1\/models\/[^/]+$/.test(cleanPath)) {
+      return this.modelController.getModel({ params: { id: routeId } });
     }
 
     // 7. Annotation Comments, Patch OCC & Delete ([A2, A3, A4])
-    const commentMatch = /^\/api\/v1\/annotations\/([^/]+)\/comments$/.exec(cleanPath);
-    if (req.method === 'POST' && commentMatch) {
+    if (req.method === 'POST' && /^\/api\/v1\/annotations\/[^/]+\/comments$/.test(cleanPath)) {
       return this.annotationController.addComment({
-        params: { id: commentMatch[1]! },
+        params: { id: routeId },
         actorId: actor.id,
         actorName: actor.name,
         body: (req.body ?? {}) as any,
       });
     }
 
-    const annIdMatch = /^\/api\/v1\/annotations\/([^/]+)$/.exec(cleanPath);
-    if (annIdMatch) {
-      const id = annIdMatch[1]!;
+    if (/^\/api\/v1\/annotations\/[^/]+$/.test(cleanPath)) {
       if (req.method === 'PATCH') {
         return this.annotationController.patchAnnotation({
-          params: { id },
+          params: { id: routeId },
           actorId: actor.id,
           actorRole: actor.role,
           body: (req.body ?? {}) as any,
@@ -341,7 +351,7 @@ export class SpriterApiApplication<
       }
       if (req.method === 'DELETE') {
         return this.annotationController.deleteAnnotation({
-          params: { id },
+          params: { id: routeId },
           actorId: actor.id,
           actorRole: actor.role,
         });

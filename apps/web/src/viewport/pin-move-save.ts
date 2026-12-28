@@ -14,6 +14,8 @@ export interface PinMoveSaveDeps {
     getAnnotations(): ReadonlyArray<AnnotationDomainSnapshot>;
     upsertSnapshot(snapshot: AnnotationDomainSnapshot): boolean;
   };
+  /** The move lost to a newer version (409). Called after the server snapshot was applied to the store. */
+  onConflict?: (serverSnapshot: AnnotationDomainSnapshot, attemptedPatch: { position: Vec3; normal: Vec3 }) => void;
 }
 
 const LOCK_MESSAGES: Record<string, string> = {
@@ -65,6 +67,7 @@ async function patchPin(
   if (result.statusCode === 409 && result.serverSnapshot) {
     if (gone) return { message: null };
     deps.store.upsertSnapshot(result.serverSnapshot);
+    deps.onConflict?.(result.serverSnapshot, { position: move.position, normal: move.normal });
     return { message: 'Pin vừa được người khác cập nhật; đã tải lại bản mới nhất.' };
   }
   return { message: LOCK_MESSAGES[result.errorCode] ?? `Không lưu được vị trí mới (${result.errorCode}).` };

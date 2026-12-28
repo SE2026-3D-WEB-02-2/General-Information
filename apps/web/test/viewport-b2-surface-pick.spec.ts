@@ -11,7 +11,7 @@ import {
   Vector3,
 } from 'three';
 import { validateSurfacePick, validateUnitNormal } from '@spriter/shared';
-import { CLICK_MOVE_TOLERANCE_PX, placementPickFromClick, surfacePickFromIntersection } from '../src/viewport/surface-pick.ts';
+import { CLICK_MOVE_TOLERANCE_PX, handlePlacementClick, placementPickFromClick, surfacePickFromIntersection } from '../src/viewport/surface-pick.ts';
 
 type Vec3 = [number, number, number];
 
@@ -146,6 +146,27 @@ describe('[B2] Placement click vs camera drag (issue #12 acceptance criteria)', 
     const miss = new Raycaster(new Vector3(0, 10, 5), new Vector3(0, 0, -1)).intersectObject(root, true)[0];
     assert.equal(miss, undefined);
     assert.equal(placementPickFromClick({ placementMode: true, pointerMovePx: 0, hit: miss, modelRoot: root, camera }), null);
+  });
+
+  it('B2-11 a click on degenerate geometry tells the user; an orbit drag that ends there stays silent', () => {
+    const { root, hit } = modelAndHit();
+    const degenerate = { ...hit, face: { ...hit.face!, normal: new Vector3(0, 0, 0) } };
+    const run = (over: Partial<Parameters<typeof handlePlacementClick>[0]>, accepted = true) => {
+      const calls: string[] = [];
+      handlePlacementClick(
+        { placementMode: true, pointerMovePx: 0, hit, modelRoot: root, camera, ...over },
+        () => { calls.push('pick'); return accepted; },
+        () => calls.push('invalid'),
+      );
+      return calls;
+    };
+    assert.deepEqual(run({}), ['pick']);
+    assert.deepEqual(run({ hit: degenerate, pointerMovePx: 5 }), ['invalid']);
+    assert.deepEqual(run({ hit: { ...hit, face: null } }), ['invalid']);
+    assert.deepEqual(run({ hit: degenerate, pointerMovePx: 6 }), []);
+    assert.deepEqual(run({ pointerMovePx: 6 }), []);
+    assert.deepEqual(run({}, false), ['pick', 'invalid'], 'refused by the bridge');
+    assert.deepEqual(run({ hit: degenerate, placementMode: false }), []);
   });
 
   it('B2-9 a click outside placement mode emits nothing', () => {

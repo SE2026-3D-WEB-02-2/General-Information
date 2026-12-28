@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   ADR_001_CONFLICT_RATE_THRESHOLD,
+  ALLOWED_TRANSITIONS,
   type AnnotationDomainSnapshot,
   type AnnotationStatus,
   type CameraState,
@@ -37,6 +38,41 @@ export { OPERATIONAL_LOG_TTL_DAYS, type InternalDbAnnotationRecord, type Operati
 
 const MAX_COMMENT_CAS_ATTEMPTS = 3;
 const EXPORT_PAGE_SIZE = 200;
+const DEFAULT_LIST_LIMIT = 50;
+const MAX_LIST_LIMIT = 200;
+const MAX_MESH_NAME_LENGTH = 255; // annotations.mesh_name is VARCHAR(255)
+
+/** `null` is tolerated as "no mesh name", like the nullable column. */
+function isValidMeshName(value: unknown): boolean {
+  return (
+    value === undefined ||
+    value === null ||
+    (typeof value === 'string' && value.length <= MAX_MESH_NAME_LENGTH)
+  );
+}
+
+function isValidCameraState(value: unknown): value is CameraState {
+  if (typeof value !== 'object' || value === null) return false;
+  const { position, target } = value as Record<string, unknown>;
+  return validateVec3(position) && validateVec3(target);
+}
+
+function isSameVec3(a: Vec3, b: Vec3): boolean {
+  return a.every((component, i) => component === b[i]);
+}
+
+/** Canonical form of an already validated timestamp, so every ISO variant is safe for PostgreSQL. */
+function toCanonicalTimestamp(value: string): string {
+  return new Date(value).toISOString();
+}
+
+/** Same order as the persisted thread (`ORDER BY created_at ASC, id ASC`). */
+function compareComments(a: CommentSummary, b: CommentSummary): number {
+  const byTime = Date.parse(a.createdAt) - Date.parse(b.createdAt);
+  if (byTime !== 0) return byTime;
+  const [idA, idB] = [a.id.toLowerCase(), b.id.toLowerCase()];
+  return idA < idB ? -1 : idA > idB ? 1 : 0;
+}
 
 export type CreateAnnotationOutcome =
   | { status: 'OK'; snapshot: AnnotationDomainSnapshot }
@@ -60,6 +96,7 @@ export type UpdateAnnotationOutcome =
   | { status: 'OK'; snapshot: AnnotationDomainSnapshot }
   | { status: 'NOT_FOUND' }
   | { status: 'FORBIDDEN'; message: string }
+  | { status: 'INVALID_INPUT'; errorCode: 'VALIDATION_FAILED'; message: string }
   | { status: 'INVARIANT_VIOLATED'; reasonCode: string; message: string }
   | {
       status: 'CONCURRENCY_CONFLICT';
@@ -220,12 +257,15 @@ export class AnnotationService {
     modelId: string,
     query: ListAnnotationsQueryDto = {},
   ): Promise<PaginatedAnnotationsResponseDto> {
-    const limit = Math.min(Math.max(query.limit ?? 50, 1), 200);
+    const requestedLimit = query.limit ?? DEFAULT_LIST_LIMIT;
+    const limit = Number.isInteger(requestedLimit)
+      ? Math.min(Math.max(requestedLimit, 1), MAX_LIST_LIMIT)
+      : DEFAULT_LIST_LIMIT;
     const { rows, nextCursor, totalCount } = await this.repo.listByModel(modelId, {
       status: query.status,
       cursor: query.cursor,
       limit,
-      updatedAfter: query.updatedAfter,
+      updatedAfter: query.updatedAfter ? toCanonicalTimestamp(query.updatedAfter) : undefined,
     });
     return {
       items: rows.map((r) => this.toDomainSnapshot(r)),
@@ -263,6 +303,13 @@ export class AnnotationService {
         message: pickCheck.error ?? 'Invalid spatial anchor',
       };
     }
+    if (!isValidMeshName(dto.meshName)) {
+      return {
+        status: 'INVALID_INPUT',
+        errorCode: 'VALIDATION_FAILED',
+        message: `meshName must be a string of at most ${MAX_MESH_NAME_LENGTH} characters.`,
+      };
+    }
     if (typeof dto?.initialComment !== 'string' || dto.initialComment.trim().length === 0) {
       return {
         status: 'INVALID_INPUT',
@@ -295,7 +342,7 @@ export class AnnotationService {
         position: [...dto.cameraState.position] as Vec3,
         target: [...dto.cameraState.target] as Vec3,
       },
-      mesh_name: dto.meshName,
+      mesh_name: dto.meshName ?? undefined,
       comments: [initialComment],
       created_at: nowIso,
       updated_at: nowIso,
@@ -416,6 +463,27 @@ export class AnnotationService {
     };
   }
 
+  private findPatchInputError(command: {
+    status?: unknown;
+    position?: unknown;
+    cameraState?: unknown;
+  }): string | null {
+    const { status, position, cameraState } = command;
+    if (
+      status !== undefined &&
+      (typeof status !== 'string' || !Object.hasOwn(ALLOWED_TRANSITIONS, status))
+    ) {
+      return `status must be one of ${Object.keys(ALLOWED_TRANSITIONS).join(', ')}.`;
+    }
+    if (position !== undefined && !validateVec3(position)) {
+      return 'position must be a finite [x, y, z] tuple.';
+    }
+    if (cameraState !== undefined && !isValidCameraState(cameraState)) {
+      return 'cameraState must contain finite [x, y, z] position and target tuples.';
+    }
+    return null;
+  }
+
   public async updateWithConcurrencyControl(
     id: string,
     actorId: string,
@@ -431,6 +499,13 @@ export class AnnotationService {
     const current = await this.repo.findById(id);
     if (!current) {
       return { status: 'NOT_FOUND' };
+    }
+
+    // Untrusted input: reject malformed fields before they reach the policy or a JSONB column.
+    // A bad `normal` is left to the shared policy, which reports 422 INVALID_UNIT_NORMAL_VECTOR.
+    const inputError = this.findPatchInputError(command);
+    if (inputError) {
+      return { status: 'INVALID_INPUT', errorCode: 'VALIDATION_FAILED', message: inputError };
     }
 
     // 0. RBAC Permission Gate (from @spriter/shared)
@@ -497,7 +572,9 @@ export class AnnotationService {
       status: command.status ?? current.status,
       position: command.position ?? current.position,
       normal: command.normal ?? current.normal,
-      camera_state: command.cameraState ?? current.camera_state,
+      camera_state: command.cameraState
+        ? { position: command.cameraState.position, target: command.cameraState.target }
+        : current.camera_state,
       version: nextVersion,
       updated_at: nowIso,
     };
@@ -704,6 +781,32 @@ export class AnnotationService {
     };
   }
 
+  /**
+   * Returns the rows as the database stored them (author names come from `users`, UUIDs are lowercased)
+   * so the response and realtime events match a later GET. A row that already moved past the imported
+   * version keeps its planned snapshot, which still matches the version this import committed.
+   */
+  private async readBackImported(
+    planned: AnnotationDomainSnapshot[],
+  ): Promise<AnnotationDomainSnapshot[]> {
+    if (typeof this.repo.findByIds !== 'function') {
+      return planned;
+    }
+    let stored: InternalDbAnnotationRecord[];
+    try {
+      stored = await this.repo.findByIds(planned.map((p) => p.id));
+    } catch (error) {
+      // The import is already committed: failing now would make the client retry a successful write.
+      console.error('Import committed but reading it back failed:', error);
+      return planned;
+    }
+    const byId = new Map(stored.map((r) => [r.id.toLowerCase(), r] as const));
+    return planned.map((p) => {
+      const row = byId.get(p.id.toLowerCase());
+      return row && row.version === p.version ? this.toDomainSnapshot(row) : p;
+    });
+  }
+
   public async importModelAnnotations(
     modelId: string,
     actorId: string,
@@ -778,6 +881,15 @@ export class AnnotationService {
         continue;
       }
       seenIds.add(item.id);
+      if (!isValidMeshName(item.meshName)) {
+        importItemErrors.push({
+          index,
+          annotationId: item.id,
+          reasonCode: 'INVALID_SCHEMA',
+          message: `meshName must be a string of at most ${MAX_MESH_NAME_LENGTH} characters.`,
+        });
+        continue;
+      }
       const existing = await this.repo.findById(item.id);
       if (!existing) continue;
       if (existing.model_id !== modelId) {
@@ -800,6 +912,21 @@ export class AnnotationService {
       }
       if (actorRole !== 'PROJECT_LEAD' && existing.author_id !== actorId) {
         forbiddenMessage = `Only the original author or a PROJECT_LEAD can overwrite existing annotation "${item.id}" via import.`;
+      } else if (
+        // A pin that stays locked (RESOLVED, or RESOLVED -> ARCHIVED) must not move through import either.
+        existing.status === 'RESOLVED' &&
+        (item.status === 'RESOLVED' || item.status === 'ARCHIVED') &&
+        !(
+          isSameVec3(existing.position, item.position) && isSameVec3(existing.normal, item.normal)
+        )
+      ) {
+        importItemErrors.push({
+          index,
+          annotationId: item.id,
+          reasonCode: 'SPATIAL_LOCKED_WHEN_RESOLVED',
+          message: `Annotation "${item.id}" is RESOLVED; import cannot change its position or normal.`,
+        });
+        continue;
       }
       existingById.set(item.id, existing);
     }
@@ -837,30 +964,42 @@ export class AnnotationService {
           ? item.authorName
           : (actorName ?? undefined);
 
+      // The repository replaces the whole thread with this list: a stored comment missing here is deleted.
+      const fromFile = (
+        c: CommentSummary,
+        author: { id: string; name?: string },
+      ): CommentSummary => ({
+        id: c.id,
+        annotationId: item.id,
+        authorId: author.id,
+        ...(author.name ? { authorName: author.name } : {}),
+        content: c.content,
+        createdAt: toCanonicalTimestamp(c.createdAt),
+      });
       let resolvedComments: CommentSummary[];
       if (actorRole === 'PROJECT_LEAD') {
-        resolvedComments = (item.comments ?? []).map((c) => ({ ...c }));
+        resolvedComments = item.comments.map((c) =>
+          fromFile(c, { id: c.authorId, name: c.authorName }),
+        );
       } else {
         // Case-insensitive like the PostgreSQL UUID key: otherwise re-casing a stored id would skip the
         // restore below and let a REVIEWER overwrite that comment through the persistence upsert.
         const existingCommentsById = new Map(
           (existing?.comments ?? []).map((c) => [c.id.toLowerCase(), c] as const),
         );
-        resolvedComments = (item.comments ?? []).map((c) => {
+        resolvedComments = item.comments.map((c) => {
           const stored = existingCommentsById.get(c.id.toLowerCase());
-          if (stored) {
-            return { ...stored };
-          }
-          return {
-            id: c.id,
-            ...(c.annotationId ? { annotationId: item.id } : {}),
-            authorId: actorId,
-            ...(actorName ? { authorName: actorName } : {}),
-            content: c.content,
-            createdAt: c.createdAt,
-          };
+          return stored ? { ...stored } : fromFile(c, { id: actorId, name: actorName });
         });
+        // A REVIEWER may drop their own comments, never somebody else's: keep those the file left out.
+        const fileCommentIds = new Set(item.comments.map((c) => c.id.toLowerCase()));
+        for (const stored of existing?.comments ?? []) {
+          if (stored.authorId !== actorId && !fileCommentIds.has(stored.id.toLowerCase())) {
+            resolvedComments.push({ ...stored });
+          }
+        }
       }
+      resolvedComments.sort(compareComments);
 
       records.push({
         id: item.id,
@@ -875,9 +1014,14 @@ export class AnnotationService {
           position: [...item.cameraState.position] as Vec3,
           target: [...item.cameraState.target] as Vec3,
         },
-        mesh_name: item.meshName,
+        mesh_name: item.meshName ?? undefined,
         comments: resolvedComments,
-        created_at: item.createdAt ?? nowIso,
+        // Like the PostgreSQL upsert, never rewrite the creation time of an existing row.
+        created_at: existing
+          ? (existing.created_at ?? existing.updated_at)
+          : item.createdAt
+            ? toCanonicalTimestamp(item.createdAt)
+            : nowIso,
         updated_at: nowIso,
       });
       audits.push(
@@ -889,8 +1033,11 @@ export class AnnotationService {
 
     // Restoring stored comments can drop the text that satisfied the first validation, so the final
     // records must pass the shared rules again before anything in the batch is written.
-    const snapshots = records.map((r) => this.toDomainSnapshot(r));
-    const finalValidation = validateExportPayload({ ...dto.payload, annotations: snapshots });
+    const plannedSnapshots = records.map((r) => this.toDomainSnapshot(r));
+    const finalValidation = validateExportPayload({
+      ...dto.payload,
+      annotations: plannedSnapshots,
+    });
     if (!finalValidation.valid) {
       return {
         status: 'VALIDATION_FAILED',
@@ -917,11 +1064,13 @@ export class AnnotationService {
       throw error;
     }
 
+    const snapshots = await this.readBackImported(plannedSnapshots);
+
     // Broadcast realtime updates ONLY AFTER bulkReplaceOrInsert commits so peers stay in sync.
     for (let i = 0; i < snapshots.length; i++) {
       const snapshot = snapshots[i]!;
       const audit = audits[i]!;
-      const existing = existingById.get(snapshot.id);
+      const existing = existingById.get(plannedSnapshots[i]!.id);
       if (existing) {
         this.realtime.publishToModelRoom(modelId, {
           type: 'annotation:updated',
