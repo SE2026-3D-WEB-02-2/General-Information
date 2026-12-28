@@ -36,7 +36,10 @@ export function startSpriterHttpServer(
       try {
         res.setHeader('Access-Control-Allow-Origin', corsOrigin);
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Internal-Token');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('X-Frame-Options', 'DENY');
+        res.setHeader('Referrer-Policy', 'no-referrer');
 
         if (req.method === 'OPTIONS') {
           res.writeHead(204);
@@ -90,12 +93,18 @@ export function startSpriterHttpServer(
           query[k] = v;
         }
 
+        const rawInternalToken = req.headers['x-internal-token'];
+        const internalToken = Array.isArray(rawInternalToken)
+          ? rawInternalToken[0]
+          : rawInternalToken;
+
         const response = await app.handleRequest({
           method: (req.method ?? 'GET') as 'GET' | 'POST' | 'PATCH' | 'DELETE',
           path: parsedUrl.pathname,
           query,
           headers: {
             authorization: req.headers.authorization,
+            internalToken,
             contentType,
             contentLength: Math.max(contentLengthHeader, totalBytes),
           },
@@ -157,6 +166,39 @@ export function startSpriterHttpServer(
     socket.on('room:join', (payload: RoomJoinPayload, ack?: (response: RoomJoinAck) => void) => {
       void (async () => {
         try {
+          // Re-validate JWT & user existence on every room:join so expired tokens or deleted users
+          // cannot keep switching or rejoining rooms on a long-lived WebSocket connection.
+          const token = typeof socket.data.authToken === 'string' ? socket.data.authToken : '';
+          let authenticatedUser;
+          try {
+            authenticatedUser = token
+              ? await app.authService.getAuthenticatedUser(token)
+              : null;
+          } catch {
+            ack?.({
+              ok: false,
+              room: '',
+              serverTime: new Date().toISOString(),
+              errorCode: 'UNAUTHORIZED',
+            });
+            return;
+          }
+          if (!authenticatedUser) {
+            for (const joinedRoom of socket.rooms) {
+              if (joinedRoom.startsWith('model:')) {
+                await socket.leave(joinedRoom);
+              }
+            }
+            ack?.({
+              ok: false,
+              room: '',
+              serverTime: new Date().toISOString(),
+              errorCode: 'UNAUTHORIZED',
+            });
+            return;
+          }
+          socket.data.user = authenticatedUser;
+
           if (!payload || typeof payload.modelId !== 'string' || !payload.modelId.trim()) {
             ack?.({
               ok: false,
@@ -167,7 +209,6 @@ export function startSpriterHttpServer(
             return;
           }
 
-          const token = typeof socket.data.authToken === 'string' ? socket.data.authToken : '';
           const catchUpEvents: ServerRealtimeEvent[] = [];
           const ackResult = await app.realtimeGateway.joinModelRoom({
             socketId: socket.id,
@@ -203,10 +244,14 @@ export function startSpriterHttpServer(
     });
   });
 
+  // Start automated 7-day operational audit log purge worker (`[A9]`)
+  app.purgeWorker.start();
+
   let closed = false;
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
+    app.purgeWorker.stop();
     app.realtimeGateway.attachExternalIo(undefined);
     io.disconnectSockets(true);
     await new Promise<void>((resolve) => {
@@ -217,6 +262,7 @@ export function startSpriterHttpServer(
   server.on('close', () => {
     if (!closed) {
       closed = true;
+      app.purgeWorker.stop();
       app.realtimeGateway.attachExternalIo(undefined);
       io.close();
     }

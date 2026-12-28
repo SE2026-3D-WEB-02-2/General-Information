@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
+const SHARED_SRC_ROOT = path.join(ROOT, 'packages', 'shared', 'src');
 
 const REQUIRED_AGENT_DOCS = [
   'AGENTS.md',
@@ -36,9 +37,13 @@ function walkFiles(dir, out = []) {
 
 function extractImports(sourceText) {
   const imports = [];
-  const regex = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]/g;
+  const staticRegex = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]/g;
   let match;
-  while ((match = regex.exec(sourceText)) !== null) {
+  while ((match = staticRegex.exec(sourceText)) !== null) {
+    imports.push(match[1]);
+  }
+  const dynamicRegex = /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+  while ((match = dynamicRegex.exec(sourceText)) !== null) {
     imports.push(match[1]);
   }
   return imports;
@@ -67,13 +72,21 @@ for (const absFile of sourceFiles) {
   const content = fs.readFileSync(absFile, 'utf8');
   const imports = extractImports(content);
 
-  // R1: shared-is-pure
+  // R1: shared-is-pure (no external packages and no relative path traversal escaping packages/shared/src/)
   if (relFile.startsWith('packages/shared/src/')) {
     for (const imp of imports) {
       if (!imp.startsWith('.')) {
         violations.push(
           `[R1:shared-is-pure] "${relFile}" imports external module "${imp}". @spriter/shared must be pure TypeScript.`,
         );
+      } else {
+        const resolvedTarget = path.resolve(path.dirname(absFile), imp);
+        const relToSharedSrc = path.relative(SHARED_SRC_ROOT, resolvedTarget);
+        if (relToSharedSrc.startsWith('..') || path.isAbsolute(relToSharedSrc)) {
+          violations.push(
+            `[R1:shared-is-pure] "${relFile}" uses relative path traversal "${imp}" escaping packages/shared/src/.`,
+          );
+        }
       }
     }
   }
@@ -81,17 +94,24 @@ for (const absFile of sourceFiles) {
   // R2: no-cross-app & no-deep-relative into packages/shared
   if (relFile.startsWith('apps/web/') || relFile.startsWith('apps/api/')) {
     for (const imp of imports) {
-      if (imp.includes('packages/shared')) {
+      const normalizedImp = imp.replaceAll('\\', '/');
+      if (normalizedImp.includes('packages/shared')) {
         violations.push(
           `[R2:no-deep-relative] "${relFile}" uses relative path "${imp}" into packages/shared. Import from "@spriter/shared" instead.`,
         );
       }
-      if (relFile.startsWith('apps/web/') && (imp.includes('apps/api') || imp.startsWith('@spriter/api'))) {
+      if (
+        relFile.startsWith('apps/web/') &&
+        (normalizedImp.includes('apps/api') || normalizedImp.startsWith('@spriter/api'))
+      ) {
         violations.push(
           `[R2:no-cross-app] "${relFile}" imports backend module "${imp}". Share contracts via "@spriter/shared".`,
         );
       }
-      if (relFile.startsWith('apps/api/') && (imp.includes('apps/web') || imp.startsWith('@spriter/web'))) {
+      if (
+        relFile.startsWith('apps/api/') &&
+        (normalizedImp.includes('apps/web') || normalizedImp.startsWith('@spriter/web'))
+      ) {
         violations.push(
           `[R2:no-cross-app] "${relFile}" imports frontend module "${imp}". Share contracts via "@spriter/shared".`,
         );
@@ -102,23 +122,48 @@ for (const absFile of sourceFiles) {
   // R3: domain-is-pure (in apps/api/src/modules/*/domain/)
   if (/^apps\/api\/src\/modules\/[^/]+\/domain\//.test(relFile)) {
     for (const imp of imports) {
-      if (imp.includes('/http/') || imp === 'fastify' || imp === 'pg' || imp === 'socket.io') {
+      const normalizedImp = imp.replaceAll('\\', '/');
+      const resolvedRel = normalizedImp.startsWith('.')
+        ? path.relative(ROOT, path.resolve(path.dirname(absFile), normalizedImp)).replaceAll('\\', '/')
+        : normalizedImp;
+      if (
+        normalizedImp.includes('/http/') ||
+        normalizedImp.includes('/adapters/') ||
+        resolvedRel.includes('/http/') ||
+        resolvedRel.includes('/adapters/') ||
+        normalizedImp === 'fastify' ||
+        normalizedImp === 'pg' ||
+        normalizedImp === 'socket.io' ||
+        normalizedImp === 'node:http' ||
+        normalizedImp === 'http'
+      ) {
         violations.push(
-          `[R3:domain-is-pure] "${relFile}" imports transport/infra module "${imp}". Use ports.ts interfaces instead.`,
+          `[R3:domain-is-pure] "${relFile}" imports transport/adapter/infra module "${imp}". Use ports.ts interfaces instead.`,
         );
       }
     }
   }
 
-  // R4 & R5: viewport-features-isolated & no-three-in-features
-  if (relFile.startsWith('apps/web/src/features/') || relFile.startsWith('apps/web/src/adapters/')) {
+  // R5: no-three-in-features (applies to features/, adapters/, and app/)
+  if (
+    relFile.startsWith('apps/web/src/features/') ||
+    relFile.startsWith('apps/web/src/adapters/') ||
+    relFile.startsWith('apps/web/src/app/')
+  ) {
     for (const imp of imports) {
       if (imp === 'three' || imp.startsWith('three/') || imp.startsWith('@react-three/')) {
         violations.push(
           `[R5:no-three-in-features] "${relFile}" imports "${imp}". 3D libraries are only allowed inside apps/web/src/viewport/.`,
         );
       }
-      if (imp.includes('/viewport/') && !imp.endsWith('/viewport/bridge.ts')) {
+    }
+  }
+
+  // R4: viewport-features-isolated
+  if (relFile.startsWith('apps/web/src/features/') || relFile.startsWith('apps/web/src/adapters/')) {
+    for (const imp of imports) {
+      const normalizedImp = imp.replaceAll('\\', '/');
+      if (normalizedImp.includes('/viewport/') && !normalizedImp.endsWith('/viewport/bridge.ts')) {
         violations.push(
           `[R4:viewport-features-isolated] "${relFile}" imports "${imp}". Features may only communicate with Viewport via "viewport/bridge.ts".`,
         );
@@ -128,7 +173,8 @@ for (const absFile of sourceFiles) {
 
   if (relFile.startsWith('apps/web/src/viewport/')) {
     for (const imp of imports) {
-      if (imp.includes('/features/') || imp.includes('/adapters/')) {
+      const normalizedImp = imp.replaceAll('\\', '/');
+      if (normalizedImp.includes('/features/') || normalizedImp.includes('/adapters/')) {
         violations.push(
           `[R4:viewport-features-isolated] "${relFile}" imports "${imp}". Viewport must not depend on 2D UI features or API adapters.`,
         );

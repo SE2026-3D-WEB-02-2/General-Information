@@ -1,5 +1,5 @@
+import { randomUUID } from 'node:crypto';
 import {
-  type AnnotationDomainSnapshot,
   type RoomJoinAck,
   type RoomJoinPayload,
   type ServerRealtimeEvent,
@@ -19,11 +19,13 @@ export interface ExternalSocketIoLikeServer {
 }
 
 export const DEFAULT_MAX_PUBLISHED_HISTORY = 1_000;
+export const MAX_KNOWN_VERSIONS_KEYS = 10_000;
 
 /**
  * [A7] Socket.io Realtime Gateway (`room = model:{modelId}`).
  * - Authenticates handshake token (`SocketHandshakeAuth`).
- * - Verifies target model on `room:join` and computes missed-event catch-up (`missedAnnotations`) from `knownVersions`.
+ * - Verifies target model on `room:join` and computes missed-event catch-up (`missedAnnotations`) from `knownVersions`
+ *   using the full-model version index (no 1,000-row cap) with a 10,000-key DoS limit.
  * - Broadcasts `ServerRealtimeEvent` ONLY after DB transaction commits.
  * - Bounds `publishedHistory` to `maxHistorySize` (or `0` when `recordHistory: false` in live production).
  */
@@ -127,9 +129,32 @@ export class SocketRealtimeGateway implements RealtimePublisherPort {
       };
     }
 
-    let exportCheck;
+    // Guard against DoS payloads containing excessive `knownVersions` keys.
+    let validatedKnownVersions: Record<string, number> | undefined = undefined;
+    const rawKnown = params.payload.knownVersions;
+    if (rawKnown && typeof rawKnown === 'object' && !Array.isArray(rawKnown)) {
+      let keyCount = 0;
+      for (const key in rawKnown) {
+        if (Object.prototype.hasOwnProperty.call(rawKnown, key)) {
+          keyCount++;
+          if (keyCount > MAX_KNOWN_VERSIONS_KEYS) {
+            return {
+              ok: false,
+              room: '',
+              serverTime: nowIso,
+            };
+          }
+        }
+      }
+      validatedKnownVersions = rawKnown;
+    }
+
+    let syncResult;
     try {
-      exportCheck = await this.annotationService.exportModelAnnotations(params.payload.modelId);
+      syncResult = await this.annotationService.getRoomJoinSync(
+        params.payload.modelId,
+        validatedKnownVersions,
+      );
     } catch {
       return {
         ok: false,
@@ -137,7 +162,7 @@ export class SocketRealtimeGateway implements RealtimePublisherPort {
         serverTime: nowIso,
       };
     }
-    if (exportCheck.status === 'MODEL_NOT_FOUND') {
+    if (syncResult.status === 'MODEL_NOT_FOUND') {
       return {
         ok: false,
         room: '',
@@ -156,33 +181,16 @@ export class SocketRealtimeGateway implements RealtimePublisherPort {
       subs.set(params.socketId, params.onEvent);
     }
 
-    // Compute catch-up delta (updates + offline deletions) if client supplied `knownVersions` upon reconnect
-    let missedAnnotations: AnnotationDomainSnapshot[] | undefined = undefined;
-    const knownVersions = params.payload.knownVersions;
-    if (knownVersions && typeof knownVersions === 'object' && !Array.isArray(knownVersions)) {
-      const serverAnnotationIds = new Set<string>();
-      missedAnnotations = [];
-      for (const serverAnn of exportCheck.data.annotations) {
-        serverAnnotationIds.add(serverAnn.id);
-        const clientKnownVersion = knownVersions[serverAnn.id] ?? 0;
-        if (serverAnn.version > clientKnownVersion) {
-          missedAnnotations.push(serverAnn);
-        }
-      }
-
-      const emitCatchUp = params.onCatchUpEvent ?? params.onEvent;
-      if (emitCatchUp) {
-        for (const knownId of Object.keys(knownVersions)) {
-          if (knownId && !serverAnnotationIds.has(knownId)) {
-            emitCatchUp({
-              type: 'annotation:deleted',
-              eventId: `evt-catchup-del-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-              modelId: params.payload.modelId,
-              emittedAt: nowIso,
-              annotationId: knownId,
-            });
-          }
-        }
+    const emitCatchUp = params.onCatchUpEvent ?? params.onEvent;
+    if (emitCatchUp && syncResult.deletedAnnotationIds.length > 0) {
+      for (const deletedId of syncResult.deletedAnnotationIds) {
+        emitCatchUp({
+          type: 'annotation:deleted',
+          eventId: `evt-catchup-del-${randomUUID()}`,
+          modelId: params.payload.modelId,
+          emittedAt: nowIso,
+          annotationId: deletedId,
+        });
       }
     }
 
@@ -190,7 +198,7 @@ export class SocketRealtimeGateway implements RealtimePublisherPort {
       ok: true,
       room,
       serverTime: nowIso,
-      ...(missedAnnotations ? { missedAnnotations } : {}),
+      ...(syncResult.missedAnnotations ? { missedAnnotations: syncResult.missedAnnotations } : {}),
     };
   }
 

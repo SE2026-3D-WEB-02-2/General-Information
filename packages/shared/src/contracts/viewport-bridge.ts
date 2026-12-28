@@ -50,6 +50,9 @@ export interface ViewportBridge {
 }
 
 export function validateSurfacePick(pick: SurfacePick): { valid: boolean; error?: string } {
+  if (!pick || typeof pick !== 'object') {
+    return { valid: false, error: 'Invalid surface pick payload' };
+  }
   if (!validateVec3(pick.position)) {
     return { valid: false, error: 'Invalid 3D position tuple' };
   }

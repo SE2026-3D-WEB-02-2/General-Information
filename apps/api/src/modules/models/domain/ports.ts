@@ -11,6 +11,12 @@ export interface InternalDbModelRecord {
   created_at: string;
 }
 
+export interface UploadedObjectVerificationResult {
+  exists: boolean;
+  contentLength?: number;
+  magicHex?: string;
+}
+
 export interface ObjectStoragePresignerPort {
   createPresignedPutUrl(params: {
     storageKey: string;
@@ -23,6 +29,8 @@ export interface ObjectStoragePresignerPort {
     storageKey: string;
     expiresInSeconds: number;
   }): Promise<string>;
+
+  verifyUploadedObject?(storageKey: string): Promise<UploadedObjectVerificationResult>;
 }
 
 export interface ModelRepositoryPort {

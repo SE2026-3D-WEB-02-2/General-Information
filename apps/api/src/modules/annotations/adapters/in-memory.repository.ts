@@ -2,6 +2,7 @@ import {
   type AnnotationStatus,
   type OperationalAuditLogEntry,
   type AnnotationRepositoryPort,
+  ImportVersionGuardError,
   type InternalDbAnnotationRecord,
   type ModelMetadataRecord,
 } from '../domain/ports.ts';
@@ -36,6 +37,17 @@ export class InMemoryAnnotationRepository implements AnnotationRepositoryPort {
     return this.dbStore.get(id);
   }
 
+  public async findByIds(ids: readonly string[]): Promise<InternalDbAnnotationRecord[]> {
+    const results: InternalDbAnnotationRecord[] = [];
+    for (const id of ids) {
+      const record = this.dbStore.get(id);
+      if (record) {
+        results.push(record);
+      }
+    }
+    return results;
+  }
+
   public async listByModel(
     modelId: string,
     options: { status?: AnnotationStatus; cursor?: string; limit: number; updatedAfter?: string },
@@ -66,6 +78,19 @@ export class InMemoryAnnotationRepository implements AnnotationRepositoryPort {
       startIdx + options.limit < all.length ? (slice[slice.length - 1]?.id ?? null) : null;
 
     return { rows: slice, nextCursor, totalCount };
+  }
+
+  public async listVersionIndex(
+    modelId: string,
+  ): Promise<Array<{ id: string; version: number }>> {
+    const entries: Array<{ id: string; version: number }> = [];
+    for (const record of this.dbStore.values()) {
+      if (record.model_id === modelId) {
+        entries.push({ id: record.id, version: record.version });
+      }
+    }
+    entries.sort((a, b) => a.id.localeCompare(b.id));
+    return entries;
   }
 
   public async insert(
@@ -109,7 +134,8 @@ export class InMemoryAnnotationRepository implements AnnotationRepositoryPort {
     for (const r of records) {
       const current = this.dbStore.get(r.id);
       if (current && (current.model_id !== r.model_id || current.version >= r.version)) {
-        throw new Error(
+        throw new ImportVersionGuardError(
+          r.id,
           `Import aborted: annotation "${r.id}" belongs to another model or was modified concurrently (version guard).`,
         );
       }

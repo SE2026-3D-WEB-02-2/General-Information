@@ -3,6 +3,7 @@ import {
   type InternalDbModelRecord,
   type ModelRepositoryPort,
   type ObjectStoragePresignerPort,
+  type UploadedObjectVerificationResult,
 } from '../domain/ports.ts';
 
 function encodeRfc3986(value: string): string {
@@ -42,6 +43,8 @@ export class S3CompatiblePresignerAdapter implements ObjectStoragePresignerPort 
   private readonly secretAccessKey: string;
   private readonly region: string;
   private readonly nowFn: () => Date;
+  private readonly verifyUploads: boolean;
+  private readonly fetchImpl: typeof fetch;
 
   constructor(
     endpointBaseUrl = process.env.S3_ENDPOINT ?? 'http://localhost:9000',
@@ -50,6 +53,7 @@ export class S3CompatiblePresignerAdapter implements ObjectStoragePresignerPort 
     accessKeyId = process.env.S3_ACCESS_KEY ?? 'spriter_minio',
     region = process.env.S3_REGION ?? 'us-east-1',
     nowFn: () => Date = () => new Date(),
+    options?: { verifyUploads?: boolean; fetchImpl?: typeof fetch },
   ) {
     this.endpointBaseUrl = endpointBaseUrl.replace(/\/$/, '');
     this.bucketName = bucketName;
@@ -57,10 +61,12 @@ export class S3CompatiblePresignerAdapter implements ObjectStoragePresignerPort 
     this.secretAccessKey = secretAccessKey;
     this.region = region;
     this.nowFn = nowFn;
+    this.verifyUploads = options?.verifyUploads ?? process.env.VERIFY_S3_UPLOADS === 'true';
+    this.fetchImpl = options?.fetchImpl ?? globalThis.fetch.bind(globalThis);
   }
 
   private createSigV4PresignedUrl(
-    method: 'PUT' | 'GET',
+    method: 'PUT' | 'GET' | 'HEAD',
     storageKey: string,
     expiresInSeconds: number,
     extraSignedHeaders: Readonly<Record<string, string>> = {},
@@ -157,6 +163,54 @@ export class S3CompatiblePresignerAdapter implements ObjectStoragePresignerPort 
     expiresInSeconds: number;
   }): Promise<string> {
     return this.createSigV4PresignedUrl('GET', params.storageKey, params.expiresInSeconds);
+  }
+
+  public async verifyUploadedObject(
+    storageKey: string,
+  ): Promise<UploadedObjectVerificationResult> {
+    if (!this.verifyUploads) {
+      return { exists: true };
+    }
+
+    const headUrl = this.createSigV4PresignedUrl('HEAD', storageKey, 60);
+    let headRes: Response;
+    try {
+      headRes = await this.fetchImpl(headUrl, { method: 'HEAD' });
+    } catch {
+      return { exists: false };
+    }
+
+    if (!headRes.ok) {
+      return { exists: false };
+    }
+
+    const rawLength = headRes.headers.get('content-length');
+    const parsedLength = rawLength !== null ? Number(rawLength) : NaN;
+    const contentLength =
+      Number.isInteger(parsedLength) && parsedLength >= 0 ? parsedLength : undefined;
+
+    let magicHex: string | undefined = undefined;
+    if (storageKey.toLowerCase().endsWith('.glb')) {
+      const getUrl = this.createSigV4PresignedUrl('GET', storageKey, 60);
+      try {
+        const rangeRes = await this.fetchImpl(getUrl, {
+          method: 'GET',
+          headers: { Range: 'bytes=0-3' },
+        });
+        if (rangeRes.ok) {
+          const buf = Buffer.from(await rangeRes.arrayBuffer());
+          magicHex = buf.subarray(0, 4).toString('hex');
+        }
+      } catch {
+        // Leave magicHex undefined if range fetch fails transiently
+      }
+    }
+
+    return {
+      exists: true,
+      ...(contentLength !== undefined ? { contentLength } : {}),
+      ...(magicHex !== undefined ? { magicHex } : {}),
+    };
   }
 }
 

@@ -28,31 +28,42 @@ export class AnnotationController {
   public async createAnnotation(req: {
     params: { modelId: string };
     actorId: string;
+    actorName?: string;
     body: CreateAnnotationRequestDto;
   }) {
     const result = await this.annotationService.createAnnotation(
       req.params.modelId,
       req.actorId,
       req.body,
+      req.actorName,
     );
-    if (result.status === 'INVALID_INPUT') {
-      return {
-        statusCode: 422 as const,
-        body: { errorCode: result.errorCode, message: result.message },
-      };
+    switch (result.status) {
+      case 'MODEL_NOT_FOUND':
+        return {
+          statusCode: 404 as const,
+          body: { errorCode: 'MODEL_NOT_FOUND' as const, message: 'Target 3D model not found' },
+        };
+      case 'INVALID_INPUT':
+        return {
+          statusCode: 422 as const,
+          body: { errorCode: result.errorCode, message: result.message },
+        };
+      case 'OK':
+        return { statusCode: 201 as const, body: result.snapshot };
     }
-    return { statusCode: 201 as const, body: result.snapshot };
   }
 
   public async addComment(req: {
     params: { id: string };
     actorId: string;
+    actorName?: string;
     body: CreateCommentRequestDto;
   }) {
     const result = await this.annotationService.addComment(
       req.params.id,
       req.actorId,
       req.body,
+      req.actorName,
     );
     switch (result.status) {
       case 'NOT_FOUND':
@@ -64,6 +75,16 @@ export class AnnotationController {
         return {
           statusCode: 422 as const,
           body: { errorCode: result.errorCode, message: result.message },
+        };
+      case 'CONCURRENCY_CONFLICT':
+        return {
+          statusCode: 409 as const,
+          body: {
+            errorCode: result.errorCode,
+            message: result.message,
+            currentVersion: result.currentVersion,
+            serverSnapshot: result.serverSnapshot,
+          },
         };
       case 'OK':
         return { statusCode: 201 as const, body: result.snapshot };
@@ -183,12 +204,16 @@ export class AnnotationController {
   public async importAnnotations(req: {
     params: { modelId: string };
     actorId: string;
+    actorRole?: UserRole;
+    actorName?: string;
     body: ImportAnnotationsRequestDto;
   }) {
     const result = await this.annotationService.importModelAnnotations(
       req.params.modelId,
       req.actorId,
       req.body,
+      req.actorRole ?? 'REVIEWER',
+      req.actorName,
     );
 
     switch (result.status) {
@@ -196,6 +221,16 @@ export class AnnotationController {
         return {
           statusCode: 404 as const,
           body: { errorCode: 'MODEL_NOT_FOUND', message: 'Target 3D model not found' },
+        };
+      case 'FORBIDDEN':
+        return {
+          statusCode: 403 as const,
+          body: { errorCode: 'FORBIDDEN_OPERATION', message: result.message },
+        };
+      case 'CONCURRENCY_CONFLICT':
+        return {
+          statusCode: 409 as const,
+          body: { errorCode: 'CONCURRENCY_CONFLICT', message: result.message },
         };
       case 'HASH_MISMATCH':
         return {

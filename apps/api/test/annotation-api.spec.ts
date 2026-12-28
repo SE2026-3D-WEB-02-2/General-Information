@@ -15,10 +15,11 @@ import { AnnotationController } from '../src/modules/annotations/http/annotation
 
 describe('@spriter/api — Full Stream A Backend Suite (M1–M4: [A1]–[A10])', () => {
   it('1. [A2/A4] Protects server-side spatial lock invariant when annotation is already RESOLVED', async () => {
-    const service = new AnnotationService();
+    const repo = new InMemoryAnnotationRepository();
+    const service = new AnnotationService(repo);
     const controller = new AnnotationController(service);
 
-    service.seedRecord({
+    repo.seedRecord({
       id: 'ann-101',
       model_id: 'model-gltf-01',
       author_id: 'user-a',
@@ -61,7 +62,7 @@ describe('@spriter/api — Full Stream A Backend Suite (M1–M4: [A1]–[A10])',
     });
     const controller = new AnnotationController(service);
 
-    service.seedRecord({
+    repo.seedRecord({
       id: 'ann-race-1',
       model_id: 'model-gltf-01',
       author_id: 'user-a',
@@ -115,7 +116,7 @@ describe('@spriter/api — Full Stream A Backend Suite (M1–M4: [A1]–[A10])',
     const service = new AnnotationService(repo, { now: () => fakeNow });
     const controller = new AnnotationController(service);
 
-    service.seedRecord({
+    repo.seedRecord({
       id: 'ann-hotspot',
       model_id: 'model-gltf-01',
       author_id: 'lead-01',
@@ -166,7 +167,8 @@ describe('@spriter/api — Full Stream A Backend Suite (M1–M4: [A1]–[A10])',
   });
 
   it('4. [A6] Enforces Export JSON v1, Import fileHash check (409), and per-annotation validation rollback (422)', async () => {
-    const service = new AnnotationService();
+    const repo = new InMemoryAnnotationRepository();
+    const service = new AnnotationService(repo);
     const controller = new AnnotationController(service);
 
     // 1. Mismatched fileHash in STRICT mode -> 409 IMPORT_MODEL_HASH_MISMATCH
@@ -652,6 +654,7 @@ describe('@spriter/api — Full Stream A Backend Suite (M1–M4: [A1]–[A10])',
     const metricsRes = await app.handleRequest({
       method: 'GET',
       path: '/api/v1/metrics',
+      headers: { authorization: bearer },
     });
     assert.equal(metricsRes.statusCode, 200);
     const telemetry = metricsRes.body as any;
@@ -660,11 +663,20 @@ describe('@spriter/api — Full Stream A Backend Suite (M1–M4: [A1]–[A10])',
     assert.equal(telemetry.conflictCount, CONCURRENT_TASKS - 1);
     assert.equal(telemetry.adr001ReviewTriggered, true);
 
-    // [A9] Advance clock by 8 days and trigger Purge Worker endpoint -> purges all 985 logs (1 CREATED + 984 PATCH)
+    // [A9] Advance clock by 8 days -> prior 24h JWT expires, so lead re-authenticates and triggers Purge Worker
     clockNow = new Date('2026-11-02T14:00:00.000Z');
+    const reloginLead = await app.handleRequest({
+      method: 'POST',
+      path: '/api/v1/auth/login',
+      body: { email: 'lead@spriter.local', password: 'SpriterLead#2026' },
+    });
+    assert.equal(reloginLead.statusCode, 200);
+    const freshLeadBearer = `Bearer ${(reloginLead.body as any).accessToken}`;
+
     const purgeRes = await app.handleRequest({
       method: 'POST',
       path: '/api/v1/internal/audit-logs/purge',
+      headers: { authorization: freshLeadBearer },
     });
     assert.equal(purgeRes.statusCode, 200);
     assert.equal((purgeRes.body as any).purgedCount, CONCURRENT_TASKS + 1);
@@ -672,6 +684,7 @@ describe('@spriter/api — Full Stream A Backend Suite (M1–M4: [A1]–[A10])',
     const metricsAfterPurge = await app.handleRequest({
       method: 'GET',
       path: '/api/v1/metrics',
+      headers: { authorization: freshLeadBearer },
     });
     assert.equal((metricsAfterPurge.body as any).totalAuditEvents, 0);
     assert.equal((metricsAfterPurge.body as any).adr001ReviewTriggered, false);
@@ -704,7 +717,7 @@ describe('@spriter/api — Full Stream A Backend Suite (M1–M4: [A1]–[A10])',
     repo.seedModel({ id: 'model-b', name: 'b.glb', fileHash: 'hash-b' });
     const service = new AnnotationService(repo);
     const controller = new AnnotationController(service);
-    service.seedRecord({
+    repo.seedRecord({
       id: 'ann-owned-by-a',
       model_id: 'model-gltf-01',
       author_id: 'user-a',
@@ -741,7 +754,7 @@ describe('@spriter/api — Full Stream A Backend Suite (M1–M4: [A1]–[A10])',
     const repo = new InMemoryAnnotationRepository();
     const service = new AnnotationService(repo);
     const controller = new AnnotationController(service);
-    service.seedRecord({
+    repo.seedRecord({
       id: 'ann-v5',
       model_id: 'model-gltf-01',
       author_id: 'user-lead',

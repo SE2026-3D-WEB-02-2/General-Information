@@ -70,7 +70,11 @@ async function main() {
 
   const ok200 = responses.filter((r) => r.statusCode === 200).length;
   const conflict409 = responses.filter((r) => r.statusCode === 409).length;
-  const metricsRes = await app.handleRequest({ method: 'GET', path: '/api/v1/metrics' });
+  const metricsRes = await app.handleRequest({
+    method: 'GET',
+    path: '/api/v1/metrics',
+    headers: { authorization: token },
+  });
 
   console.log('====================================================================');
   console.log(`🚀 [A8] Spriter 984-Task Load & OCC Concurrency Benchmark Report`);

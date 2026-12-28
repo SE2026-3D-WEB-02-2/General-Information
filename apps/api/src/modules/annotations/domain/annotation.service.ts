@@ -1,8 +1,10 @@
+import { randomUUID } from 'node:crypto';
 import {
   ADR_001_CONFLICT_RATE_THRESHOLD,
   type AnnotationDomainSnapshot,
   type AnnotationStatus,
   type CameraState,
+  type CommentSummary,
   type CreateAnnotationRequestDto,
   type CreateCommentRequestDto,
   type ExportFileV1,
@@ -17,11 +19,14 @@ import {
   evaluateAnnotationMutation,
   validateExportPayload,
   validateSurfacePick,
+  validateUnitNormal,
+  validateVec3,
 } from '@spriter/shared';
-import { InMemoryAnnotationRepository } from '../adapters/in-memory.repository.ts';
 import {
   type AnnotationRepositoryPort,
   type ClockPort,
+  ImportPersistenceValidationError,
+  ImportVersionGuardError,
   type InternalDbAnnotationRecord,
   OPERATIONAL_LOG_TTL_DAYS,
   type OperationalAuditLogEntry,
@@ -29,6 +34,27 @@ import {
 } from './ports.ts';
 
 export { OPERATIONAL_LOG_TTL_DAYS, type InternalDbAnnotationRecord, type OperationalAuditLogEntry };
+
+const MAX_COMMENT_CAS_ATTEMPTS = 3;
+const EXPORT_PAGE_SIZE = 200;
+
+export type CreateAnnotationOutcome =
+  | { status: 'OK'; snapshot: AnnotationDomainSnapshot }
+  | { status: 'MODEL_NOT_FOUND' }
+  | { status: 'INVALID_INPUT'; errorCode: string; message: string };
+
+export type AddCommentOutcome =
+  | { status: 'OK'; snapshot: AnnotationDomainSnapshot }
+  | { status: 'NOT_FOUND' }
+  | { status: 'INVALID_INPUT'; errorCode: string; message: string }
+  | {
+      status: 'CONCURRENCY_CONFLICT';
+      statusCode: 409;
+      errorCode: 'CONCURRENCY_CONFLICT';
+      currentVersion: number;
+      serverSnapshot: AnnotationDomainSnapshot;
+      message: string;
+    };
 
 export type UpdateAnnotationOutcome =
   | { status: 'OK'; snapshot: AnnotationDomainSnapshot }
@@ -49,6 +75,8 @@ export type DeleteAnnotationOutcome =
 export type ImportAnnotationsOutcome =
   | { status: 'OK'; importedCount: number; annotations: AnnotationDomainSnapshot[] }
   | { status: 'MODEL_NOT_FOUND' }
+  | { status: 'FORBIDDEN'; message: string }
+  | { status: 'CONCURRENCY_CONFLICT'; message: string }
   | {
       status: 'HASH_MISMATCH';
       expectedFileHash: string;
@@ -59,25 +87,27 @@ export type ImportAnnotationsOutcome =
       itemErrors: ImportItemError[];
     };
 
+export type RoomJoinSyncOutcome =
+  | { status: 'MODEL_NOT_FOUND' }
+  | {
+      status: 'OK';
+      missedAnnotations?: AnnotationDomainSnapshot[];
+      deletedAnnotationIds: string[];
+    };
+
 export class AnnotationService {
   private readonly repo: AnnotationRepositoryPort;
   private readonly clock: ClockPort;
   private readonly realtime: RealtimePublisherPort;
 
   constructor(
-    repo?: AnnotationRepositoryPort,
+    repo: AnnotationRepositoryPort,
     clock?: ClockPort,
     realtime?: RealtimePublisherPort,
   ) {
-    this.repo = repo ?? new InMemoryAnnotationRepository();
+    this.repo = repo;
     this.clock = clock ?? { now: () => new Date() };
     this.realtime = realtime ?? { publishToModelRoom: () => {} };
-  }
-
-  public seedRecord(record: InternalDbAnnotationRecord): void {
-    if (this.repo instanceof InMemoryAnnotationRepository) {
-      this.repo.seedRecord(record);
-    }
   }
 
   public getOperationalLogs(): ReadonlyArray<OperationalAuditLogEntry> {
@@ -163,7 +193,7 @@ export class AnnotationService {
     const now = this.clock.now();
     const expiresAt = new Date(now.getTime() + OPERATIONAL_LOG_TTL_DAYS * 24 * 60 * 60 * 1000);
     return {
-      eventId: `${annotationId}-${now.getTime()}-${Math.random().toString(36).slice(2, 7)}`,
+      eventId: `${annotationId}-${now.getTime()}-${randomUUID().slice(0, 8)}`,
       annotationId,
       actorId,
       outcome,
@@ -197,24 +227,31 @@ export class AnnotationService {
     modelId: string,
     actorId: string,
     dto: CreateAnnotationRequestDto,
-  ): Promise<
-    | { status: 'OK'; snapshot: AnnotationDomainSnapshot }
-    | { status: 'INVALID_INPUT'; errorCode: string; message: string }
-  > {
+    actorName?: string,
+  ): Promise<CreateAnnotationOutcome> {
+    const model = await this.repo.findModelById(modelId);
+    if (!model) {
+      return { status: 'MODEL_NOT_FOUND' };
+    }
+
     const pickCheck = validateSurfacePick({
-      position: dto.position,
-      normal: dto.normal,
-      cameraState: dto.cameraState,
-      meshName: dto.meshName,
+      position: dto?.position,
+      normal: dto?.normal,
+      cameraState: dto?.cameraState,
+      meshName: dto?.meshName,
     });
     if (!pickCheck.valid) {
+      const isNonUnitNormal =
+        validateVec3(dto?.position) &&
+        validateVec3(dto?.normal) &&
+        !validateUnitNormal(dto.normal);
       return {
         status: 'INVALID_INPUT',
-        errorCode: 'INVALID_UNIT_NORMAL_VECTOR',
+        errorCode: isNonUnitNormal ? 'INVALID_UNIT_NORMAL_VECTOR' : 'VALIDATION_FAILED',
         message: pickCheck.error ?? 'Invalid spatial anchor',
       };
     }
-    if (!dto.initialComment || dto.initialComment.trim().length === 0) {
+    if (typeof dto?.initialComment !== 'string' || dto.initialComment.trim().length === 0) {
       return {
         status: 'INVALID_INPUT',
         errorCode: 'VALIDATION_FAILED',
@@ -223,11 +260,21 @@ export class AnnotationService {
     }
 
     const nowIso = this.clock.now().toISOString();
-    const id = `ann-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const id = randomUUID();
+    const initialComment: CommentSummary = {
+      id: randomUUID(),
+      annotationId: id,
+      authorId: actorId,
+      ...(actorName ? { authorName: actorName } : {}),
+      content: dto.initialComment.trim(),
+      createdAt: nowIso,
+    };
+
     const record: InternalDbAnnotationRecord = {
       id,
       model_id: modelId,
       author_id: actorId,
+      ...(actorName ? { author_name: actorName } : {}),
       status: 'OPEN',
       version: 1,
       position: [...dto.position] as Vec3,
@@ -237,14 +284,7 @@ export class AnnotationService {
         target: [...dto.cameraState.target] as Vec3,
       },
       mesh_name: dto.meshName,
-      comments: [
-        {
-          id: `cmt-${Date.now()}-1`,
-          authorId: actorId,
-          content: dto.initialComment.trim(),
-          createdAt: nowIso,
-        },
-      ],
+      comments: [initialComment],
       created_at: nowIso,
       updated_at: nowIso,
     };
@@ -268,60 +308,100 @@ export class AnnotationService {
     annotationId: string,
     actorId: string,
     dto: CreateCommentRequestDto,
-  ): Promise<
-    | { status: 'OK'; snapshot: AnnotationDomainSnapshot }
-    | { status: 'NOT_FOUND' }
-    | { status: 'INVALID_INPUT'; errorCode: string; message: string }
-  > {
-    const current = await this.repo.findById(annotationId);
-    if (!current) {
+    actorName?: string,
+  ): Promise<AddCommentOutcome> {
+    const commentId = randomUUID();
+
+    for (let attempt = 1; attempt <= MAX_COMMENT_CAS_ATTEMPTS; attempt++) {
+      const current = await this.repo.findById(annotationId);
+      if (!current) {
+        return { status: 'NOT_FOUND' };
+      }
+      if (current.status === 'ARCHIVED') {
+        return {
+          status: 'INVALID_INPUT',
+          errorCode: 'ANNOTATION_ARCHIVED_IMMUTABLE',
+          message: 'Cannot comment on an archived annotation.',
+        };
+      }
+      if (typeof dto?.content !== 'string' || dto.content.trim().length === 0) {
+        return {
+          status: 'INVALID_INPUT',
+          errorCode: 'VALIDATION_FAILED',
+          message: 'Comment content cannot be empty.',
+        };
+      }
+
+      const nowIso = this.clock.now().toISOString();
+      const newComment: CommentSummary = {
+        id: commentId,
+        annotationId,
+        authorId: actorId,
+        ...(actorName ? { authorName: actorName } : {}),
+        content: dto.content.trim(),
+        createdAt: nowIso,
+      };
+      const nextVersion = current.version + 1;
+      const updatedRow: InternalDbAnnotationRecord = {
+        ...current,
+        version: nextVersion,
+        comments: [...current.comments, newComment],
+        updated_at: nowIso,
+      };
+      const audit = this.buildOperationalLog(
+        annotationId,
+        actorId,
+        'COMMENTED',
+        current.version,
+        nextVersion,
+      );
+
+      const committed = await this.repo.updateIfVersion(
+        annotationId,
+        current.version,
+        updatedRow,
+        audit,
+      );
+
+      if (committed) {
+        const snapshot = this.toDomainSnapshot(updatedRow);
+        this.realtime.publishToModelRoom(current.model_id, {
+          type: 'comment:created',
+          eventId: audit.eventId,
+          modelId: current.model_id,
+          emittedAt: nowIso,
+          annotationId,
+          previousVersion: current.version,
+          annotationVersion: nextVersion,
+          comment: newComment,
+        });
+
+        return { status: 'OK', snapshot };
+      }
+    }
+
+    // All bounded CAS retries exhausted — re-fetch authoritative state and return 409 (never emit comment:created).
+    const latest = await this.repo.findById(annotationId);
+    if (!latest) {
       return { status: 'NOT_FOUND' };
     }
-    if (current.status === 'ARCHIVED') {
+    if (latest.status === 'ARCHIVED') {
       return {
         status: 'INVALID_INPUT',
         errorCode: 'ANNOTATION_ARCHIVED_IMMUTABLE',
         message: 'Cannot comment on an archived annotation.',
       };
     }
-    if (!dto.content || dto.content.trim().length === 0) {
-      return {
-        status: 'INVALID_INPUT',
-        errorCode: 'VALIDATION_FAILED',
-        message: 'Comment content cannot be empty.',
-      };
-    }
 
-    const nowIso = this.clock.now().toISOString();
-    const newComment = {
-      id: `cmt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      authorId: actorId,
-      content: dto.content.trim(),
-      createdAt: nowIso,
+    return {
+      status: 'CONCURRENCY_CONFLICT',
+      statusCode: 409,
+      errorCode: 'CONCURRENCY_CONFLICT',
+      currentVersion: latest.version,
+      serverSnapshot: this.toDomainSnapshot(latest),
+      message:
+        'Annotation was modified concurrently while adding comment. Inspect serverSnapshot and retry.',
     };
-    const nextVersion = current.version + 1;
-    const updatedRow: InternalDbAnnotationRecord = {
-      ...current,
-      version: nextVersion,
-      comments: [...current.comments, newComment],
-      updated_at: nowIso,
-    };
-    const audit = this.buildOperationalLog(annotationId, actorId, 'COMMENTED', current.version, nextVersion);
-    await this.repo.updateIfVersion(annotationId, current.version, updatedRow, audit);
-    const snapshot = this.toDomainSnapshot(updatedRow);
-
-    this.realtime.publishToModelRoom(current.model_id, {
-      type: 'comment:created',
-      eventId: audit.eventId,
-      modelId: current.model_id,
-      emittedAt: nowIso,
-      annotationId,
-      previousVersion: current.version,
-      annotationVersion: nextVersion,
-      comment: newComment,
-    });
-
-    return { status: 'OK', snapshot };
   }
 
   public async updateWithConcurrencyControl(
@@ -485,7 +565,7 @@ export class AnnotationService {
     const deleteAudit = this.buildOperationalLog(
       id,
       actorId,
-      'UPDATED',
+      'DELETED',
       current.version,
       current.version + 1,
     );
@@ -512,7 +592,21 @@ export class AnnotationService {
     if (!model) {
       return { status: 'MODEL_NOT_FOUND' };
     }
-    const { rows } = await this.repo.listByModel(modelId, { limit: 1000 });
+
+    const allRows: InternalDbAnnotationRecord[] = [];
+    let cursor: string | undefined = undefined;
+    while (true) {
+      const page = await this.repo.listByModel(modelId, {
+        cursor,
+        limit: EXPORT_PAGE_SIZE,
+      });
+      allRows.push(...page.rows);
+      if (!page.nextCursor) {
+        break;
+      }
+      cursor = page.nextCursor;
+    }
+
     return {
       status: 'OK',
       data: {
@@ -522,8 +616,79 @@ export class AnnotationService {
           name: model.name,
           fileHash: model.fileHash,
         },
-        annotations: rows.map((r) => this.toDomainSnapshot(r)),
+        annotations: allRows.map((r) => this.toDomainSnapshot(r)),
       },
+    };
+  }
+
+  /**
+   * Computes complete room-join catch-up state (missed updates + offline deletions) using the
+   * unbounded `listVersionIndex` query so models with >1,000 pins never truncate or emit false deletions.
+   */
+  public async getRoomJoinSync(
+    modelId: string,
+    knownVersions?: Record<string, number>,
+  ): Promise<RoomJoinSyncOutcome> {
+    const model = await this.repo.findModelById(modelId);
+    if (!model) {
+      return { status: 'MODEL_NOT_FOUND' };
+    }
+
+    if (!knownVersions) {
+      return { status: 'OK', deletedAnnotationIds: [] };
+    }
+
+    const versionIndex = await this.repo.listVersionIndex(modelId);
+    const serverIds = new Set<string>();
+    const missedIds: string[] = [];
+
+    for (const entry of versionIndex) {
+      serverIds.add(entry.id);
+      const rawClientVersion = knownVersions[entry.id];
+      const clientKnownVersion =
+        typeof rawClientVersion === 'number' && Number.isFinite(rawClientVersion)
+          ? rawClientVersion
+          : 0;
+      if (entry.version > clientKnownVersion) {
+        missedIds.push(entry.id);
+      }
+    }
+
+    const deletedSet = new Set<string>();
+    for (const knownId of Object.keys(knownVersions)) {
+      if (knownId && !serverIds.has(knownId)) {
+        deletedSet.add(knownId);
+      }
+    }
+
+    const missedAnnotations: AnnotationDomainSnapshot[] = [];
+    // A pin can be deleted after `listVersionIndex` but before its snapshot is fetched. Report it as
+    // deleted when the client knows it, otherwise the client would keep a stale pin.
+    const collectMissed = (missedId: string, record: InternalDbAnnotationRecord | undefined) => {
+      if (record && record.model_id === modelId) {
+        missedAnnotations.push(this.toDomainSnapshot(record));
+      } else if (Object.prototype.hasOwnProperty.call(knownVersions, missedId)) {
+        deletedSet.add(missedId);
+      }
+    };
+    if (missedIds.length > 0) {
+      if (typeof this.repo.findByIds === 'function') {
+        const fetched = await this.repo.findByIds(missedIds);
+        const byId = new Map(fetched.map((record) => [record.id, record] as const));
+        for (const missedId of missedIds) {
+          collectMissed(missedId, byId.get(missedId));
+        }
+      } else {
+        for (const missedId of missedIds) {
+          collectMissed(missedId, await this.repo.findById(missedId));
+        }
+      }
+    }
+
+    return {
+      status: 'OK',
+      missedAnnotations,
+      deletedAnnotationIds: [...deletedSet],
     };
   }
 
@@ -531,23 +696,50 @@ export class AnnotationService {
     modelId: string,
     actorId: string,
     dto: ImportAnnotationsRequestDto,
+    actorRole: UserRole = 'REVIEWER',
+    actorName?: string,
   ): Promise<ImportAnnotationsOutcome> {
     const model = await this.repo.findModelById(modelId);
     if (!model) {
       return { status: 'MODEL_NOT_FOUND' };
     }
 
-    const mode = dto.mode ?? 'STRICT';
     if (
-      mode === 'STRICT' &&
-      dto.payload.modelMeta?.fileHash &&
-      dto.payload.modelMeta.fileHash !== model.fileHash
+      !dto ||
+      typeof dto !== 'object' ||
+      !dto.payload ||
+      typeof dto.payload !== 'object' ||
+      Array.isArray(dto.payload)
     ) {
+      const schemaCheck = validateExportPayload(dto?.payload);
       return {
-        status: 'HASH_MISMATCH',
-        expectedFileHash: model.fileHash,
-        actualFileHash: dto.payload.modelMeta.fileHash,
+        status: 'VALIDATION_FAILED',
+        itemErrors: schemaCheck.valid
+          ? [
+              {
+                index: -1,
+                annotationId: '',
+                reasonCode: 'INVALID_SCHEMA',
+                message: 'Import payload must be a JSON object matching ExportFileV1.',
+              },
+            ]
+          : schemaCheck.itemErrors,
       };
+    }
+
+    const mode = dto.mode ?? 'STRICT';
+    if (mode === 'STRICT') {
+      const actualHash =
+        typeof dto.payload.modelMeta?.fileHash === 'string'
+          ? dto.payload.modelMeta.fileHash
+          : '';
+      if (actualHash.length === 0 || actualHash !== model.fileHash) {
+        return {
+          status: 'HASH_MISMATCH',
+          expectedFileHash: model.fileHash,
+          actualFileHash: actualHash,
+        };
+      }
     }
 
     const validation = validateExportPayload(dto.payload);
@@ -561,6 +753,8 @@ export class AnnotationService {
     const existingById = new Map<string, InternalDbAnnotationRecord>();
     const importItemErrors: ImportItemError[] = [];
     const seenIds = new Set<string>();
+    let forbiddenMessage: string | null = null;
+
     for (const [index, item] of dto.payload.annotations.entries()) {
       if (seenIds.has(item.id)) {
         importItemErrors.push({
@@ -583,10 +777,26 @@ export class AnnotationService {
         });
         continue;
       }
+      if (existing.status === 'ARCHIVED') {
+        importItemErrors.push({
+          index,
+          annotationId: item.id,
+          reasonCode: 'ANNOTATION_ARCHIVED_IMMUTABLE',
+          message: `Annotation "${item.id}" is ARCHIVED and cannot be overwritten via import.`,
+        });
+        continue;
+      }
+      if (actorRole !== 'PROJECT_LEAD' && existing.author_id !== actorId) {
+        forbiddenMessage = `Only the original author or a PROJECT_LEAD can overwrite existing annotation "${item.id}" via import.`;
+      }
       existingById.set(item.id, existing);
     }
+
     if (importItemErrors.length > 0) {
       return { status: 'VALIDATION_FAILED', itemErrors: importItemErrors };
+    }
+    if (forbiddenMessage) {
+      return { status: 'FORBIDDEN', message: forbiddenMessage };
     }
 
     const nowIso = this.clock.now().toISOString();
@@ -600,19 +810,59 @@ export class AnnotationService {
       // exported version.
       const version = existing
         ? existing.version + 1
-        : Number.isInteger(item.version) && item.version >= 1 ? item.version : 1;
+        : Number.isInteger(item.version) && item.version >= 1
+          ? item.version
+          : 1;
+
+      const resolvedAuthorId = existing
+        ? existing.author_id
+        : actorRole === 'PROJECT_LEAD'
+          ? item.authorId
+          : actorId;
+      const resolvedAuthorName = existing
+        ? (existing.author_name ?? item.authorName)
+        : actorRole === 'PROJECT_LEAD'
+          ? item.authorName
+          : (actorName ?? undefined);
+
+      let resolvedComments: CommentSummary[];
+      if (actorRole === 'PROJECT_LEAD') {
+        resolvedComments = (item.comments ?? []).map((c) => ({ ...c }));
+      } else {
+        const existingCommentsById = new Map(
+          (existing?.comments ?? []).map((c) => [c.id, c] as const),
+        );
+        resolvedComments = (item.comments ?? []).map((c) => {
+          const stored = existingCommentsById.get(c.id);
+          if (stored) {
+            return { ...stored };
+          }
+          return {
+            id: c.id,
+            ...(c.annotationId ? { annotationId: item.id } : {}),
+            authorId: actorId,
+            ...(actorName ? { authorName: actorName } : {}),
+            content: c.content,
+            createdAt: c.createdAt,
+          };
+        });
+      }
+
       records.push({
         id: item.id,
         model_id: modelId,
-        author_id: item.authorId,
-        author_name: item.authorName,
+        author_id: resolvedAuthorId,
+        ...(resolvedAuthorName ? { author_name: resolvedAuthorName } : {}),
         status: item.status,
         version,
         position: [...item.position] as Vec3,
         normal: [...item.normal] as Vec3,
-        camera_state: item.cameraState,
+        camera_state: {
+          position: [...item.cameraState.position] as Vec3,
+          target: [...item.cameraState.target] as Vec3,
+        },
         mesh_name: item.meshName,
-        comments: item.comments ?? [],
+        comments: resolvedComments,
         created_at: item.createdAt ?? nowIso,
         updated_at: nowIso,
       });
@@ -623,8 +873,60 @@ export class AnnotationService {
       );
     }
 
-    await this.repo.bulkReplaceOrInsert(modelId, records, audits);
+    // Restoring stored comments can drop the text that satisfied the first validation, so the final
+    // records must pass the shared rules again before anything in the batch is written.
     const snapshots = records.map((r) => this.toDomainSnapshot(r));
+    const finalValidation = validateExportPayload({ ...dto.payload, annotations: snapshots });
+    if (!finalValidation.valid) {
+      return {
+        status: 'VALIDATION_FAILED',
+        itemErrors: finalValidation.itemErrors,
+      };
+    }
+
+    try {
+      await this.repo.bulkReplaceOrInsert(modelId, records, audits);
+    } catch (error) {
+      if (error instanceof ImportVersionGuardError) {
+        return {
+          status: 'CONCURRENCY_CONFLICT',
+          message:
+            'Import aborted because one or more annotations were modified concurrently. Reload and retry.',
+        };
+      }
+      if (error instanceof ImportPersistenceValidationError) {
+        return {
+          status: 'VALIDATION_FAILED',
+          itemErrors: error.itemErrors,
+        };
+      }
+      throw error;
+    }
+
+    // Broadcast realtime updates ONLY AFTER bulkReplaceOrInsert commits so peers stay in sync.
+    for (let i = 0; i < snapshots.length; i++) {
+      const snapshot = snapshots[i]!;
+      const audit = audits[i]!;
+      const existing = existingById.get(snapshot.id);
+      if (existing) {
+        this.realtime.publishToModelRoom(modelId, {
+          type: 'annotation:updated',
+          eventId: audit.eventId,
+          modelId,
+          emittedAt: nowIso,
+          previousVersion: existing.version,
+          annotation: snapshot,
+        });
+      } else {
+        this.realtime.publishToModelRoom(modelId, {
+          type: 'annotation:created',
+          eventId: audit.eventId,
+          modelId,
+          emittedAt: nowIso,
+          annotation: snapshot,
+        });
+      }
+    }
 
     return {
       status: 'OK',
