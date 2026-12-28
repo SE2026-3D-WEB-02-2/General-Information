@@ -27,7 +27,7 @@ import {
   Vector4,
 } from 'three';
 import type { Vec3 } from '@spriter/shared';
-import type { ViewportPinMarker } from './bridge.ts';
+import type { SurfacePick, ViewportPinMarker } from './bridge.ts';
 import { type CameraFraming, computeCameraFraming } from './camera-framing.ts';
 import { focusCameraWithControls } from './camera-focus.ts';
 import { disposeModel, ModelHolder } from './model-dispose.ts';
@@ -62,6 +62,9 @@ interface CanvasSignals {
   onPinDragStateChange?: (dragging: boolean) => void;
 }
 
+/** Where a new pin would go, in model-local space like the pins. */
+type PendingPick = NonNullable<ModelViewportProps['pendingPick']>;
+
 export interface ModelViewportProps extends CanvasSignals {
   bridge: ThreeViewportBridge;
   /** .glb URL, e.g. the presigned GET URL (`downloadUrl`) from GET /api/v1/models/:id. */
@@ -85,6 +88,8 @@ export interface ModelViewportProps extends CanvasSignals {
   onPinDragStart?: (annotationId: string) => void;
   /** A pin to highlight from outside, e.g. hovered in the sidebar list. The pin under the pointer wins. */
   hoveredPinId?: string | null;
+  /** The picked point of a pin that is not saved yet. Marked on the model until the host clears it (saved or cancelled). */
+  pendingPick?: Pick<SurfacePick, 'position' | 'normal'> | null;
   /** Test/dev hook to replace fetch. */
   fetchImpl?: typeof fetch;
   className?: string;
@@ -103,6 +108,7 @@ export function ModelViewport({
   onPinMoveRequested,
   onPinDragStart,
   hoveredPinId,
+  pendingPick,
   onPinHoverChange,
   onSelectedPinScreenPos,
   onCanvasPinClick,
@@ -178,6 +184,7 @@ export function ModelViewport({
             onPinMoveRequested={onPinMoveRequested}
             onPinDragStart={onPinDragStart}
             hoveredPinId={hoveredPinId}
+            pendingPick={pendingPick}
             onPinHoverChange={onPinHoverChange}
             onSelectedPinScreenPos={onSelectedPinScreenPos}
             onCanvasPinClick={onCanvasPinClick}
@@ -292,6 +299,7 @@ interface SceneProps extends CanvasSignals {
   onPinMoveRequested?: (move: PinMoveRequest) => void;
   onPinDragStart?: (annotationId: string) => void;
   hoveredPinId?: string | null;
+  pendingPick?: PendingPick | null;
 }
 
 /** World-space extent of the model, measured once per model. */
@@ -302,7 +310,7 @@ interface ModelExtent {
 }
 
 function ViewportScene({ model, bridge, resetViewRef, onCanvasEmptyClick, ...pinProps }: SceneProps) {
-  const { onNotice } = pinProps;
+  const { onNotice, pendingPick } = pinProps;
   const camera = useThree((s) => s.camera) as PerspectiveCamera;
   const gl = useThree((s) => s.gl);
   const size = useThree((s) => s.size);
@@ -380,15 +388,43 @@ function ViewportScene({ model, bridge, resetViewRef, onCanvasEmptyClick, ...pin
     if (!bridge.emitSurfacePick(pick)) onNotice?.('Không đặt được pin tại điểm này.');
   };
 
+  // Live preview of the point a click would pick. A ref, not state: it changes on every pointer move.
+  const aiming = snapshot.placementMode && !pendingPick;
+  const aimPickRef = useRef<PendingPick | null>(null);
+  const clearAim = useCallback(() => {
+    aimPickRef.current = null;
+  }, []);
+  useEffect(() => clearAim, [aiming, model, clearAim]);
+  const onModelPointerMove = (event: ThreeEvent<PointerEvent>) => {
+    // Only the nearest surface. First, because it sends the pointer-out of the surfaces behind it.
+    event.stopPropagation();
+    // A pin in front of the surface takes the click, so no new pin would be placed here.
+    const pinInFront = event.intersections[0]?.eventObject !== event.eventObject;
+    aimPickRef.current = pinInFront
+      ? null
+      : surfacePickFromIntersection(event as unknown as Intersection, model, {
+          position: camera.position.toArray(),
+          target: controls.getTarget(new Vector3()).toArray(),
+        });
+  };
+
   return (
     <>
-      <primitive object={model} onClick={onModelClick} />
+      {/* Pointer-move handlers only while aiming: with them R3F raycasts the model on every pointer move. */}
+      <primitive
+        object={model}
+        onClick={onModelClick}
+        onPointerMove={aiming ? onModelPointerMove : undefined}
+        onPointerOut={aiming ? clearAim : undefined}
+      />
       {extent ? <ReferenceGrid extent={extent} /> : null}
       <PinLayer
         model={model}
         bridge={bridge}
         pins={snapshot.pins}
         placementMode={snapshot.placementMode}
+        aiming={aiming}
+        aimPickRef={aimPickRef}
         radius={extent?.radius ?? 1}
         controls={controls}
         {...pinProps}
@@ -424,12 +460,16 @@ interface PinLayerProps extends Omit<CanvasSignals, 'onCanvasEmptyClick'> {
   bridge: ThreeViewportBridge;
   pins: ReadonlyArray<ViewportPinMarker>;
   placementMode: boolean;
+  /** Placement mode, before a point is picked: the surface under the pointer is marked. */
+  aiming: boolean;
+  aimPickRef: React.RefObject<PendingPick | null>;
   radius: number;
   controls: CameraControls;
   onNotice?: (message: string) => void;
   onPinMoveRequested?: (move: PinMoveRequest) => void;
   onPinDragStart?: (annotationId: string) => void;
   hoveredPinId?: string | null;
+  pendingPick?: PendingPick | null;
 }
 
 interface DragState {
@@ -451,12 +491,15 @@ function PinLayer({
   bridge,
   pins,
   placementMode,
+  aiming,
+  aimPickRef,
   radius,
   controls,
   onNotice,
   onPinMoveRequested,
   onPinDragStart,
   hoveredPinId,
+  pendingPick,
   onPinHoverChange,
   onSelectedPinScreenPos,
   onCanvasPinClick,
@@ -704,6 +747,8 @@ function PinLayer({
       />
       {selectedPin ? <SelectionHalo pin={selectedPin} offset={offset} size={size} /> : null}
       <HoverRing pin={highlightedPin ?? null} offset={offset} size={size} />
+      <PlacementAimMarker aimPickRef={aimPickRef} aiming={aiming} offset={offset} size={size} />
+      {pendingPick ? <PendingPickMarker pick={pendingPick} offset={offset} size={size} /> : null}
     </group>
   );
 }
@@ -815,5 +860,97 @@ function HoverRing({ pin, offset, size }: { pin: ViewportPinMarker | null; offse
       {/* A child, so it shares the ring's place, rotation, growth and visibility. */}
       <mesh geometry={backingGeometry} material={backingMaterial} renderOrder={11} frustumCulled={false} raycast={() => null} />
     </mesh>
+  );
+}
+
+/** Colour of a pin that is not saved yet, unlike any status colour. */
+const PREVIEW_COLOR = '#92edc2';
+const PREVIEW_BACKING_COLOR = '#0b111a';
+const PENDING_PULSE = 0.28;
+const PENDING_PULSE_PERIOD_S = 1.6;
+
+/** Creates a geometry or material once and frees it after the component is gone. */
+function useGpuResource<T extends { dispose(): void }>(create: () => T): T {
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- created once per mounted component
+  const resource = useMemo(create, []);
+  useEffect(() => retainDisposable(resource), [resource]);
+  return resource;
+}
+
+/** Drawn on top of the model. Transparent even at full opacity: three.js draws opaque objects first, under a glass model. */
+function markerMaterial(color: string, opacity: number): MeshBasicMaterial {
+  return new MeshBasicMaterial({ color, opacity, transparent: true, depthTest: false, depthWrite: false, toneMapped: false, side: DoubleSide, forceSinglePass: true });
+}
+
+/** The point picked for a new pin, while its first comment is typed. Decoration only: never a raycast target. */
+function PendingPickMarker({ pick, offset, size }: { pick: PendingPick; offset: number; size: number }) {
+  const backingRef = useRef<Mesh>(null);
+  const haloRef = useRef<Mesh>(null);
+  const parentRotation = useMemo(() => new Quaternion(), []);
+  const reducedMotion = useMemo(() => window.matchMedia('(prefers-reduced-motion: reduce)'), []);
+  const coreGeometry = useGpuResource(() => new SphereGeometry(1, 16, 12));
+  const coreMaterial = useGpuResource(() => markerMaterial(PREVIEW_COLOR, 1));
+  const backingGeometry = useGpuResource(() => new RingGeometry(1.18, 1.95, 32));
+  const backingMaterial = useGpuResource(() => markerMaterial(PREVIEW_BACKING_COLOR, 0.85));
+  const haloGeometry = useGpuResource(() => new RingGeometry(1.45, 2.25, 32));
+  const haloMaterial = useGpuResource(() => markerMaterial(PREVIEW_COLOR, 0.88));
+
+  useFrame(({ camera, clock }) => {
+    if (backingRef.current) faceCamera(backingRef.current, camera, parentRotation);
+    const halo = haloRef.current;
+    if (!halo) return;
+    faceCamera(halo, camera, parentRotation);
+    const wave = reducedMotion.matches ? 0 : (1 - Math.cos((clock.elapsedTime * 2 * Math.PI) / PENDING_PULSE_PERIOD_S)) / 2;
+    halo.scale.setScalar(1 + PENDING_PULSE * wave);
+  });
+
+  return (
+    <group position={pinDisplayPosition(pick, offset)} scale={size * SELECTED_PIN_SCALE}>
+      <mesh ref={backingRef} geometry={backingGeometry} material={backingMaterial} renderOrder={12} frustumCulled={false} raycast={() => null} />
+      <mesh ref={haloRef} geometry={haloGeometry} material={haloMaterial} renderOrder={13} frustumCulled={false} raycast={() => null} />
+      <mesh geometry={coreGeometry} material={coreMaterial} renderOrder={13} frustumCulled={false} raycast={() => null} />
+    </group>
+  );
+}
+
+interface AimMarkerProps {
+  aimPickRef: React.RefObject<PendingPick | null>;
+  aiming: boolean;
+  offset: number;
+  size: number;
+}
+
+/**
+ * Ghost of the pin a click would place, following the pointer over the surface. It reads the ref in
+ * the frame loop, so pointer moves render nothing in React. Hidden, not unmounted, like HoverRing.
+ */
+function PlacementAimMarker({ aimPickRef, aiming, offset, size }: AimMarkerProps) {
+  const markerRef = useRef<Group>(null);
+  const ringRef = useRef<Mesh>(null);
+  const parentRotation = useMemo(() => new Quaternion(), []);
+  const coreGeometry = useGpuResource(() => new SphereGeometry(1, 16, 12));
+  const coreMaterial = useGpuResource(() => markerMaterial(PREVIEW_COLOR, 0.72));
+  const ringGeometry = useGpuResource(() => new RingGeometry(1.55, 1.95, 32));
+  const ringMaterial = useGpuResource(() => markerMaterial(PREVIEW_COLOR, 0.9));
+  const backingGeometry = useGpuResource(() => new RingGeometry(1.4, 2.1, 32));
+  const backingMaterial = useGpuResource(() => markerMaterial(PREVIEW_BACKING_COLOR, 0.6));
+
+  useFrame(({ camera }) => {
+    const marker = markerRef.current;
+    if (!marker) return;
+    const pick = aiming ? aimPickRef.current : null;
+    marker.visible = pick !== null;
+    if (!pick) return;
+    marker.position.set(...pinDisplayPosition(pick, offset));
+    if (ringRef.current) faceCamera(ringRef.current, camera, parentRotation);
+  });
+
+  return (
+    <group ref={markerRef} visible={false} scale={size}>
+      <mesh geometry={coreGeometry} material={coreMaterial} renderOrder={12} frustumCulled={false} raycast={() => null} />
+      <mesh ref={ringRef} geometry={ringGeometry} material={ringMaterial} renderOrder={12} frustumCulled={false} raycast={() => null}>
+        <mesh geometry={backingGeometry} material={backingMaterial} renderOrder={11} frustumCulled={false} raycast={() => null} />
+      </mesh>
+    </group>
   );
 }

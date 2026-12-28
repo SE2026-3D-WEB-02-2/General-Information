@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import ReactDOM from 'react-dom/client';
 import { io } from 'socket.io-client';
 import { AnnotationWorkspaceStore, LiveModelSessionController, LiveWorkspaceShell } from './app/index.ts';
@@ -33,6 +33,7 @@ const fetchModel = mode === 'live'
 // [B7] Saves a dragged pin with the version the drag started from (409 if someone saved it meanwhile).
 const pinMoves = createPinMoveSaver({ api, store });
 const onPinMoveRequested = (move: PinMoveRequest) => pinMoves.save(move);
+const getPendingPick = () => store.getPendingPick();
 
 function createSocket(token: string) {
   const socket = io(apiBaseUrl, { auth: { token } });
@@ -49,6 +50,7 @@ function SpriterApp() {
   const [selectedPinScreenPos, setSelectedPinScreenPos] = useState<PinScreenPos | null>(null);
   const [pinPopoverOpen, setPinPopoverOpen] = useState(false);
   const [isDraggingPin, setIsDraggingPin] = useState(false);
+  const pendingPick = useSyncExternalStore(store.subscribe, getPendingPick, getPendingPick);
 
   const handlePinHoverChange = useCallback((hover: PinHover | null) => setCanvasHoveredPin(hover), []);
   const handleSidebarPinHover = useCallback((annotationId: string | null) => setSidebarHoveredPinId(annotationId), []);
@@ -93,6 +95,7 @@ function SpriterApp() {
               onPinMoveRequested={onPinMoveRequested}
               onPinDragStart={pinMoves.beginDrag}
               hoveredPinId={sidebarHoveredPinId}
+              pendingPick={pendingPick}
               onPinHoverChange={handlePinHoverChange}
               onSelectedPinScreenPos={handleSelectedPinScreenPos}
               onCanvasPinClick={handleCanvasPinClick}
