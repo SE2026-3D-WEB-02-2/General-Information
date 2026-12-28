@@ -1,0 +1,204 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { describe, it } from 'node:test';
+import { GridHelper, Matrix4, PerspectiveCamera } from 'three';
+import { type PinScreenPos, PinScreenReporter, projectPinToScreen } from '../src/viewport/pin-projection.ts';
+import { retainDisposable } from '../src/viewport/retain-disposable.ts';
+
+const source = fs.readFileSync(new URL('../src/viewport/ModelViewport.tsx', import.meta.url), 'utf8');
+
+/** Source of one top-level function component. */
+function component(name: string): string {
+  const start = source.indexOf(`function ${name}(`);
+  assert.ok(start >= 0, name);
+  return source.slice(start, source.indexOf('\n}\n', start));
+}
+
+describe('Studio look of the 3D viewport: grid, selection halo and controls', () => {
+  it('STUDIO-1 the grid, the halo and the hover ring are never raycast targets, so picks and pin drags reach what is under them', () => {
+    for (const name of ['ReferenceGrid', 'SelectionHalo', 'HoverRing']) {
+      assert.match(component(name), /raycast=\{\(\) => null\}/, name);
+    }
+  });
+
+  it('STUDIO-2 every GPU resource they create is released through retainDisposable', () => {
+    assert.match(component('ReferenceGrid'), /retainDisposable\(grid\)/);
+    for (const name of ['SelectionHalo', 'HoverRing']) {
+      assert.match(component(name), /retainDisposable\(ringGeometry\)/, name);
+      assert.match(component(name), /retainDisposable\(ringMaterial\)/, name);
+    }
+  });
+
+  it('STUDIO-3 the grid survives the StrictMode remount, then frees its geometry and material once', async () => {
+    const grid = new GridHelper(6, 18);
+    const disposed: string[] = [];
+    grid.geometry.addEventListener('dispose', () => disposed.push('geometry'));
+    grid.material.addEventListener('dispose', () => disposed.push('material'));
+
+    retainDisposable(grid)();
+    const release = retainDisposable(grid);
+    await Promise.resolve();
+    assert.deepEqual(disposed, [], 'still on screen');
+
+    release();
+    await Promise.resolve();
+    assert.deepEqual(disposed.sort(), ['geometry', 'material']);
+  });
+
+  it('STUDIO-4 only the reset button of the controls takes the pointer', () => {
+    assert.match(source, /const hudFrameStyle[^;]*pointerEvents: 'none'/);
+    assert.match(source, /\.viewport-hud__reset\{[^}]*pointer-events:auto/);
+  });
+});
+
+describe('Screen position of a pin, for the anchored popover', () => {
+  const size = { width: 800, height: 600 };
+  const identity = new Matrix4();
+  /** At z = 10 looking at the origin; 90 degrees vertical, so 1 world unit at the origin is 30 px. */
+  function cameraAtZ10(): PerspectiveCamera {
+    const camera = new PerspectiveCamera(90, size.width / size.height, 0.1, 100);
+    camera.position.set(0, 0, 10);
+    return camera;
+  }
+  const near = (actual: number, expected: number) => assert.ok(Math.abs(actual - expected) < 1e-6, `${actual} != ${expected}`);
+
+  it('PROJ-1 maps to container pixels: origin top-left, y down', () => {
+    const centre = projectPinToScreen([0, 0, 0], identity, cameraAtZ10(), size);
+    near(centre.x, 400);
+    near(centre.y, 300);
+    assert.equal(centre.visible, true);
+    const upRight = projectPinToScreen([5, 5, 0], identity, cameraAtZ10(), size);
+    near(upRight.x, 550);
+    near(upRight.y, 150);
+  });
+
+  it('PROJ-2 applies the transform of the model', () => {
+    const moved = projectPinToScreen([1, 0, 0], new Matrix4().makeTranslation(4, 0, 0), cameraAtZ10(), size);
+    near(moved.x, 550);
+    near(moved.y, 300);
+  });
+
+  it('PROJ-3 uses the camera pose of this frame, even before the renderer updated its matrices', () => {
+    const camera = cameraAtZ10();
+    projectPinToScreen([0, 0, 0], identity, camera, size);
+    camera.position.x = 5;
+    near(projectPinToScreen([0, 0, 0], identity, camera, size).x, 250);
+  });
+
+  it('PROJ-4 is not visible behind the camera, past the far plane or more than 24 px outside', () => {
+    const visible = (x: number, y: number, z: number) => projectPinToScreen([x, y, z], identity, cameraAtZ10(), size).visible;
+    assert.equal(visible(0, 0, 20), false, 'behind the camera');
+    assert.equal(visible(0, 0, -200), false, 'past the far plane');
+    for (const side of [-1, 1]) {
+      assert.equal(visible((side * 423) / 30, 0, 0), true, '23 px outside');
+      assert.equal(visible((side * 425) / 30, 0, 0), false, '25 px outside');
+    }
+    assert.equal(visible(0, 323 / 30, 0), true, '23 px above');
+    assert.equal(visible(0, 325 / 30, 0), false, '25 px above');
+  });
+
+  it('PROJ-5 the host is told only about a new pin, a visibility change or a move of 1.5 px or more', () => {
+    const reporter = new PinScreenReporter();
+    const at = (x: number, y = 0, over: Partial<PinScreenPos> = {}): PinScreenPos => ({ annotationId: 'a', x, y, visible: true, ...over });
+    assert.equal(reporter.accept(at(10)), true, 'first position');
+    assert.equal(reporter.accept(at(10)), false, 'unchanged');
+    assert.equal(reporter.accept(at(11.4)), false, 'under 1.5 px');
+    assert.equal(reporter.accept(at(11.5)), true, 'slow moves add up from the last reported position');
+    assert.equal(reporter.accept(at(11.5, 0, { visible: false })), true, 'visibility');
+    assert.equal(reporter.accept(at(11.5, 0, { visible: false, annotationId: 'b' })), true, 'another pin');
+  });
+
+  it('PROJ-6 "no pin" is reported once', () => {
+    const reporter = new PinScreenReporter();
+    assert.equal(reporter.accept(null), true);
+    assert.equal(reporter.accept(null), false);
+    assert.equal(reporter.accept({ annotationId: 'a', x: 0, y: 0, visible: true }), true);
+    assert.equal(reporter.accept(null), true);
+  });
+});
+
+describe('Pin hover and canvas signals (wiring that needs WebGL to run)', () => {
+  const pinLayer = component('PinLayer');
+  const scene = component('ViewportScene');
+
+  it('HOVER-1 the ring is drawn over the pins and the halo, and its GPU resources outlive a hover', () => {
+    const ring = component('HoverRing');
+    assert.match(ring, /new RingGeometry\(1\.32, 1\.92, 32\)/);
+    assert.match(ring, /renderOrder=\{12\}/);
+    assert.match(ring, /visible=\{pin !== null\}/, 'hidden, not unmounted: no shader compile on each hover');
+    assert.match(ring, /prefers-reduced-motion/);
+  });
+
+  it('HOVER-5 a dark ring sits right behind the bright one, so the hover also shows on light models', () => {
+    const ring = component('HoverRing');
+    assert.match(ring, /new RingGeometry\(1\.24, 2\.02, 32\)/);
+    assert.match(ring, /color: '#0b111a', transparent: true, opacity: 0\.78, depthTest: false/);
+    assert.match(ring, /<mesh geometry=\{backingGeometry\} material=\{backingMaterial\} renderOrder=\{11\} frustumCulled=\{false\} raycast=\{\(\) => null\} \/>/);
+    assert.match(ring, /retainDisposable\(backingGeometry\)/);
+    assert.match(ring, /retainDisposable\(backingMaterial\)/);
+  });
+
+  it('HOVER-2 the pin under the pointer wins over the one highlighted by the host', () => {
+    assert.match(pinLayer, /localHoveredPinId \?\? hoveredPinId \?\? null/);
+  });
+
+  it('HOVER-3 no hover in placement mode, during a drag or with a button held (orbit)', () => {
+    assert.match(pinLayer, /if \(placementMode \|\| drag \|\| e\.buttons !== 0\) return setHover\(null\);/);
+  });
+
+  it('HOVER-4 the camera moves before the pins are projected, so the popover does not trail by one frame', () => {
+    assert.match(scene, /controls\.update\(delta\);\s*\}, -1\);/);
+  });
+
+  it('SIGNAL-1 a click on the model body is reported once, never when a pin was hit or after an orbit', () => {
+    const start = scene.indexOf('const onModelClick');
+    const handler = scene.slice(start, scene.indexOf('if (!pick) return;', start));
+    assert.match(handler, /event\.delta > CLICK_MOVE_TOLERANCE_PX/);
+    assert.match(handler, /event\.intersections\.some\(\(hit\) => hit\.eventObject !== event\.eventObject\)/);
+    assert.match(handler, /event\.stopPropagation\(\);.*\s*onCanvasEmptyClick\?\.\(\);/);
+  });
+
+  it('SIGNAL-2 only a left click counts as a click on empty space, not the contextmenu of a right-button pan', () => {
+    assert.match(source, /event\.type !== 'click'/);
+  });
+
+  it('SIGNAL-3 a press counts as a drag only after the 5 px threshold, so a plain click never hides the popover', () => {
+    assert.match(pinLayer, /const dragMoved = drag\?\.moved \?\? false;/);
+    assert.match(pinLayer, /if \(!dragMoved\) return;\s*signals\.current\.onPinDragStateChange\?\.\(true\);\s*return \(\) => signals\.current\.onPinDragStateChange\?\.\(false\);/);
+    assert.match(pinLayer, /reportSelected\(selectedPin && !dragMoved \? project\(selectedPin\) : null\)/);
+    assert.match(pinLayer, /setDrag\(\{ index, moved: false,/);
+    // Set only after session.move() accepted the travel.
+    assert.match(pinLayer, /if \(!decision\) return;[\s\S]*moved: true, preview:/);
+  });
+});
+
+describe('main.tsx connects the canvas and the workspace', () => {
+  const main = fs.readFileSync(new URL('../src/main.tsx', import.meta.url), 'utf8');
+
+  it('WIRE-1 each side gets the signals of the other', () => {
+    for (const prop of [
+      'hoveredPinId={sidebarHoveredPinId}',
+      'onPinHoverChange={handlePinHoverChange}',
+      'onSelectedPinScreenPos={handleSelectedPinScreenPos}',
+      'onCanvasPinClick={handleCanvasPinClick}',
+      'onCanvasEmptyClick={handleDismissPinPopover}',
+      'onPinDragStateChange={handlePinDragStateChange}',
+      'hoveredPin={canvasHoveredPin}',
+      'onSidebarPinHover={handleSidebarPinHover}',
+      'selectedPinScreenPos={selectedPinScreenPos}',
+      'pinPopoverOpen={pinPopoverOpen}',
+      'onDismissPinPopover={handleDismissPinPopover}',
+      'isDraggingPin={isDraggingPin}',
+    ]) assert.ok(main.includes(prop), prop);
+  });
+
+  it('WIRE-2 placing a pin closes the popover, and a pin clicked meanwhile does not open it for the new pin', () => {
+    assert.match(main, /if \(!bridge\.getSnapshot\(\)\.placementMode\) return;\s*setPinPopoverOpen\(false\);\s*setCanvasHoveredPin\(null\);/);
+    assert.match(main, /if \(bridge\.getSnapshot\(\)\.placementMode \|\| store\.getPendingPick\(\)\) return;\s*setPinPopoverOpen\(true\);/);
+  });
+
+  it('WIRE-3 logout and a new model start without overlays of the previous one', () => {
+    assert.match(main, /resetPinOverlays\(\);\s*onLogoutReset\(\);/);
+    assert.match(main, /resetPinOverlays\(\);\s*onModelUploaded\(model, localObjectUrl\);/);
+  });
+});

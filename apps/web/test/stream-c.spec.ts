@@ -9,7 +9,10 @@ import { ModelUploadService } from '../src/adapters/model-upload.ts';
 import { SocketRealtimeAdapter, type SocketLike } from '../src/adapters/socket-realtime-adapter.ts';
 import { AnnotationThreadPanelController } from '../src/features/annotations/AnnotationThreadController.ts';
 import { fetchLatestAnnotation } from '../src/features/annotations/latest-annotation.ts';
-import { annotationListMessage, countAnnotationsByStatus, matchesAnnotationQuery, nextVisibleAnnotationId, workspaceShortcut } from '../src/features/annotations/annotation-view.ts';
+import {
+  annotationListMessage, avatarTone, computeFloatingCardPosition, countAnnotationsByStatus, initials, matchesAnnotationQuery,
+  nextVisibleAnnotationId, shortDisplayName, workspaceShortcut,
+} from '../src/features/annotations/annotation-view.ts';
 import { FakeViewportBridge } from '../src/viewport/FakeViewportBridge.ts';
 import { ThreeViewportBridge } from '../src/viewport/ThreeViewportBridge.ts';
 import type { SurfacePick } from '../src/viewport/bridge.ts';
@@ -141,6 +144,18 @@ describe('Stream C — collaboration workflow', () => {
       assert.equal(workspaceShortcut({ ...event, key }, placing), undefined);
     }
     assert.equal(workspaceShortcut({ ...event, key: 'Escape' }, placing), 'cancel');
+  });
+
+  it('sidebar toggle: B works unless the user is typing, placing a pin or using a browser command', () => {
+    const event = { key: 'b', defaultPrevented: false, isComposing: false, altKey: false, ctrlKey: false, metaKey: false };
+    const context = { editing: false, listFocused: false, placingPin: false };
+    assert.equal(workspaceShortcut(event, context), 'toggle-sidebar');
+    assert.equal(workspaceShortcut({ ...event, key: 'B' }, { ...context, listFocused: true }), 'toggle-sidebar');
+    assert.equal(workspaceShortcut(event, { ...context, editing: true }), undefined);
+    assert.equal(workspaceShortcut(event, { ...context, placingPin: true }), undefined, 'the new-pin form stays visible');
+    for (const modifier of ['ctrlKey', 'metaKey', 'altKey']) {
+      assert.equal(workspaceShortcut({ ...event, [modifier]: true }, context), undefined);
+    }
   });
 
   it('C9: distinguishes loading, fetch errors, an empty model and an empty filter', () => {
@@ -577,4 +592,104 @@ describe('Stream C — collaboration workflow', () => {
     assert.equal(synchronized, false);
   });
 
+});
+
+describe('Stream C — user identity display', () => {
+  const seededUsers = ['Nekover2 (Tech Lead)', 'Hoàng Đức Huy (3D Viewport)', 'Hồ Trọng Hiếu (Collab UI)'];
+
+  it('initials ignore a role written in parentheses after the name', () => {
+    assert.deepEqual(seededUsers.map(initials), ['NE', 'ĐH', 'TH']);
+    assert.equal(initials('Hồ Trọng Hiếu'), 'TH');
+  });
+
+  it('initials keep Vietnamese diacritics, also when the name uses combining marks', () => {
+    assert.equal(initials('Nguyễn Ánh Ổn'), 'ÁỔ');
+    assert.equal(initials('Nguyễn Ánh Ổn'.normalize('NFD')), 'ÁỔ');
+    assert.equal(initials('đỗ đức'), 'ĐĐ');
+  });
+
+  it('initials use two letters of a single-word name and skip leading symbols', () => {
+    assert.equal(initials('Alice'), 'AL');
+    assert.equal(initials('X'), 'X');
+    assert.equal(initials('@alice'), 'AL');
+    assert.equal(initials('"Mai" - #Lan'), 'ML');
+  });
+
+  it('initials always return something to show', () => {
+    assert.equal(initials(''), '?');
+    assert.equal(initials('  -- '), '?');
+    assert.equal(initials('(Collab UI)'), 'CU');
+  });
+
+  it('shortDisplayName removes only trailing parentheses and never returns an empty name', () => {
+    assert.deepEqual(seededUsers.map(shortDisplayName), ['Nekover2', 'Hoàng Đức Huy', 'Hồ Trọng Hiếu']);
+    assert.equal(shortDisplayName('Lan (Mai) Trần'), 'Lan (Mai) Trần');
+    assert.equal(shortDisplayName('Lan (QA) (Remote) '), 'Lan');
+    assert.equal(shortDisplayName('(Collab UI)'), '(Collab UI)');
+  });
+
+  it('avatarTone is stable for one person, and different for the three seeded users', () => {
+    assert.equal(avatarTone('Hồ Trọng Hiếu (Collab UI)'), avatarTone('Hồ Trọng Hiếu'));
+    assert.equal(avatarTone('Hồ Trọng Hiếu'.normalize('NFD')), avatarTone('Hồ Trọng Hiếu'));
+    assert.equal(new Set(seededUsers.map(avatarTone)).size, seededUsers.length);
+  });
+
+  it('avatarTone returns only known tones and uses all of them', () => {
+    const tones = new Set(Array.from({ length: 100 }, (_, index) => avatarTone(`Reviewer ${index}`)));
+    assert.deepEqual([...tones].sort(), ['mint', 'peach', 'sky', 'violet']);
+  });
+});
+
+describe('Stream C — floating pin cards', () => {
+  const container = { width: 1000, height: 700 };
+  const card = { width: 320, height: 250 };
+  const margin = { top: 64, bottom: 68, side: 18 };
+  const place = (x: number, y: number) => computeFloatingCardPosition({ x, y }, container, card, margin);
+
+  it('places the card 18px to the right of the pin, centred on it', () => {
+    assert.deepEqual(place(300, 350), { left: 318, top: 225, placement: 'right' });
+  });
+
+  it('flips to the left when the right side has no room', () => {
+    assert.deepEqual(place(900, 350), { left: 900 - 18 - 320, top: 225, placement: 'left' });
+  });
+
+  it('keeps the card clear of the top bar and the footer', () => {
+    assert.deepEqual(place(300, 5), { left: 318, top: 64, placement: 'right' });
+    assert.deepEqual(place(300, 695), { left: 318, top: 700 - 250 - 68, placement: 'right' });
+  });
+
+  it('goes above or below the pin in a narrow viewer, and clamps to the side edges', () => {
+    const narrow = { width: 400, height: 800 };
+    const at = (x: number, y: number) => computeFloatingCardPosition({ x, y }, narrow, card, margin);
+    assert.deepEqual(at(200, 600), { left: 40, top: 600 - 18 - 250, placement: 'top' });
+    assert.deepEqual(at(200, 100), { left: 40, top: 118, placement: 'bottom' });
+    assert.equal(at(60, 600).left, 18);
+    assert.equal(at(340, 600).left, 400 - 320 - 18);
+  });
+
+  it('stays inside the margins and never covers a visible pin, for every pin position', () => {
+    for (let x = 0; x <= container.width; x += 25) {
+      for (let y = 0; y <= container.height; y += 25) {
+        const { left, top } = place(x, y);
+        assert.ok(left >= 18 && left <= 1000 - 320 - 18, `left at ${x},${y}`);
+        assert.ok(top >= 64 && top <= 700 - 250 - 68, `top at ${x},${y}`);
+        const covered = x > left && x < left + 320 && y > top && y < top + 250;
+        assert.equal(covered, false, `pin covered at ${x},${y}`);
+      }
+    }
+  });
+
+  it('starts at the top-left margin when the card is larger than the viewer', () => {
+    const { left, top } = computeFloatingCardPosition({ x: 100, y: 100 }, { width: 200, height: 200 }, card, margin);
+    assert.deepEqual({ left, top }, { left: 18, top: 64 });
+  });
+
+  it('prefers the requested side and falls back when it has no room', () => {
+    const pill = { width: 200, height: 60 };
+    const above = (y: number) => computeFloatingCardPosition({ x: 500, y }, container, pill, margin,
+      { gap: 16, prefer: ['top', 'bottom'] });
+    assert.deepEqual(above(350), { left: 400, top: 350 - 16 - 60, placement: 'top' });
+    assert.deepEqual(above(80), { left: 400, top: 96, placement: 'bottom' });
+  });
 });
