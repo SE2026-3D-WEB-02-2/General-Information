@@ -20,6 +20,11 @@ Nền tảng review thiết kế 3D `.glb/.gltf` đa người dùng theo thời 
 
 ### 2D Collaboration Workspace (`apps/web/src/features/` & `apps/web/src/adapters/`)
 - **Ẩn / Hiện thanh bên (Full-Screen 3D Review):** Bấm nút **Ẩn bảng / Hiện bảng** trên thanh công cụ (hoặc phím `B`) để mở rộng viewport 3D toàn màn hình; khi ẩn vẫn có cụm nút nổi khôi phục bảng và đặt pin nhanh, đồng thời hộp Popover trên pin 3D hoạt động đầy đủ.
+- **Inspector v2:** Kéo để đổi kích thước theo 2 trục (chiều rộng thanh bên, chiều cao phần chi tiết; hỗ trợ bàn phím, nhấp đúp để đặt lại), thu gọn / mở rộng **Chi tiết pin**, và ô soạn bình luận luôn cố định dưới phần thảo luận.
+- **Theo dõi bản cập nhật mô hình (Model Revision Tracking):** Khi tải file 3D mới, chọn **Mô hình mới** (độc lập) hoặc **Cập nhật model hiện tại** kèm ghi chú thay đổi:
+  - **Global:** mốc cập nhật chung, hiển thị trong mọi pin chưa lưu trữ của bản mới.
+  - **Theo góp ý:** gắn với **1 pin** hoặc **nhiều pin** cụ thể; pin được gắn có nhãn `Rev #N` trong danh sách và thẻ lịch sử trong Chi tiết pin.
+  - **Chuyển tiếp pin giữa các model:** pin `OPEN`/`IN_PROGRESS` được sao chép sang bản mới với ID mới (`CLONE_AS_NEW`); model cũ giữ nguyên để đối chiếu.
 - **Xác thực & Phân quyền RBAC (`A3`, `C5`):** Đăng nhập / đăng ký JWT Bearer, hiển thị badge vai trò (`Lead` / `Reviewer`) cạnh avatar người dùng, ẩn tuyệt đối `password_hash` trên mọi API.
 - **Xử lý Xung đột OCC `409 Conflict` (`A2`, `C3`, `C8`):** Khi có chỉnh sửa đồng thời (`expectedVersion` cũ), giữ nguyên ý định thao tác & không ghi đè bình luận của người khác, mở hộp thoại đối chiếu `serverSnapshot` để **Chấp nhận bản server** hoặc **Thử lại trên bản mới**.
 - **Xuất / Nhập JSON v1 (`A6`, `C4`):** Xuất chuẩn `ExportFileV1`; khi nhập kiểm tra toàn vẹn từng dòng (rollback 100% nếu có lỗi bất biến `422`), cảnh báo sai mã băm SHA-256 (`409 IMPORT_MODEL_HASH_MISMATCH`) và tăng version đơn điệu khi nhập cưỡng bức.
@@ -27,7 +32,7 @@ Nền tảng review thiết kế 3D `.glb/.gltf` đa người dùng theo thời 
 
 ### Backend API, Realtime & Lưu trữ (`apps/api/`)
 - **HTTP + Socket.IO Realtime (`A4`, `A7`):** Xác thực JWT khi handshake & mỗi lần `room:join`, đồng bộ `annotation:created/updated/deleted`, hỗ trợ bắt kịp khi mất mạng (`updatedAfter` + `deletedAnnotationIds`).
-- **PostgreSQL 16 & S3 SigV4 (`A5`, `A8–A10`):** Hỗ trợ cả chế độ in-memory chạy tức thì lẫn **PostgreSQL 16** (migrations `0000_init.sql` & `0001_audit_deleted_outcome.sql`, SQL CAS chống Lost Update), ký URL **AWS Signature Version 4** tương thích MinIO/S3 kèm xác thực magic bytes `.glb`.
+- **PostgreSQL 16 & S3 SigV4 (`A5`, `A8–A10`):** Hỗ trợ cả chế độ in-memory chạy tức thì lẫn **PostgreSQL 16** (migrations `0000_init.sql`, `0001_audit_deleted_outcome.sql` & `0002_model_revisions.sql`, SQL CAS chống Lost Update), ký URL **AWS Signature Version 4** tương thích MinIO/S3 kèm xác thực magic bytes `.glb`.
 - **Telemetry 7 ngày & ADR-001 (`A9`, `A10`):** Worker tự động dọn `operational_audit_logs` quá 7 ngày và endpoint `GET /api/v1/metrics` tính `conflictRatePercent` kích hoạt cờ cảnh báo **ADR-001 (`> 8%`)**.
 
 ### Phím tắt Workspace
@@ -106,13 +111,15 @@ Xem danh sách biến môi trường đầy đủ trong [`.env.example`](.env.ex
 | `hieu@spriter.local` | `SpriterUI#2026` | `REVIEWER` | Tạo pin, bình luận, đổi trạng thái; chỉ `ARCHIVED`/`DELETE` pin của chính mình |
 
 ### Khởi tạo & Nâng cấp PostgreSQL cục bộ (Docker Compose)
-- **DB mới (chưa có volume `postgres_data`):** `docker compose -f infra/docker-compose.yml up -d` tự chạy toàn bộ file trong `apps/api/src/db/migrations/` (`0000_init.sql`, `0001_audit_deleted_outcome.sql`).
-- **Volume `postgres_data` đã có dữ liệu trước đó:** chạy migration `0001` thủ công (idempotent, giữ nguyên dữ liệu):
+- **DB mới (chưa có volume `postgres_data`):** `docker compose -f infra/docker-compose.yml up -d` tự chạy toàn bộ file trong `apps/api/src/db/migrations/` (`0000_init.sql`, `0001_audit_deleted_outcome.sql`, `0002_model_revisions.sql` — bảng `model_revisions` và `model_revision_annotations`).
+- **Volume `postgres_data` đã có dữ liệu trước đó:** chạy migration `0001` và `0002` thủ công (idempotent, giữ nguyên dữ liệu):
   ```bash
   docker compose -f infra/docker-compose.yml up -d --wait postgres
-  docker compose -f infra/docker-compose.yml exec -T postgres \
-    psql -U spriter -d spriter_dev -v ON_ERROR_STOP=1 \
-    < apps/api/src/db/migrations/0001_audit_deleted_outcome.sql
+  for migration in 0001_audit_deleted_outcome 0002_model_revisions; do
+    docker compose -f infra/docker-compose.yml exec -T postgres \
+      psql -U spriter -d spriter_dev -v ON_ERROR_STOP=1 \
+      < "apps/api/src/db/migrations/$migration.sql"
+  done
   ```
 - **Tạo lại sạch từ đầu (xóa toàn bộ dữ liệu cục bộ):**
   ```bash

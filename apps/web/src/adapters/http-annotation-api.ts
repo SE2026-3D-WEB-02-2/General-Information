@@ -6,11 +6,14 @@ import type {
   ConfirmModelUploadDto,
   CreateAnnotationRequestDto,
   CreateCommentRequestDto,
+  CreateModelRevisionRequestDto,
   ExportFileV1,
   ImportAnnotationsRequestDto,
   ImportAnnotationsResponseDto,
   ListAnnotationsQueryDto,
+  ListModelRevisionsResponseDto,
   LoginRequestDto,
+  ModelRevisionSummaryDto,
   ModelSummaryDto,
   PaginatedAnnotationsResponseDto,
   PatchAnnotationRequestDto,
@@ -95,6 +98,16 @@ export class HttpAnnotationApi implements WorkspaceApiPort {
 
   listModels(): Promise<{ items: ModelSummaryDto[] }> {
     return this.request('/api/v1/models', { cache: 'no-store' });
+  }
+
+  listModelRevisions(modelId: string): Promise<ListModelRevisionsResponseDto> {
+    return this.request(`/api/v1/models/${encodeURIComponent(modelId)}/revisions`, { cache: 'no-store' });
+  }
+
+  createModelRevision(modelId: string, body: CreateModelRevisionRequestDto): Promise<ModelRevisionSummaryDto> {
+    return this.request(`/api/v1/models/${encodeURIComponent(modelId)}/revisions`, {
+      method: 'POST', body: JSON.stringify(body),
+    });
   }
 
   listAnnotations(modelId: string, query: ListAnnotationsQueryDto = {}): Promise<PaginatedAnnotationsResponseDto> {

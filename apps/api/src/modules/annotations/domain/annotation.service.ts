@@ -843,6 +843,7 @@ export class AnnotationService {
     }
 
     const mode = dto.mode ?? 'STRICT';
+    const cloneAsNew = mode === 'CLONE_AS_NEW';
     if (mode === 'STRICT') {
       const actualHash =
         typeof dto.payload.modelMeta?.fileHash === 'string'
@@ -890,6 +891,8 @@ export class AnnotationService {
         });
         continue;
       }
+      // Clones get fresh ids, so whatever is stored under the file's ids is neither read nor modified.
+      if (cloneAsNew) continue;
       const existing = await this.repo.findById(item.id);
       if (!existing) continue;
       if (existing.model_id !== modelId) {
@@ -944,12 +947,13 @@ export class AnnotationService {
 
     for (const item of dto.payload.annotations) {
       const existing = existingById.get(item.id);
+      const annotationId = cloneAsNew ? randomUUID() : item.id;
       // Import is a write: an existing row must move forward (stored + 1) so clients holding the
       // old version get 409 and realtime guards don't drop the change as stale. New rows keep the
-      // exported version.
+      // exported version, except clones: they are brand-new annotations and start at 1.
       const version = existing
         ? existing.version + 1
-        : Number.isInteger(item.version) && item.version >= 1
+        : !cloneAsNew && Number.isInteger(item.version) && item.version >= 1
           ? item.version
           : 1;
 
@@ -969,8 +973,8 @@ export class AnnotationService {
         c: CommentSummary,
         author: { id: string; name?: string },
       ): CommentSummary => ({
-        id: c.id,
-        annotationId: item.id,
+        id: cloneAsNew ? randomUUID() : c.id,
+        annotationId,
         authorId: author.id,
         ...(author.name ? { authorName: author.name } : {}),
         content: c.content,
@@ -1002,7 +1006,7 @@ export class AnnotationService {
       resolvedComments.sort(compareComments);
 
       records.push({
-        id: item.id,
+        id: annotationId,
         model_id: modelId,
         author_id: resolvedAuthorId,
         ...(resolvedAuthorName ? { author_name: resolvedAuthorName } : {}),
@@ -1019,15 +1023,15 @@ export class AnnotationService {
         // Like the PostgreSQL upsert, never rewrite the creation time of an existing row.
         created_at: existing
           ? (existing.created_at ?? existing.updated_at)
-          : item.createdAt
+          : item.createdAt && !cloneAsNew
             ? toCanonicalTimestamp(item.createdAt)
             : nowIso,
         updated_at: nowIso,
       });
       audits.push(
         existing
-          ? this.buildOperationalLog(item.id, actorId, 'UPDATED', existing.version, version)
-          : this.buildOperationalLog(item.id, actorId, 'CREATED', 0, version),
+          ? this.buildOperationalLog(annotationId, actorId, 'UPDATED', existing.version, version)
+          : this.buildOperationalLog(annotationId, actorId, 'CREATED', 0, version),
       );
     }
 
@@ -1058,7 +1062,13 @@ export class AnnotationService {
       if (error instanceof ImportPersistenceValidationError) {
         return {
           status: 'VALIDATION_FAILED',
-          itemErrors: error.itemErrors,
+          // A clone's generated id means nothing to the client: report the id from the file instead.
+          itemErrors: cloneAsNew
+            ? error.itemErrors.map((e) => ({
+                ...e,
+                annotationId: dto.payload.annotations[e.index]?.id ?? e.annotationId,
+              }))
+            : error.itemErrors,
         };
       }
       throw error;

@@ -1,17 +1,25 @@
 import { randomUUID } from 'node:crypto';
 import {
   type ConfirmModelUploadDto,
+  type CreateModelRevisionRequestDto,
+  type ListModelRevisionsResponseDto,
   type ListModelsResponseDto,
   MAX_API_JSON_BODY_BYTES,
+  MAX_MODEL_REVISION_SUMMARY_LENGTH,
+  type ModelRevisionSummaryDto,
   type ModelSummaryDto,
   type PresignedUploadResponseDto,
   type RequestModelUploadUrlDto,
   type UserRole,
 } from '@spriter/shared';
 import {
+  type AnnotationLookupPort,
   type InternalDbModelRecord,
+  type InternalDbModelRevisionRecord,
   type ModelRepositoryPort,
+  type ModelRevisionRepositoryPort,
   type ObjectStoragePresignerPort,
+  RevisionAnnotationMissingError,
 } from './ports.ts';
 
 export const PRESIGNED_URL_TTL_SECONDS = 900; // 15 minutes
@@ -20,21 +28,63 @@ const MAX_FILE_NAME_LENGTH = 255; // models.name is VARCHAR(255)
 const GLB_MAGIC_HEX = '676c5446'; // ASCII "glTF"
 const SHA256_HEX_REGEX = /^[a-f0-9]{64}$/i;
 
+export type CreateModelRevisionResult =
+  | { status: 'OK'; revision: ModelRevisionSummaryDto }
+  | { status: 'NOT_FOUND'; message: string }
+  | { status: 'INVALID_INPUT'; message: string }
+  | {
+      status: 'UNPROCESSABLE';
+      errorCode: 'VALIDATION_FAILED' | 'ANNOTATION_ARCHIVED_IMMUTABLE';
+      message: string;
+    };
+
+function isNonEmptyStringArray(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every((id) => typeof id === 'string' && id.trim().length > 0)
+  );
+}
+
+function toRevisionSummary(record: InternalDbModelRevisionRecord): ModelRevisionSummaryDto {
+  return {
+    id: record.id,
+    modelId: record.model_id,
+    ...(record.source_model_id ? { sourceModelId: record.source_model_id } : {}),
+    revisionNumber: record.revision_number,
+    scope: record.scope,
+    summary: record.summary,
+    authorId: record.author_id,
+    ...(record.author_name ? { authorName: record.author_name } : {}),
+    addressedAnnotationIds: record.addressed_annotation_ids,
+    ...(record.source_annotation_ids ? { sourceAnnotationIds: record.source_annotation_ids } : {}),
+    createdAt: record.created_at,
+  };
+}
+
 export class ModelService {
   private readonly repo: ModelRepositoryPort;
   private readonly storage: ObjectStoragePresignerPort;
   private readonly nowFn: () => Date;
   private readonly maxFileSizeBytes: number;
+  private readonly revisionRepo?: ModelRevisionRepositoryPort;
+  private readonly annotationLookup?: AnnotationLookupPort;
 
   constructor(
     repo: ModelRepositoryPort,
     storage: ObjectStoragePresignerPort,
     nowFn: () => Date = () => new Date(),
-    options?: { maxFileSizeBytes?: number },
+    options?: {
+      maxFileSizeBytes?: number;
+      revisionRepo?: ModelRevisionRepositoryPort;
+      annotationLookup?: AnnotationLookupPort;
+    },
   ) {
     this.repo = repo;
     this.storage = storage;
     this.nowFn = nowFn;
+    this.revisionRepo = options?.revisionRepo;
+    this.annotationLookup = options?.annotationLookup;
     const envCap = Number(process.env.MAX_MODEL_FILE_BYTES);
     this.maxFileSizeBytes =
       options?.maxFileSizeBytes ??
@@ -243,6 +293,177 @@ export class ModelService {
     return {
       status: 'OK',
       model: await this.toModelSummary(record),
+    };
+  }
+
+  private requireRevisionPorts(): {
+    revisionRepo: ModelRevisionRepositoryPort;
+    annotationLookup: AnnotationLookupPort;
+  } {
+    if (!this.revisionRepo || !this.annotationLookup) {
+      throw new Error('ModelService needs revisionRepo and annotationLookup to handle revisions.');
+    }
+    return { revisionRepo: this.revisionRepo, annotationLookup: this.annotationLookup };
+  }
+
+  public async listModelRevisions(
+    modelId: string,
+  ): Promise<{ status: 'OK'; data: ListModelRevisionsResponseDto } | { status: 'NOT_FOUND' }> {
+    const { revisionRepo } = this.requireRevisionPorts();
+    const model = await this.repo.findById(modelId);
+    if (!model) {
+      return { status: 'NOT_FOUND' };
+    }
+    const records = await revisionRepo.listByModel(model.id);
+    return { status: 'OK', data: { items: records.map(toRevisionSummary) } };
+  }
+
+  public async createModelRevision(
+    modelId: string,
+    actorId: string,
+    actorName: string | undefined,
+    dto: CreateModelRevisionRequestDto,
+  ): Promise<CreateModelRevisionResult> {
+    const { revisionRepo } = this.requireRevisionPorts();
+    const model = await this.repo.findById(modelId);
+    if (!model) {
+      return { status: 'NOT_FOUND', message: '3D model not found.' };
+    }
+
+    if (dto?.scope !== 'GLOBAL' && dto?.scope !== 'ANNOTATIONS') {
+      return { status: 'INVALID_INPUT', message: 'scope must be GLOBAL or ANNOTATIONS.' };
+    }
+    const summary = typeof dto.summary === 'string' ? dto.summary.trim() : '';
+    // PostgreSQL TEXT cannot store NUL characters.
+    if (
+      summary.length === 0 ||
+      summary.length > MAX_MODEL_REVISION_SUMMARY_LENGTH ||
+      summary.includes('\0')
+    ) {
+      return {
+        status: 'INVALID_INPUT',
+        message: `summary must contain 1 to ${MAX_MODEL_REVISION_SUMMARY_LENGTH} characters.`,
+      };
+    }
+
+    let sourceModel: InternalDbModelRecord | undefined;
+    if (dto.sourceModelId !== undefined) {
+      if (typeof dto.sourceModelId !== 'string' || dto.sourceModelId.trim().length === 0) {
+        return { status: 'INVALID_INPUT', message: 'sourceModelId must be a non-empty string.' };
+      }
+      sourceModel = await this.repo.findById(dto.sourceModelId);
+      if (!sourceModel) {
+        return { status: 'NOT_FOUND', message: 'Source 3D model not found.' };
+      }
+    }
+
+    let addressedIds: string[] = [];
+    let sourceIds: string[] | undefined;
+    if (dto.scope === 'ANNOTATIONS') {
+      const links = await this.resolveRevisionLinks(model.id, sourceModel?.id, dto);
+      if (links.status !== 'OK') {
+        return links;
+      }
+      ({ addressedIds, sourceIds } = links);
+    }
+
+    const revisionNumber = sourceModel
+      ? // A model derived from another starts at Rev #2: its source is Rev #1 even without a record.
+        Math.max(1, await revisionRepo.getMaxRevisionNumber([sourceModel.id, model.id])) + 1
+      : (await revisionRepo.getMaxRevisionNumber([model.id])) + 1;
+
+    const record: InternalDbModelRevisionRecord = {
+      id: randomUUID(),
+      model_id: model.id,
+      ...(sourceModel ? { source_model_id: sourceModel.id } : {}),
+      revision_number: revisionNumber,
+      scope: dto.scope,
+      summary,
+      author_id: actorId,
+      ...(actorName ? { author_name: actorName } : {}),
+      addressed_annotation_ids: addressedIds,
+      ...(sourceIds ? { source_annotation_ids: sourceIds } : {}),
+      created_at: this.nowFn().toISOString(),
+    };
+    try {
+      await revisionRepo.save(record);
+    } catch (err) {
+      if (err instanceof RevisionAnnotationMissingError) {
+        return { status: 'UNPROCESSABLE', errorCode: 'VALIDATION_FAILED', message: err.message };
+      }
+      throw err;
+    }
+    return { status: 'OK', revision: toRevisionSummary(record) };
+  }
+
+  /** Validates and deduplicates the annotation links of an `ANNOTATIONS` revision. */
+  private async resolveRevisionLinks(
+    modelId: string,
+    sourceModelId: string | undefined,
+    dto: CreateModelRevisionRequestDto,
+  ): Promise<
+    | { status: 'OK'; addressedIds: string[]; sourceIds?: string[] }
+    | Extract<CreateModelRevisionResult, { status: 'INVALID_INPUT' | 'UNPROCESSABLE' }>
+  > {
+    const { annotationLookup } = this.requireRevisionPorts();
+    const { addressedAnnotationIds, sourceAnnotationIds } = dto;
+    if (!isNonEmptyStringArray(addressedAnnotationIds)) {
+      return {
+        status: 'INVALID_INPUT',
+        message: 'addressedAnnotationIds must be a non-empty array of ids when scope is ANNOTATIONS.',
+      };
+    }
+    if (
+      sourceAnnotationIds !== undefined &&
+      (!isNonEmptyStringArray(sourceAnnotationIds) ||
+        sourceAnnotationIds.length !== addressedAnnotationIds.length)
+    ) {
+      return {
+        status: 'INVALID_INPUT',
+        message: 'sourceAnnotationIds must contain one id per addressedAnnotationIds entry.',
+      };
+    }
+
+    // Keyed by stored id, so differently-cased spellings of one UUID count as the same annotation.
+    const links = new Map<string, string | undefined>();
+    for (const [index, id] of addressedAnnotationIds.entries()) {
+      const annotation = await annotationLookup.findById(id);
+      if (!annotation || annotation.model_id !== modelId) {
+        return {
+          status: 'UNPROCESSABLE',
+          errorCode: 'VALIDATION_FAILED',
+          message: `Annotation "${id}" does not exist on this model.`,
+        };
+      }
+      if (annotation.status === 'ARCHIVED') {
+        return {
+          status: 'UNPROCESSABLE',
+          errorCode: 'ANNOTATION_ARCHIVED_IMMUTABLE',
+          message: `Annotation "${id}" is ARCHIVED and cannot be addressed by a new revision.`,
+        };
+      }
+      if (links.has(annotation.id)) continue;
+
+      const sourceId = sourceAnnotationIds?.[index];
+      if (sourceId === undefined) {
+        links.set(annotation.id, undefined);
+        continue;
+      }
+      const source = await annotationLookup.findById(sourceId);
+      if (!source || (sourceModelId !== undefined && source.model_id !== sourceModelId)) {
+        return {
+          status: 'UNPROCESSABLE',
+          errorCode: 'VALIDATION_FAILED',
+          message: `Source annotation "${sourceId}" does not exist on the source model.`,
+        };
+      }
+      links.set(annotation.id, source.id);
+    }
+
+    return {
+      status: 'OK',
+      addressedIds: [...links.keys()],
+      ...(sourceAnnotationIds ? { sourceIds: [...links.values()] as string[] } : {}),
     };
   }
 }

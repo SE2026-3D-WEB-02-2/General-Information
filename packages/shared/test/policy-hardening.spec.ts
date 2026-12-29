@@ -3,8 +3,10 @@ import { describe, it } from 'node:test';
 import {
   type AnnotationStatus,
   evaluateAnnotationMutation,
+  filterRevisionsForAnnotation,
   isValidIsoTimestamp,
   type ListModelsResponseDto,
+  type ModelRevisionSummaryDto,
   validateExportPayload,
   validateUnitNormal,
   type Vec3,
@@ -133,5 +135,46 @@ describe('@spriter/shared — policy & import payload hardening', () => {
   it('exports ListModelsResponseDto', () => {
     const response: ListModelsResponseDto = { items: [] };
     assert.deepEqual(response.items, []);
+  });
+});
+
+describe('@spriter/shared — filterRevisionsForAnnotation', () => {
+  const revision = (id: string, overrides: Partial<ModelRevisionSummaryDto> = {}): ModelRevisionSummaryDto => ({
+    id,
+    modelId: 'model-1',
+    revisionNumber: 2,
+    scope: 'GLOBAL',
+    summary: 'Updated geometry',
+    authorId: 'user-1',
+    addressedAnnotationIds: [],
+    createdAt: '2026-12-20T00:00:00.000Z',
+    ...overrides,
+  });
+  const revisions = [
+    revision('multi', { scope: 'ANNOTATIONS', addressedAnnotationIds: ['ann-1', 'ann-2'] }),
+    revision('global'),
+    revision('single', { scope: 'ANNOTATIONS', addressedAnnotationIds: ['ann-1'] }),
+    revision('other-global', { modelId: 'model-2' }),
+    revision('other-pin', { modelId: 'model-2', scope: 'ANNOTATIONS', addressedAnnotationIds: ['ann-1'] }),
+  ];
+  const idsFor = (id: string, status: AnnotationStatus = 'OPEN', modelId = 'model-1') =>
+    filterRevisionsForAnnotation(revisions, { id, modelId, status }).map((r) => r.id);
+
+  it('shows GLOBAL revisions everywhere and ANNOTATIONS revisions only on the pins they address', () => {
+    for (const status of ['OPEN', 'IN_PROGRESS', 'RESOLVED'] as const) {
+      assert.deepEqual(idsFor('ann-1', status), ['multi', 'global', 'single'], status);
+      assert.deepEqual(idsFor('ann-2', status), ['multi', 'global'], status);
+      assert.deepEqual(idsFor('ann-3', status), ['global'], status);
+    }
+  });
+
+  it('shows nothing on ARCHIVED annotations, even when they are addressed', () => {
+    assert.deepEqual(idsFor('ann-1', 'ARCHIVED'), []);
+    assert.deepEqual(idsFor('ann-3', 'ARCHIVED'), []);
+  });
+
+  it('ignores revisions of other models', () => {
+    assert.deepEqual(idsFor('ann-1', 'OPEN', 'model-2'), ['other-global', 'other-pin']);
+    assert.deepEqual(idsFor('ann-1', 'OPEN', 'model-3'), []);
   });
 });

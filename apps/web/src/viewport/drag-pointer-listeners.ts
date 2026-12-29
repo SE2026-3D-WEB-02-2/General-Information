@@ -8,7 +8,8 @@ export interface DragPointerHandlers {
 }
 
 /**
- * [B7] Wires one drag to the canvas and the window. pointerup and pointercancel each end the drag
+ * [B7] Wires one drag to the canvas and the window. Moves are heard on the window, like the release:
+ * the canvas gets none while the pointer is over the popover, the floating controls or the sidebar. pointerup and pointercancel each end the drag
  * exactly once and detach every listener, so after a cancel a later pointerup (e.g. a click in the
  * sidebar) can never save the cancelled move. With `pointerId`, events of any other pointer (a second
  * finger) are ignored. Returns an idempotent detach for effect cleanup.
@@ -22,7 +23,7 @@ export function attachDragPointerListeners(element: EventTarget, win: EventTarge
   const detach = () => {
     if (!attached) return;
     attached = false;
-    element.removeEventListener('pointermove', onMove);
+    win.removeEventListener('pointermove', onMove);
     win.removeEventListener('pointerup', onUp);
     element.removeEventListener('pointercancel', onCancel);
     win.removeEventListener('pointercancel', onCancel);
@@ -48,7 +49,7 @@ export function attachDragPointerListeners(element: EventTarget, win: EventTarge
     swallowEscapeRepeats(win);
     handlers.onCancel(event);
   };
-  element.addEventListener('pointermove', onMove);
+  win.addEventListener('pointermove', onMove);
   win.addEventListener('pointerup', onUp);
   element.addEventListener('pointercancel', onCancel);
   win.addEventListener('pointercancel', onCancel);

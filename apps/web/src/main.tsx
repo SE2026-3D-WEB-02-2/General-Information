@@ -88,6 +88,12 @@ function SpriterApp() {
     setCanvasHoveredPin(null);
   }), []);
 
+  // The selection can end without a click here (pin deleted by someone else, filter, Escape): a popover
+  // left open would come back on the next pin selected in the sidebar.
+  useEffect(() => store.subscribe(() => {
+    if (!store.getSelectedId()) setPinPopoverOpen(false);
+  }), []);
+
   return (
     <LiveWorkspaceShell
       controller={modelSession}

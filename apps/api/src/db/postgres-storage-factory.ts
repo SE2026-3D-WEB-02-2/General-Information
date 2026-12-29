@@ -1,6 +1,7 @@
 import { PostgresAnnotationRepository } from '../modules/annotations/adapters/postgres.repository.ts';
 import { PostgresUserRepository } from '../modules/auth/adapters/postgres-user.repository.ts';
 import { PostgresModelRepository } from '../modules/models/adapters/postgres-model.repository.ts';
+import { PostgresModelRevisionRepository } from '../modules/models/adapters/postgres-revision.repository.ts';
 import { type PgExecutorOptions, PgSqlExecutor } from './pg-executor.ts';
 
 export interface CreatePostgresStorageOptions {
@@ -25,6 +26,7 @@ export interface PostgresStorageBundle {
   executor: PgSqlExecutor;
   userRepo: PostgresUserRepository;
   modelRepo: PostgresModelRepository;
+  modelRevisionRepo: PostgresModelRevisionRepository;
   annotationRepo: PostgresAnnotationRepository;
   appliedMigrations: string[];
   close: () => Promise<void>;
@@ -32,7 +34,7 @@ export interface PostgresStorageBundle {
 
 /**
  * Composition factory for the PostgreSQL persistence layer.
- * Instantiates `PgSqlExecutor` + all 3 Postgres repositories (`users`, `models`, `annotations`),
+ * Instantiates `PgSqlExecutor` + all 4 Postgres repositories (`users`, `models`, `model_revisions`, `annotations`),
  * optionally runs SQL migrations and deterministic UUIDv4 dev seeding, and ensures pool cleanup
  * if initialization fails.
  */
@@ -54,6 +56,7 @@ export async function createPostgresStorage(
 
   const userRepo = new PostgresUserRepository(executor);
   const modelRepo = new PostgresModelRepository(executor);
+  const modelRevisionRepo = new PostgresModelRevisionRepository(executor);
   const annotationRepo = new PostgresAnnotationRepository(executor, { strictUuidCheck: true });
 
   try {
@@ -72,6 +75,7 @@ export async function createPostgresStorage(
       executor,
       userRepo,
       modelRepo,
+      modelRevisionRepo,
       annotationRepo,
       appliedMigrations,
       close: () => executor.close(),

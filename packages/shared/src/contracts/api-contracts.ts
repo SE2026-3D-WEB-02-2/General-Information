@@ -112,6 +112,65 @@ export interface ConfirmModelUploadDto {
   fileHash: string;
 }
 
+/** `GLOBAL`: concerns the whole model. `ANNOTATIONS`: addresses one or more specific pins. */
+export type ModelRevisionScope = 'GLOBAL' | 'ANNOTATIONS';
+
+/** Maximum length of a revision `summary` after trimming (minimum is 1). */
+export const MAX_MODEL_REVISION_SUMMARY_LENGTH = 500;
+
+export interface ModelRevisionSummaryDto {
+  id: string;
+  modelId: string;
+  sourceModelId?: string;
+  revisionNumber: number;
+  scope: ModelRevisionScope;
+  summary: string;
+  authorId: string;
+  authorName?: string;
+  /** Annotation IDs on `modelId` addressed by this revision; empty when `scope === 'GLOBAL'`. */
+  addressedAnnotationIds: string[];
+  /**
+   * Optional original annotation IDs (from `sourceModelId`) mapped to `addressedAnnotationIds` by index.
+   * Omitted once any of those original annotations has been deleted, since the mapping is then incomplete.
+   */
+  sourceAnnotationIds?: string[];
+  createdAt: string;
+}
+
+export interface CreateModelRevisionRequestDto {
+  sourceModelId?: string;
+  scope: ModelRevisionScope;
+  /** Trimmed length must be 1..`MAX_MODEL_REVISION_SUMMARY_LENGTH`. */
+  summary: string;
+  /** Required and non-empty when `scope === 'ANNOTATIONS'`; ignored when `scope === 'GLOBAL'`. */
+  addressedAnnotationIds?: string[];
+  /** When present, must have the same length as `addressedAnnotationIds` (paired by index). */
+  sourceAnnotationIds?: string[];
+}
+
+/** `GET /api/v1/models/:modelId/revisions`: newest first. */
+export interface ListModelRevisionsResponseDto {
+  items: ModelRevisionSummaryDto[];
+}
+
+/**
+ * Revisions to show on one annotation: every `GLOBAL` revision of its model plus the `ANNOTATIONS`
+ * revisions that address it. ARCHIVED annotations are immutable and never show revision events.
+ */
+export function filterRevisionsForAnnotation(
+  revisions: ReadonlyArray<ModelRevisionSummaryDto>,
+  annotation: Pick<AnnotationDomainSnapshot, 'id' | 'modelId' | 'status'>,
+): ModelRevisionSummaryDto[] {
+  if (annotation.status === 'ARCHIVED') {
+    return [];
+  }
+  return revisions.filter(
+    (rev) =>
+      rev.modelId === annotation.modelId &&
+      (rev.scope === 'GLOBAL' || rev.addressedAnnotationIds.includes(annotation.id)),
+  );
+}
+
 // ============================================================================
 // 3. REST API REQUEST / RESPONSE CONTRACTS (CRUD & PAGINATION)
 // ============================================================================
@@ -223,8 +282,12 @@ export interface ImportAnnotationsRequestDto {
   /**
    * STRICT (default): Rejects with 409 IMPORT_MODEL_HASH_MISMATCH if payload.modelMeta.fileHash !== model.fileHash.
    * FORCE_HASH_MISMATCH: Proceeds even if fileHash differs (after user confirms warning dialog).
+   * CLONE_AS_NEW: Carries annotations of a previous model revision over onto this model. Skips the fileHash
+   * check and imports every annotation and comment as a fresh copy with a new UUID (annotations restart at
+   * version = 1), so it never triggers ANNOTATION_ID_OWNED_BY_OTHER_MODEL and never modifies the source model.
+   * Not idempotent: importing the same file twice creates two sets of copies.
    */
-  mode?: 'STRICT' | 'FORCE_HASH_MISMATCH';
+  mode?: 'STRICT' | 'FORCE_HASH_MISMATCH' | 'CLONE_AS_NEW';
   payload: ExportFileV1;
 }
 

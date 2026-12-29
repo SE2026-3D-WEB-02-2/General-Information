@@ -1,5 +1,6 @@
 import {
   type ConfirmModelUploadDto,
+  type CreateModelRevisionRequestDto,
   MAX_API_JSON_BODY_BYTES,
   type RequestModelUploadUrlDto,
   type UserRole,
@@ -125,5 +126,49 @@ export class ModelController {
       statusCode: 200 as const,
       body: result.model,
     };
+  }
+
+  public async listRevisions(req: { params: { modelId: string } }) {
+    const result = await this.modelService.listModelRevisions(req.params.modelId);
+    if (result.status === 'NOT_FOUND') {
+      return {
+        statusCode: 404 as const,
+        body: { errorCode: 'MODEL_NOT_FOUND' as const, message: '3D model not found.' },
+      };
+    }
+    return { statusCode: 200 as const, body: result.data };
+  }
+
+  public async createRevision(req: {
+    params: { modelId: string };
+    actorId: string;
+    actorName?: string;
+    body: CreateModelRevisionRequestDto;
+  }) {
+    const result = await this.modelService.createModelRevision(
+      req.params.modelId,
+      req.actorId,
+      req.actorName,
+      req.body,
+    );
+    switch (result.status) {
+      case 'NOT_FOUND':
+        return {
+          statusCode: 404 as const,
+          body: { errorCode: 'MODEL_NOT_FOUND' as const, message: result.message },
+        };
+      case 'INVALID_INPUT':
+        return {
+          statusCode: 400 as const,
+          body: { errorCode: 'VALIDATION_FAILED' as const, message: result.message },
+        };
+      case 'UNPROCESSABLE':
+        return {
+          statusCode: 422 as const,
+          body: { errorCode: result.errorCode, message: result.message },
+        };
+      case 'OK':
+        return { statusCode: 201 as const, body: result.revision };
+    }
   }
 }
