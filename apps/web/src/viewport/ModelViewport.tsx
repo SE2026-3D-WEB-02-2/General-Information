@@ -29,6 +29,7 @@ import {
 import type { Vec3 } from '@spriter/shared';
 import type { SurfacePick, ViewportPinMarker } from './bridge.ts';
 import { CameraFlight } from './camera-flight.ts';
+import { CameraPoseTracker } from './camera-pose-tracker.ts';
 import { type CameraFraming, computeCameraFraming, viewportAspect } from './camera-framing.ts';
 import { disposeModel, ModelHolder } from './model-dispose.ts';
 import { initialModelLoadState, modelLoadReducer } from './model-load-state.ts';
@@ -50,7 +51,7 @@ CameraControls.install({ THREE: { Vector2, Vector3, Vector4, Quaternion, Matrix4
 
 /** Pin hover and canvas signals for the host's popover. Positions are pixels inside the viewport, origin top-left. */
 interface CanvasSignals {
-  /** The pin under the pointer, again when the camera moves it on screen; null when there is none. */
+  /** The pin under the pointer, again when it moves on screen; null when there is none or the camera moved. */
   onPinHoverChange?: (hover: { annotationId: string; x: number; y: number } | null) => void;
   /** Where the selected pin is on screen; null without a selection and while a pin is dragged. */
   onSelectedPinScreenPos?: (pos: PinScreenPos | null) => void;
@@ -535,7 +536,7 @@ function PinLayer({
   const raycaster = useThree((s) => s.raycaster);
   const canvasSize = useThree((s) => s.size);
   const [drag, setDrag] = useState<DragState | null>(null);
-  /** The current press was cancelled (Escape): the click the browser sends on release must not select the pin. */
+  /** The current press was a drag or was cancelled (Escape): the click the browser sends on release must not select the pin. */
   const pressCancelled = useRef(false);
   const meshRef = useRef<InstancedMesh>(null);
   const layout = useMemo(() => new PinInstanceLayout(), []);
@@ -573,6 +574,7 @@ function PinLayer({
   useLayoutEffect(() => {
     signals.current = { onPinHoverChange, onSelectedPinScreenPos, onPinDragStateChange };
   });
+  const cameraPose = useMemo(() => new CameraPoseTracker(), []);
   const hoverReporter = useMemo(() => new PinScreenReporter(), []);
   const selectedReporter = useMemo(() => new PinScreenReporter(), []);
 
@@ -626,12 +628,14 @@ function PinLayer({
 
   // Follow the camera, the model and the pins. The reporters drop everything the host does not need to know.
   useFrame(() => {
+    const cameraMoved = cameraPose.update(camera);
     if (onSelectedPinScreenPos) reportSelected(selectedPin && !dragMoved ? project(selectedPin) : null);
     if (hoveredPin.current === null) return;
+    if (cameraMoved) return setHover(null); // no pointer event says that the pin left the pointer
     const pin = rendered.find((p) => p.id === hoveredPin.current);
     const pos = pin && project(pin);
     if (pos?.visible) reportHover(pos);
-    else setHover(null); // the camera flew away from it
+    else setHover(null); // it was moved out of view
   });
 
   useLayoutEffect(() => {
@@ -672,7 +676,9 @@ function PinLayer({
       const rect = element.getBoundingClientRect();
       ndc.set(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
       raycaster.setFromCamera(ndc, camera);
-      const hit = raycaster.intersectObject(model, true)[0];
+      // The pointer may be over the sidebar: a model that goes on past the canvas edge is not a place to drop a pin.
+      const overCanvas = Math.abs(ndc.x) <= 1 && Math.abs(ndc.y) <= 1;
+      const hit = overCanvas ? raycaster.intersectObject(model, true)[0] : undefined;
       const view = { position: camera.position.toArray(), target: controls.getTarget(new Vector3()).toArray() };
       const pick = hit ? surfacePickFromIntersection(hit, model, view) : null;
       const travel = Math.hypot(e.clientX - drag.downX, e.clientY - drag.downY);
@@ -685,6 +691,8 @@ function PinLayer({
       setDrag((d) => (d ? { ...d, moved: true, preview: { ...d.preview, ...preview } } : d));
     };
     const onUp = () => {
+      // Released within 5 px of the press, R3F still sends a click: it would open the popover.
+      if (drag.session.hasStarted) pressCancelled.current = true;
       const end = drag.session.release();
       interaction.end();
       setDrag(null);

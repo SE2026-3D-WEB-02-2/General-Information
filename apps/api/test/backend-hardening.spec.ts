@@ -316,6 +316,168 @@ describe('@spriter/api — /import hardening', () => {
   });
 });
 
+describe('@spriter/api — /import CLONE_AS_NEW', () => {
+  const MODEL_B = 'model-revision-b';
+  const EXPORT_PATH = `/api/v1/models/${MODEL_ID}/export`;
+  const CLONE_PATH = `/api/v1/models/${MODEL_B}/import`;
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  const PIN_1 = 'ann-1';
+  const PIN_2 = 'ann-2';
+
+  /** Model A holds a RESOLVED and an ARCHIVED pin, both immutable for a regular import. */
+  async function setupRevisions() {
+    const context = await setup();
+    const { app, call } = context;
+    app.annotationRepo.seedModel({
+      id: MODEL_B,
+      name: 'turbine_housing_v2.glb',
+      storage_key: `models/${MODEL_B}/turbine_housing_v2.glb`,
+      file_size: 16,
+      file_hash: 'b'.repeat(64),
+      status: 'READY',
+      uploaded_by: LEAD_ID,
+      created_at: T0,
+    });
+    app.annotationRepo.seedRecord(
+      pin({
+        id: PIN_1,
+        status: 'RESOLVED',
+        version: 7,
+        author_name: 'Hieu',
+        mesh_name: 'Blade_01',
+        comments: [storedComment('cmt-1', HIEU_ID, 1), storedComment('cmt-2', LEAD_ID, 2, 'ok')],
+      }),
+    );
+    app.annotationRepo.seedRecord(
+      pin({
+        id: PIN_2,
+        author_id: LEAD_ID,
+        status: 'ARCHIVED',
+        version: 4,
+        comments: [{ ...storedComment('cmt-3', LEAD_ID, 3), annotationId: PIN_2 }],
+      }),
+    );
+    const payload = (await call('GET', EXPORT_PATH)).body as ExportFileV1;
+    assert.equal(payload.annotations.length, 2);
+    const source = async () => structuredClone(await app.annotationRepo.findByIds([PIN_1, PIN_2]));
+    const target = async () =>
+      (await call('GET', `/api/v1/models/${MODEL_B}/annotations`)).body.items as any[];
+    const clone = (as: string, body: ExportFileV1 = payload) =>
+      call('POST', CLONE_PATH, { as, body: { mode: 'CLONE_AS_NEW', payload: body } });
+    return { ...context, payload, source, target, clone };
+  }
+
+  it('copies pins onto another model with fresh ids at version 1 and leaves the source untouched', async () => {
+    const { app, lead, call, payload, source, target, clone } = await setupRevisions();
+    const before = await source();
+
+    // The other modes cannot do this: the ids belong to model A.
+    const forced = await call('POST', CLONE_PATH, { body: { mode: 'FORCE_HASH_MISMATCH', payload } });
+    assert.ok(itemErrorsOf(forced).every((e: any) => e[2] === 'ANNOTATION_ID_OWNED_BY_OTHER_MODEL'));
+
+    const res = await clone(lead);
+    assert.equal(res.statusCode, 201);
+    assert.equal(res.body.importedCount, 2);
+
+    const sourceIds = new Set(payload.annotations.flatMap((a) => [a.id, ...a.comments.map((c) => c.id)]));
+    const cloneIds: string[] = [];
+    for (const [i, copy] of res.body.annotations.entries()) {
+      const original = payload.annotations[i]!;
+      cloneIds.push(copy.id, ...copy.comments.map((c: any) => c.id));
+      assert.deepEqual([copy.modelId, copy.version], [MODEL_B, 1]);
+      assert.equal(copy.createdAt, copy.updatedAt);
+      assert.notEqual(copy.createdAt, original.createdAt);
+      for (const key of ['status', 'position', 'normal', 'cameraState', 'meshName', 'authorId', 'authorName'] as const) {
+        assert.deepEqual(copy[key], original[key], key);
+      }
+      assert.deepEqual(
+        copy.comments.map((c: any) => [c.annotationId, c.authorId, c.content, c.createdAt]),
+        original.comments.map((c) => [copy.id, c.authorId, c.content, c.createdAt]),
+      );
+    }
+    assert.equal(new Set(cloneIds).size, 5);
+    assert.ok(cloneIds.every((id) => UUID.test(id) && !sourceIds.has(id)));
+
+    assert.deepEqual(await source(), before);
+    const byId = (list: any[]) => new Map(list.map((a) => [a.id, a]));
+    assert.deepEqual(byId(await target()), byId(res.body.annotations));
+
+    assert.deepEqual(
+      app.publishedEvents.map((e: any) => [e.type, e.modelId, e.annotation]),
+      res.body.annotations.map((a: any) => ['annotation:created', MODEL_B, a]),
+    );
+    assert.deepEqual(
+      app.annotationRepo
+        .getAuditLogs()
+        .map((l) => [l.annotationId, l.actorId, l.outcome, l.expectedVersion, l.actualVersion]),
+      res.body.annotations.map((a: any) => [a.id, LEAD_ID, 'CREATED', 0, 1]),
+    );
+
+    // Every run creates another independent set, and cloning onto the source model works too.
+    assert.equal((await clone(lead)).statusCode, 201);
+    assert.equal((await target()).length, 4);
+    const sameModel = await call('POST', IMPORT_PATH, { body: { mode: 'CLONE_AS_NEW', payload } });
+    assert.equal(sameModel.statusCode, 201);
+    assert.deepEqual(await source(), before);
+  });
+
+  it('makes a REVIEWER the author of every cloned pin and comment', async () => {
+    const { hieu, source, clone } = await setupRevisions();
+    const before = await source();
+    const res = await clone(hieu);
+    assert.equal(res.statusCode, 201);
+    const authors = res.body.annotations.flatMap((a: any) => [a, ...a.comments]);
+    assert.equal(authors.length, 5);
+    assert.deepEqual(new Set(authors.map((x: any) => x.authorId)), new Set([HIEU_ID]));
+    assert.equal(new Set(authors.map((x: any) => x.authorName)).size, 1);
+    assert.ok(authors[0].authorName);
+    assert.deepEqual(
+      res.body.annotations.map((a: any) => a.status).sort(),
+      ['ARCHIVED', 'RESOLVED'],
+    );
+    assert.deepEqual(await source(), before);
+  });
+
+  it('still validates the whole file and writes nothing when one item is invalid', async () => {
+    const { app, lead, payload, source, target, clone } = await setupRevisions();
+    const before = await source();
+    const good = item({ id: 'ann-good' });
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [{ status: 'RESOLVED', comments: [] }, 'MISSING_RESOLUTION_COMMENT'],
+      [{ status: 'ARCHIVED', comments: [storedComment('c', HIEU_ID, 0, 'short')] }, 'MISSING_RESOLUTION_COMMENT'],
+      [{ normal: [0, 2, 0] }, 'INVALID_UNIT_NORMAL_VECTOR'],
+      [{ createdAt: 'yesterday' }, 'INVALID_SCHEMA'],
+      [{ meshName: 'm'.repeat(256) }, 'INVALID_SCHEMA'],
+      [{ id: 'ann-good' }, 'DUPLICATE_ANNOTATION_ID'],
+    ];
+    for (const [overrides, reasonCode] of cases) {
+      const bad = item({ id: 'ann-bad', ...overrides });
+      const res = await clone(lead, { ...payload, annotations: [good, bad] as any });
+      assert.deepEqual(itemErrorsOf(res), [[1, bad.id, reasonCode]]);
+    }
+    assert.deepEqual(await target(), []);
+    assert.deepEqual(await source(), before);
+    assert.equal(app.publishedEvents.length, 0);
+    assert.equal(app.annotationRepo.getAuditLogs().length, 0);
+  });
+
+  it('accepts repeated comment ids and an empty annotation list', async () => {
+    const { lead, payload, clone } = await setupRevisions();
+    const comments = [storedComment('cmt-1', HIEU_ID)];
+    const repeated = await clone(lead, {
+      ...payload,
+      annotations: [item({ id: 'a', comments }), item({ id: 'b', comments })] as any,
+    });
+    assert.equal(repeated.statusCode, 201);
+    const ids = repeated.body.annotations.map((a: any) => a.comments[0].id);
+    assert.notEqual(ids[0], ids[1]);
+
+    const empty = await clone(lead, { ...payload, annotations: [] });
+    assert.equal(empty.statusCode, 201);
+    assert.deepEqual(empty.body, { importedCount: 0, annotations: [] });
+  });
+});
+
 describe('@spriter/api — GET /api/v1/models', () => {
   it('requires auth and lists READY models newest first with fresh download URLs', async () => {
     const { app, hieu, call } = await setup();
@@ -337,6 +499,150 @@ describe('@spriter/api — GET /api/v1/models', () => {
     for (const model of res.body.items) {
       assert.equal(model.status, 'READY');
       assert.match(model.downloadUrl, /X-Amz-Signature=[0-9a-f]{64}$/);
+    }
+  });
+});
+
+describe('@spriter/api — /models/:modelId/revisions', () => {
+  const MODEL_B = 'model-rev-b';
+  const REVISIONS_PATH = `/api/v1/models/${MODEL_B}/revisions`;
+
+  /** Model B is derived from MODEL_ID and holds copies b-1, b-2 (open) and b-archived. */
+  async function setupRevisions() {
+    let now = Date.parse(T0);
+    const context = await setup(
+      new SpriterApiApplication({ clock: { now: () => new Date((now += 1000)) } }),
+    );
+    const { app, hieu, call } = context;
+    await app.modelRepo.save({
+      id: MODEL_B,
+      name: 'turbine_housing_v2.glb',
+      storage_key: `models/${MODEL_B}/turbine_housing_v2.glb`,
+      file_size: 16,
+      file_hash: 'b'.repeat(64),
+      status: 'READY',
+      uploaded_by: LEAD_ID,
+      created_at: T0,
+    });
+    for (const id of ['a-1', 'a-2']) app.annotationRepo.seedRecord(pin({ id }));
+    for (const id of ['b-1', 'b-2']) app.annotationRepo.seedRecord(pin({ id, model_id: MODEL_B }));
+    app.annotationRepo.seedRecord(pin({ id: 'b-archived', model_id: MODEL_B, status: 'ARCHIVED' }));
+    const create = (body: unknown, path = REVISIONS_PATH) => call('POST', path, { as: hieu, body });
+    const list = async (path = REVISIONS_PATH) => {
+      const res = await call('GET', path);
+      assert.equal(res.statusCode, 200);
+      return res.body.items as any[];
+    };
+    return { ...context, create, list };
+  }
+
+  it('creates GLOBAL revisions, numbering derived models from Rev #2, and lists newest first', async () => {
+    const { create, list } = await setupRevisions();
+    assert.deepEqual(await list(), []);
+
+    const first = await create({
+      scope: 'GLOBAL',
+      sourceModelId: MODEL_ID,
+      summary: '  Thicker housing walls  ',
+      addressedAnnotationIds: ['ignored'],
+      sourceAnnotationIds: ['ignored'],
+    });
+    assert.equal(first.statusCode, 201);
+    const { id, createdAt, authorName, ...rest } = first.body;
+    assert.ok(id && authorName && !Number.isNaN(Date.parse(createdAt)));
+    assert.deepEqual(rest, {
+      modelId: MODEL_B,
+      sourceModelId: MODEL_ID,
+      revisionNumber: 2,
+      scope: 'GLOBAL',
+      summary: 'Thicker housing walls',
+      authorId: HIEU_ID,
+      addressedAnnotationIds: [],
+    });
+
+    const second = await create({ scope: 'GLOBAL', sourceModelId: MODEL_ID, summary: 'Next' });
+    const third = await create({ scope: 'GLOBAL', summary: 'x'.repeat(500) });
+    assert.deepEqual([second.body.revisionNumber, third.body.revisionNumber], [3, 4]);
+    assert.deepEqual(await list(), [third.body, second.body, first.body]);
+
+    // Without a source model numbering starts at 1, and other models are not affected.
+    const sourcePath = `/api/v1/models/${MODEL_ID}/revisions`;
+    assert.deepEqual(await list(sourcePath), []);
+    assert.equal((await create({ scope: 'GLOBAL', summary: 'v1' }, sourcePath)).body.revisionNumber, 1);
+  });
+
+  it('continues numbering from the revisions of the source model', async () => {
+    const { create } = await setupRevisions();
+    const sourcePath = `/api/v1/models/${MODEL_ID}/revisions`;
+    for (let i = 0; i < 4; i++) await create({ scope: 'GLOBAL', summary: `v${i}` }, sourcePath);
+    const derived = await create({ scope: 'GLOBAL', sourceModelId: MODEL_ID, summary: 'derived' });
+    assert.equal(derived.body.revisionNumber, 5);
+  });
+
+  it('links single-pin and multi-pin ANNOTATIONS revisions, deduplicating ids with their sources', async () => {
+    const { create, list } = await setupRevisions();
+    const single = await create({ scope: 'ANNOTATIONS', summary: 'Fix one', addressedAnnotationIds: ['b-1'] });
+    assert.equal(single.statusCode, 201);
+    assert.deepEqual(single.body.addressedAnnotationIds, ['b-1']);
+    assert.equal('sourceAnnotationIds' in single.body, false);
+
+    const multi = await create({
+      scope: 'ANNOTATIONS',
+      sourceModelId: MODEL_ID,
+      summary: 'Fix both',
+      addressedAnnotationIds: ['b-2', 'b-1', 'b-2'],
+      sourceAnnotationIds: ['a-2', 'a-1', 'a-1'],
+    });
+    assert.equal(multi.statusCode, 201);
+    assert.deepEqual(multi.body.addressedAnnotationIds, ['b-2', 'b-1']);
+    assert.deepEqual(multi.body.sourceAnnotationIds, ['a-2', 'a-1']);
+    assert.deepEqual(await list(), [multi.body, single.body]);
+  });
+
+  it('rejects invalid requests without storing anything', async () => {
+    const { create, list } = await setupRevisions();
+    const pins = (addressedAnnotationIds: unknown, extra: object = {}) => ({
+      scope: 'ANNOTATIONS',
+      summary: 'ok',
+      addressedAnnotationIds,
+      ...extra,
+    });
+    const cases: Array<[unknown, number, string]> = [
+      [undefined, 400, 'VALIDATION_FAILED'],
+      [{ scope: 'GLOBAL' }, 400, 'VALIDATION_FAILED'],
+      [{ scope: 'GLOBAL', summary: ' \n ' }, 400, 'VALIDATION_FAILED'],
+      [{ scope: 'GLOBAL', summary: 'x'.repeat(501) }, 400, 'VALIDATION_FAILED'],
+      [{ scope: 'GLOBAL', summary: 'a\0b' }, 400, 'VALIDATION_FAILED'],
+      [{ scope: 'GLOBAL', summary: 42 }, 400, 'VALIDATION_FAILED'],
+      [{ scope: 'global', summary: 'ok' }, 400, 'VALIDATION_FAILED'],
+      [{ scope: 'GLOBAL', summary: 'ok', sourceModelId: 7 }, 400, 'VALIDATION_FAILED'],
+      [{ scope: 'GLOBAL', summary: 'ok', sourceModelId: 'nope' }, 404, 'MODEL_NOT_FOUND'],
+      [pins(undefined), 400, 'VALIDATION_FAILED'],
+      [pins([]), 400, 'VALIDATION_FAILED'],
+      [pins('b-1'), 400, 'VALIDATION_FAILED'],
+      [pins(['b-1', 3]), 400, 'VALIDATION_FAILED'],
+      [pins(['b-1'], { sourceAnnotationIds: ['a-1', 'a-2'] }), 400, 'VALIDATION_FAILED'],
+      [pins(['b-1', 'missing']), 422, 'VALIDATION_FAILED'],
+      [pins(['b-1', 'a-1']), 422, 'VALIDATION_FAILED'],
+      [pins(['b-1'], { sourceAnnotationIds: ['missing'] }), 422, 'VALIDATION_FAILED'],
+      [pins(['b-1'], { sourceModelId: MODEL_ID, sourceAnnotationIds: ['b-2'] }), 422, 'VALIDATION_FAILED'],
+      [pins(['b-1', 'b-archived']), 422, 'ANNOTATION_ARCHIVED_IMMUTABLE'],
+    ];
+    for (const [body, statusCode, errorCode] of cases) {
+      const res = await create(body);
+      assert.deepEqual([res.statusCode, res.body.errorCode], [statusCode, errorCode], JSON.stringify(body));
+    }
+    assert.deepEqual(await list(), []);
+  });
+
+  it('returns 404 for an unknown model and 401 without a token', async () => {
+    const { app, call } = await setupRevisions();
+    const body = { scope: 'GLOBAL', summary: 'ok' };
+    for (const method of ['GET', 'POST'] as const) {
+      const missing = await call(method, '/api/v1/models/nope/revisions', { body });
+      assert.deepEqual([missing.statusCode, missing.body.errorCode], [404, 'MODEL_NOT_FOUND'], method);
+      const anonymous = await app.handleRequest({ method, path: REVISIONS_PATH, body });
+      assert.equal(anonymous.statusCode, 401, method);
     }
   });
 });

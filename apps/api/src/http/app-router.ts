@@ -17,6 +17,7 @@ import { InMemoryUserRepository } from '../modules/auth/adapters/in-memory-user.
 import { AuthService } from '../modules/auth/domain/auth.service.ts';
 import { type UserRepositoryPort } from '../modules/auth/domain/ports.ts';
 import { AuthController } from '../modules/auth/http/auth.controller.ts';
+import { InMemoryModelRevisionRepository } from '../modules/models/adapters/in-memory-revision.repository.ts';
 import {
   InMemoryModelRepository,
   S3CompatiblePresignerAdapter,
@@ -24,6 +25,7 @@ import {
 import { ModelService } from '../modules/models/domain/model.service.ts';
 import {
   type ModelRepositoryPort,
+  type ModelRevisionRepositoryPort,
   type ObjectStoragePresignerPort,
 } from '../modules/models/domain/ports.ts';
 import { ModelController } from '../modules/models/http/model.controller.ts';
@@ -60,6 +62,7 @@ export interface SpriterApiApplicationOptions<
   annotationRepo?: TAnnotationRepo;
   userRepo?: UserRepositoryPort;
   modelRepo?: ModelRepositoryPort;
+  modelRevisionRepo?: ModelRevisionRepositoryPort;
   storage?: ObjectStoragePresignerPort;
   storagePresigner?: ObjectStoragePresignerPort;
   internalAdminToken?: string;
@@ -78,6 +81,7 @@ export class SpriterApiApplication<
   public readonly annotationRepo: TAnnotationRepo;
   public readonly userRepo: UserRepositoryPort;
   public readonly modelRepo: ModelRepositoryPort;
+  public readonly modelRevisionRepo: ModelRevisionRepositoryPort;
   public readonly realtimeGateway: SocketRealtimeGateway;
   public readonly purgeWorker: OperationalLogPurgeWorker;
   public readonly authService: AuthService;
@@ -124,6 +128,8 @@ export class SpriterApiApplication<
         }
       });
 
+    this.modelRevisionRepo = options?.modelRevisionRepo ?? new InMemoryModelRevisionRepository();
+
     const realtime: RealtimePublisherPort = options?.realtime ?? {
       publishToModelRoom: (modelId, event) => {
         if (maxHistory > 0) {
@@ -141,6 +147,7 @@ export class SpriterApiApplication<
       this.modelRepo,
       options?.storagePresigner ?? options?.storage ?? new S3CompatiblePresignerAdapter(),
       nowFn,
+      { revisionRepo: this.modelRevisionRepo, annotationLookup: this.annotationRepo },
     );
     this.annotationService = new AnnotationService(
       this.annotationRepo,
@@ -281,6 +288,20 @@ export class SpriterApiApplication<
         actorRole: actor.role,
         body: (req.body ?? {}) as any,
       });
+    }
+
+    if (/^\/api\/v1\/models\/[^/]+\/revisions$/.test(cleanPath)) {
+      if (req.method === 'GET') {
+        return this.modelController.listRevisions({ params: { modelId: routeId } });
+      }
+      if (req.method === 'POST') {
+        return this.modelController.createRevision({
+          params: { modelId: routeId },
+          actorId: actor.id,
+          actorName: actor.name,
+          body: (req.body ?? {}) as any,
+        });
+      }
     }
 
     // 5. Export / Import Routes ([A6]) — supports both canonical contract paths (/models/:id/export|import)

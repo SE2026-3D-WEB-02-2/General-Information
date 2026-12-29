@@ -46,7 +46,18 @@ import {
   getDefaultPostgresSeedModel,
   PostgresModelRepository,
 } from '../src/modules/models/adapters/postgres-model.repository.ts';
+import { PostgresModelRevisionRepository } from '../src/modules/models/adapters/postgres-revision.repository.ts';
+import {
+  type InternalDbModelRevisionRecord,
+  RevisionAnnotationMissingError,
+} from '../src/modules/models/domain/ports.ts';
 import { startSpriterServerWithStorage } from '../src/server.ts';
+
+const ALL_MIGRATIONS = [
+  '0000_init.sql',
+  '0001_audit_deleted_outcome.sql',
+  '0002_model_revisions.sql',
+];
 
 function verifyScryptFormat(password: string, storedHash: string): boolean {
   const parts = storedHash.split('$');
@@ -223,17 +234,18 @@ describe('@spriter/api — PostgreSQL Persistence Unit Suite (Part A: Driver & S
       'release',
     ]);
 
-    // 1e. runMigrations() applies 0000_init.sql and 0001_audit_deleted_outcome.sql in sorted order
+    // 1e. runMigrations() applies every migration in sorted order
     const migrationMock = createFakePool(async () => ({ rows: [], rowCount: 0 }));
     const migrationExec = new PgSqlExecutor(migrationMock.pool);
     const applied = await migrationExec.runMigrations();
-    assert.deepEqual(applied, ['0000_init.sql', '0001_audit_deleted_outcome.sql']);
+    assert.deepEqual(applied, ALL_MIGRATIONS);
     const ddlQueries = migrationMock.queries.filter(
       (q) => q.onClient && q.sql !== 'BEGIN' && q.sql !== 'COMMIT',
     );
-    assert.equal(ddlQueries.length, 2);
+    assert.equal(ddlQueries.length, 3);
     assert.ok(ddlQueries[0]?.sql.includes('CREATE TABLE IF NOT EXISTS annotations'));
     assert.ok(ddlQueries[1]?.sql.includes("'DELETED'"));
+    assert.ok(ddlQueries[2]?.sql.includes('CREATE TABLE IF NOT EXISTS model_revision_annotations'));
     assert.equal(ddlQueries[0]?.params, undefined);
 
     // 1f. Idempotent close() calls pool.end() only once
@@ -699,7 +711,7 @@ describe('@spriter/api — PostgreSQL Persistence Unit Suite (Part A: Driver & S
       seedDefaults: true,
     });
 
-    assert.deepEqual(bundle.appliedMigrations, ['0000_init.sql', '0001_audit_deleted_outcome.sql']);
+    assert.deepEqual(bundle.appliedMigrations, ALL_MIGRATIONS);
     const sqlStatements = mock.queries.map((q) => q.sql);
     const firstUserSeedIdx = sqlStatements.findIndex((s) => s.startsWith('INSERT INTO users'));
     const modelSeedIdx = sqlStatements.findIndex((s) => s.startsWith('INSERT INTO models'));
@@ -965,10 +977,7 @@ describe('@spriter/api — PostgreSQL Persistence Unit Suite (Part A: Driver & S
     try {
       assert.equal(started.storageMode, 'postgres');
       assert.ok(started.storage);
-      assert.deepEqual(started.storage.appliedMigrations, [
-        '0000_init.sql',
-        '0001_audit_deleted_outcome.sql',
-      ]);
+      assert.deepEqual(started.storage.appliedMigrations, ALL_MIGRATIONS);
 
       await new Promise<void>((resolve) => {
         if (started.server.listening) resolve();
@@ -1408,6 +1417,106 @@ describe('@spriter/api — PostgreSQL Persistence Unit Suite (Part A: Driver & S
     assert.equal(executed('ROLLBACK').length, 1);
     assert.equal(executed('COMMIT').length, 0);
   });
+
+  it('11. PostgresModelRevisionRepository maps joined rows, guards UUIDs, and saves a revision with its links in one transaction', async () => {
+    const [modelId, sourceModelId, annA, annB, srcA, srcB] = Array.from({ length: 6 }, () => randomUUID());
+    let links: unknown[] = [];
+    let linkInsertError: Error | undefined;
+    const mock = createFakePool(async (sql) => {
+      if (sql.includes('MAX(revision_number)')) return { rows: [{ max_revision: '4' }], rowCount: 1 };
+      if (sql.includes('INSERT INTO model_revision_annotations') && linkInsertError) throw linkInsertError;
+      if (sql.includes('FROM model_revisions r')) {
+        return {
+          rows: [
+            {
+              id: annA,
+              model_id: modelId,
+              source_model_id: null,
+              revision_number: 2,
+              scope: 'ANNOTATIONS',
+              summary: 'Fix',
+              author_id: POSTGRES_SEED_LEAD_ID,
+              author_name: 'Lead',
+              created_at: new Date('2026-12-20T00:00:00.000Z'),
+              links,
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      return { rows: [], rowCount: 1 };
+    });
+    const repo = new PostgresModelRevisionRepository(new PgSqlExecutor(mock.pool));
+
+    // Non-UUID ids never reach PostgreSQL.
+    assert.deepEqual(await repo.listByModel('model-gltf-01'), []);
+    assert.equal(await repo.getMaxRevisionNumber(['model-gltf-01']), 0);
+    assert.equal(mock.queries.length, 0);
+
+    assert.equal(await repo.getMaxRevisionNumber([modelId!, 'bad', sourceModelId!]), 4);
+    assert.deepEqual(mock.queries[0]?.params, [[modelId, sourceModelId]]);
+
+    links = [
+      { annotationId: annA, sourceAnnotationId: srcA },
+      { annotationId: annB, sourceAnnotationId: srcB },
+    ];
+    const [mapped] = await repo.listByModel(modelId!);
+    assert.deepEqual(mapped, {
+      id: annA,
+      model_id: modelId,
+      revision_number: 2,
+      scope: 'ANNOTATIONS',
+      summary: 'Fix',
+      author_id: POSTGRES_SEED_LEAD_ID,
+      author_name: 'Lead',
+      addressed_annotation_ids: [annA, annB],
+      source_annotation_ids: [srcA, srcB],
+      created_at: '2026-12-20T00:00:00.000Z',
+    });
+    assert.match(mock.queries.at(-1)!.sql, /LEFT JOIN users u ON u\.id = r\.author_id/);
+
+    // One deleted source annotation makes the index pairing incomplete, so it is left out.
+    links = [
+      { annotationId: annA, sourceAnnotationId: null },
+      { annotationId: annB, sourceAnnotationId: srcB },
+    ];
+    const [partial] = await repo.listByModel(modelId!);
+    assert.deepEqual(partial?.addressed_annotation_ids, [annA, annB]);
+    assert.equal('source_annotation_ids' in partial!, false);
+
+    const record: InternalDbModelRevisionRecord = {
+      id: randomUUID(),
+      model_id: modelId!,
+      source_model_id: sourceModelId!,
+      revision_number: 5,
+      scope: 'ANNOTATIONS',
+      summary: 'Fix',
+      author_id: POSTGRES_SEED_LEAD_ID,
+      addressed_annotation_ids: [annA!, annB!],
+      created_at: '2026-12-20T00:00:00.000Z',
+    };
+    mock.queries.length = 0;
+    await repo.save(record);
+    assert.deepEqual(
+      mock.queries.map((q) => [q.onClient, q.sql.split(' ').slice(0, 3).join(' ')]),
+      [
+        [true, 'BEGIN'],
+        [true, 'INSERT INTO model_revisions'],
+        [true, 'INSERT INTO model_revision_annotations'],
+        [true, 'COMMIT'],
+      ],
+    );
+    assert.deepEqual(mock.queries[2]?.params, [record.id, [annA, annB], [null, null]]);
+
+    mock.queries.length = 0;
+    await assert.rejects(() => repo.save({ ...record, addressed_annotation_ids: ['ann-1'] }), /invalid UUID/);
+    await assert.rejects(() => repo.save({ ...record, source_annotation_ids: [srcA!] }), /match/);
+    assert.equal(mock.queries.length, 0);
+
+    linkInsertError = makePgError('23503', 'fk', 'model_revision_annotations_annotation_id_fkey');
+    await assert.rejects(() => repo.save(record), RevisionAnnotationMissingError);
+    assert.equal(mock.queries.at(-1)?.sql, 'ROLLBACK');
+  });
 });
 
 // ============================================================================
@@ -1453,7 +1562,7 @@ describe(
     it('1. Applies migrations & seeds idempotently and enforces PostgresUserRepository CRUD + 23505 + invalid-UUID guard', async () => {
       // Re-running migrations and default seeds must be 100% idempotent
       const reApplied = await storage.executor.runMigrations();
-      assert.deepEqual(reApplied, ['0000_init.sql', '0001_audit_deleted_outcome.sql']);
+      assert.deepEqual(reApplied, ALL_MIGRATIONS);
       await storage.userRepo.seedDefaultUsers();
       await storage.modelRepo.seedDefaultModel();
 
@@ -2279,6 +2388,365 @@ describe(
         [0, racedPinId, 'COMMENT_ID_OWNED_BY_OTHER_ANNOTATION'],
       ]);
       assert.equal(await storage.annotationRepo.findById(racedPinId), undefined);
+    });
+
+    it('6. Live CLONE_AS_NEW import carries pins onto another model with fresh UUIDs and never touches the source rows', async (t) => {
+      const app = new SpriterApiApplication({
+        annotationRepo: storage.annotationRepo,
+        userRepo: storage.userRepo,
+        modelRepo: storage.modelRepo,
+      });
+      const login = async (email: string, password: string) => {
+        const res = await app.handleRequest({
+          method: 'POST',
+          path: '/api/v1/auth/login',
+          body: { email, password },
+        });
+        assert.equal(res.statusCode, 200);
+        return `Bearer ${(res.body as { accessToken: string }).accessToken}`;
+      };
+      const [seedLead, , seedHieu] = getDefaultPostgresSeedUsers();
+      const leadBearer = await login(seedLead!.email, 'SpriterLead#2026');
+      const hieuBearer = await login(seedHieu!.email, 'SpriterUI#2026');
+
+      const [modelA, modelB] = [randomUUID(), randomUUID()];
+      testModelIds.push(modelA, modelB);
+      for (const [id, hashChar] of [[modelA, 'e'], [modelB, 'f']] as const) {
+        await storage.modelRepo.save({
+          id,
+          name: `revision_${hashChar}.glb`,
+          storage_key: `models/${id}/mesh.glb`,
+          file_size: 2048,
+          file_hash: hashChar.repeat(64),
+          status: 'READY',
+          uploaded_by: POSTGRES_SEED_LEAD_ID,
+          created_at: '2026-12-20T02:00:00.000Z',
+        });
+      }
+      // Imports generate annotation ids and audit events; remove the audits before the models go away.
+      const auditedIds: string[] = [];
+      t.after(() =>
+        storage.executor.query(
+          `DELETE FROM operational_audit_logs WHERE annotation_id = ANY($1::uuid[])`,
+          [auditedIds],
+        ),
+      );
+
+      const createdAt = '2026-12-20T04:00:00.000Z';
+      const sourceSeeds = [
+        { status: 'RESOLVED', authorId: POSTGRES_SEED_HIEU_ID },
+        { status: 'ARCHIVED', authorId: POSTGRES_SEED_LEAD_ID },
+      ] as const;
+      for (const { status, authorId } of sourceSeeds) {
+        const id = randomUUID();
+        auditedIds.push(id);
+        await storage.annotationRepo.insert(
+          {
+            id,
+            model_id: modelA,
+            author_id: authorId,
+            status,
+            version: 5,
+            position: [0, 1, 0],
+            normal: [0, 1, 0],
+            camera_state: { position: [2, 2, 2], target: [0, 1, 0] },
+            mesh_name: 'Blade_01',
+            comments: [
+              { id: randomUUID(), authorId: POSTGRES_SEED_LEAD_ID, content: 'Long enough to resolve.', createdAt },
+              { id: randomUUID(), authorId: POSTGRES_SEED_HIEU_ID, content: 'ok', createdAt: '2026-12-20T04:01:00.000Z' },
+            ],
+            created_at: createdAt,
+            updated_at: createdAt,
+          },
+          {
+            eventId: `pg-live-${randomUUID()}`,
+            annotationId: id,
+            actorId: authorId,
+            outcome: 'CREATED',
+            expectedVersion: 0,
+            actualVersion: 5,
+            createdAt,
+            expiresAt: '2026-12-27T04:00:00.000Z',
+          },
+        );
+      }
+
+      const rowsOf = async (modelId: string) => ({
+        annotations: (
+          await storage.executor.query(`SELECT * FROM annotations WHERE model_id = $1 ORDER BY id`, [modelId])
+        ).rows,
+        comments: (
+          await storage.executor.query(
+            `SELECT c.* FROM comments c JOIN annotations a ON a.id = c.annotation_id
+             WHERE a.model_id = $1 ORDER BY c.id`,
+            [modelId],
+          )
+        ).rows,
+      });
+      const importInto = async (bearer: string, mode: string, payload: ExportFileV1) => {
+        const res = await app.handleRequest({
+          method: 'POST',
+          path: `/api/v1/models/${modelB}/import`,
+          headers: { authorization: bearer },
+          body: { mode, payload },
+        });
+        const body = res.body as any;
+        if (res.statusCode === 201) auditedIds.push(...body.annotations.map((a: any) => a.id));
+        return { statusCode: res.statusCode, body };
+      };
+
+      const exported = await app.handleRequest({
+        method: 'GET',
+        path: `/api/v1/models/${modelA}/export`,
+        headers: { authorization: leadBearer },
+      });
+      const payload = exported.body as ExportFileV1;
+      assert.equal(payload.annotations.length, 2);
+      const sourceBefore = await rowsOf(modelA);
+      assert.equal(sourceBefore.comments.length, 4);
+
+      const forced = await importInto(leadBearer, 'FORCE_HASH_MISMATCH', payload);
+      assert.equal(forced.statusCode, 422);
+      assert.equal(forced.body.itemErrors[0].reasonCode, 'ANNOTATION_ID_OWNED_BY_OTHER_MODEL');
+
+      // An unknown author on the second pin rolls everything back and is reported under the file's id.
+      const unknownAuthor = structuredClone(payload);
+      unknownAuthor.annotations[1]!.authorId = randomUUID();
+      const rejected = await importInto(leadBearer, 'CLONE_AS_NEW', unknownAuthor);
+      assert.equal(rejected.statusCode, 422);
+      assert.deepEqual(
+        rejected.body.itemErrors.map((e: any) => [e.index, e.annotationId, e.reasonCode]),
+        [[1, payload.annotations[1]!.id, 'UNKNOWN_AUTHOR_ID']],
+      );
+      assert.deepEqual(await rowsOf(modelB), { annotations: [], comments: [] });
+      assert.equal(app.publishedEvents.length, 0);
+
+      // PROJECT_LEAD keeps the original authors.
+      const leadClone = await importInto(leadBearer, 'CLONE_AS_NEW', payload);
+      assert.equal(leadClone.statusCode, 201);
+      assert.equal(leadClone.body.importedCount, 2);
+      const sourceIds = new Set(payload.annotations.flatMap((a) => [a.id, ...a.comments.map((c) => c.id)]));
+      for (const [i, copy] of leadClone.body.annotations.entries()) {
+        const original = payload.annotations[i]!;
+        assert.deepEqual([copy.modelId, copy.version], [modelB, 1]);
+        for (const id of [copy.id, ...copy.comments.map((c: any) => c.id)]) {
+          assert.ok(isValidUuid(id) && !sourceIds.has(id));
+        }
+        for (const key of ['status', 'position', 'normal', 'cameraState', 'meshName', 'authorId', 'authorName'] as const) {
+          assert.deepEqual(copy[key], original[key], key);
+        }
+        assert.deepEqual(
+          copy.comments.map((c: any) => [c.annotationId, c.authorId, c.content, c.createdAt]),
+          original.comments.map((c) => [copy.id, c.authorId, c.content, c.createdAt]),
+        );
+      }
+      assert.deepEqual(
+        app.publishedEvents.map((e: any) => [e.type, e.modelId, e.annotation]),
+        leadClone.body.annotations.map((a: any) => ['annotation:created', modelB, a]),
+      );
+
+      // REVIEWER becomes the author of every copy, including copies of other users' pins.
+      const reviewerClone = await importInto(hieuBearer, 'CLONE_AS_NEW', payload);
+      assert.equal(reviewerClone.statusCode, 201);
+      assert.deepEqual(
+        new Set(reviewerClone.body.annotations.flatMap((a: any) => [a, ...a.comments]).map((x: any) => x.authorId)),
+        new Set([POSTGRES_SEED_HIEU_ID]),
+      );
+
+      const targetRows = await rowsOf(modelB);
+      assert.deepEqual([targetRows.annotations.length, targetRows.comments.length], [4, 8]);
+      assert.ok(targetRows.annotations.every((a: any) => a.version === 1));
+      const audits = await storage.executor.query(
+        `SELECT outcome, expected_version, actual_version FROM operational_audit_logs
+         WHERE annotation_id = ANY($1::uuid[])`,
+        [targetRows.annotations.map((a: any) => a.id)],
+      );
+      assert.equal(audits.rows.length, 4);
+      for (const row of audits.rows) {
+        assert.deepEqual({ ...row }, { outcome: 'CREATED', expected_version: 0, actual_version: 1 });
+      }
+      assert.deepEqual(await rowsOf(modelA), sourceBefore, 'source model rows stay untouched');
+    });
+
+    it('7. Live model revisions: 0002 schema, many-to-many links, ON DELETE behavior, and POST/GET /models/:id/revisions over HTTP', async () => {
+      const tables = await storage.executor.query<{ table_name: string }>(
+        `SELECT table_name FROM information_schema.tables
+         WHERE table_schema = 'public' AND table_name LIKE 'model_revision%' ORDER BY table_name`,
+      );
+      assert.deepEqual(
+        tables.rows.map((r) => r.table_name),
+        ['model_revision_annotations', 'model_revisions'],
+      );
+
+      const createdAt = '2026-12-20T05:00:00.000Z';
+      const [modelA, modelB] = [randomUUID(), randomUUID()];
+      testModelIds.push(modelA, modelB);
+      for (const id of [modelA, modelB]) {
+        await storage.modelRepo.save({
+          id,
+          name: 'revisions.glb',
+          storage_key: `models/${id}/revisions.glb`,
+          file_size: 2048,
+          file_hash: 'd'.repeat(64),
+          status: 'READY',
+          uploaded_by: POSTGRES_SEED_LEAD_ID,
+          created_at: createdAt,
+        });
+      }
+      const auditOf = (annotationId: string, outcome: 'CREATED' | 'DELETED') => {
+        const eventId = `pg-live-${randomUUID()}`;
+        testEventIds.push(eventId);
+        return {
+          eventId,
+          annotationId,
+          actorId: POSTGRES_SEED_LEAD_ID,
+          outcome,
+          expectedVersion: outcome === 'CREATED' ? 0 : 1,
+          actualVersion: 1,
+          createdAt,
+          expiresAt: '2026-12-27T05:00:00.000Z',
+        };
+      };
+      const insertPin = async (modelId: string, status: InternalDbAnnotationRecord['status'] = 'OPEN') => {
+        const id = randomUUID();
+        await storage.annotationRepo.insert(
+          {
+            id,
+            model_id: modelId,
+            author_id: POSTGRES_SEED_LEAD_ID,
+            status,
+            version: 1,
+            position: [0, 1, 0],
+            normal: [0, 1, 0],
+            camera_state: { position: [2, 2, 2], target: [0, 1, 0] },
+            comments: [],
+            created_at: createdAt,
+            updated_at: createdAt,
+          },
+          auditOf(id, 'CREATED'),
+        );
+        return id;
+      };
+      const [srcPin1, srcPin2] = [await insertPin(modelA), await insertPin(modelA)];
+      const [pin1, pin2] = [await insertPin(modelB), await insertPin(modelB)];
+      const archivedPin = await insertPin(modelB, 'ARCHIVED');
+
+      // A separate pool: closing this server must not close the suite's storage.
+      const started = await startSpriterServerWithStorage(0, {
+        databaseUrl: process.env.DATABASE_URL!,
+        seedDefaults: false,
+      });
+      try {
+        if (!started.server.listening) {
+          await new Promise((resolve) => started.server.once('listening', resolve));
+        }
+        const baseUrl = `http://127.0.0.1:${(started.server.address() as AddressInfo).port}/api/v1`;
+        const request = async (method: string, urlPath: string, body?: unknown, token?: string) => {
+          const res = await fetch(`${baseUrl}${urlPath}`, {
+            method,
+            headers: {
+              'Content-Type': 'application/json',
+              ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            },
+            ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+          });
+          return { status: res.status, body: (await res.json()) as any };
+        };
+        const lead = getDefaultPostgresSeedUsers()[0]!;
+        const login = await request('POST', '/auth/login', { email: lead.email, password: 'SpriterLead#2026' });
+        const token = login.body.accessToken as string;
+        const revisionsPath = `/models/${modelB}/revisions`;
+        const create = (body: unknown) => request('POST', revisionsPath, body, token);
+        const list = async () => {
+          const res = await request('GET', revisionsPath, undefined, token);
+          assert.equal(res.status, 200);
+          return res.body.items as any[];
+        };
+
+        assert.equal((await request('GET', revisionsPath)).status, 401);
+        assert.equal((await request('GET', '/models/not-a-uuid/revisions', undefined, token)).status, 404);
+
+        const globalRev = await create({ scope: 'GLOBAL', sourceModelId: modelA, summary: 'Global change' });
+        assert.equal(globalRev.status, 201);
+        assert.equal(globalRev.body.revisionNumber, 2);
+        assert.equal(globalRev.body.authorName, lead.name);
+        assert.deepEqual(globalRev.body.addressedAnnotationIds, []);
+
+        // Upper-case spellings of the same UUID are deduplicated instead of violating the primary key.
+        const multi = await create({
+          scope: 'ANNOTATIONS',
+          sourceModelId: modelA,
+          summary: 'Fix two pins',
+          addressedAnnotationIds: [pin1, pin2, pin1.toUpperCase()],
+          sourceAnnotationIds: [srcPin1, srcPin2, srcPin1],
+        });
+        assert.equal(multi.status, 201);
+        assert.equal(multi.body.revisionNumber, 3);
+        assert.deepEqual(multi.body.addressedAnnotationIds, [pin1, pin2]);
+        assert.deepEqual(multi.body.sourceAnnotationIds, [srcPin1, srcPin2]);
+
+        const single = await create({ scope: 'ANNOTATIONS', summary: 'Fix one pin', addressedAnnotationIds: [pin1] });
+        assert.equal(single.body.revisionNumber, 4);
+
+        for (const [addressedAnnotationIds, errorCode] of [
+          [[srcPin1], 'VALIDATION_FAILED'],
+          [[randomUUID()], 'VALIDATION_FAILED'],
+          [['not-a-uuid'], 'VALIDATION_FAILED'],
+          [[pin1, archivedPin], 'ANNOTATION_ARCHIVED_IMMUTABLE'],
+        ] as const) {
+          const res = await create({ scope: 'ANNOTATIONS', summary: 'Rejected', addressedAnnotationIds });
+          assert.deepEqual([res.status, res.body.errorCode], [422, errorCode]);
+        }
+
+        // PostgreSQL has no link order column: compare the multi-pin revision as address -> source pairs.
+        const listed = await list();
+        assert.deepEqual(listed.map((r) => r.id), [single.body.id, multi.body.id, globalRev.body.id]);
+        assert.deepEqual([listed[0], listed[2]], [single.body, globalRev.body]);
+        const pairs = (r: any) =>
+          Object.fromEntries(r.addressedAnnotationIds.map((id: string, i: number) => [id, r.sourceAnnotationIds[i]]));
+        assert.deepEqual(pairs(listed[1]), { [pin1]: srcPin1, [pin2]: srcPin2 });
+
+        // Many-to-many: pin1 is addressed by two revisions.
+        const pin1Links = await storage.executor.query(
+          `SELECT revision_id FROM model_revision_annotations WHERE annotation_id = $1::uuid`,
+          [pin1],
+        );
+        assert.equal(pin1Links.rows.length, 2);
+
+        // Deleting a pin cascades to its links only; the revisions themselves stay.
+        assert.equal(await storage.annotationRepo.deleteById(pin1, auditOf(pin1, 'DELETED')), true);
+        const afterDelete = await list();
+        assert.deepEqual(afterDelete.map((r) => r.addressedAnnotationIds), [[], [pin2], []]);
+        assert.deepEqual(afterDelete[1].sourceAnnotationIds, [srcPin2]);
+
+        // Deleting the original pin or the source model only clears the reference (ON DELETE SET NULL).
+        await storage.annotationRepo.deleteById(srcPin2, auditOf(srcPin2, 'DELETED'));
+        await storage.executor.query(`DELETE FROM models WHERE id = $1::uuid`, [modelA]);
+        const afterSourceDelete = await list();
+        assert.equal(afterSourceDelete.length, 3);
+        assert.deepEqual(afterSourceDelete[1].addressedAnnotationIds, [pin2]);
+        assert.ok(afterSourceDelete.every((r) => !('sourceAnnotationIds' in r) && !('sourceModelId' in r)));
+      } finally {
+        await started.close();
+      }
+
+      // A link to an annotation deleted mid-request rolls the whole revision back.
+      const orphan: InternalDbModelRevisionRecord = {
+        id: randomUUID(),
+        model_id: modelB,
+        revision_number: 9,
+        scope: 'ANNOTATIONS',
+        summary: 'Raced',
+        author_id: POSTGRES_SEED_LEAD_ID,
+        addressed_annotation_ids: [pin2, pin1],
+        created_at: createdAt,
+      };
+      await assert.rejects(() => storage.modelRevisionRepo.save(orphan), RevisionAnnotationMissingError);
+      assert.equal(await storage.modelRevisionRepo.getMaxRevisionNumber([modelB]), 4);
+
+      // Deleting the model removes its revisions.
+      await storage.executor.query(`DELETE FROM models WHERE id = $1::uuid`, [modelB]);
+      assert.deepEqual(await storage.modelRevisionRepo.listByModel(modelB), []);
     });
   },
 );

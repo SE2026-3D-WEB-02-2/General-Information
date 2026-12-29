@@ -1,5 +1,5 @@
 import {
-  Fragment, type ReactNode, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
+  type CSSProperties, Fragment, type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
 } from 'react';
 import { flushSync } from 'react-dom';
 import {
@@ -8,11 +8,16 @@ import {
   type AnnotationStatus,
   type AuthSessionResponseDto,
   type ExportFileV1,
+  type ImportAnnotationsRequestDto,
   type ImportItemError,
+  MAX_MODEL_REVISION_SUMMARY_LENGTH,
+  type ModelRevisionScope,
+  type ModelRevisionSummaryDto,
   type ModelSummaryDto,
   type UserRole,
   canActorModifyAnnotation,
   evaluateAnnotationMutation,
+  filterRevisionsForAnnotation,
 } from '@spriter/shared';
 import { AnnotationWorkspaceStore } from '../../app/annotation-store.ts';
 import { ApiClientError } from '../../adapters/http-annotation-api.ts';
@@ -20,11 +25,16 @@ import { ModelUploadService } from '../../adapters/model-upload.ts';
 import { SocketRealtimeAdapter, type SocketLike } from '../../adapters/socket-realtime-adapter.ts';
 import type { ViewportBridge } from '@spriter/shared';
 import { AnnotationThreadPanelController } from './AnnotationThreadController.ts';
+import { buildRevisionTargetIds, carryOverUnfinishedPins, isUnfinishedPin } from './carry-over-pins.ts';
 import { trappedFocusTarget } from './focus-trap.ts';
 import { importErrorText, parseImportFile } from './import-file.ts';
 import { fetchLatestAnnotation } from './latest-annotation.ts';
 import { loadModelAnnotations } from './load-annotations.ts';
-import { mergeModels } from './model-list.ts';
+import { mergeModels, needsModelSwitcher } from './model-list.ts';
+import { latestTargetedRevision, revisionNotice, revisionScopeLabel } from './model-revisions.ts';
+import {
+  type ResizeAxis, clampSize, detailsHeightLimits, isTallDetails, resizeByKey, sidebarWidthLimits, trackResizeDrag,
+} from './panel-resize.ts';
 import type { WorkspaceApiPort } from './workspace-ports.ts';
 import {
   annotationListMessage, annotationTitle, avatarTone, computeFloatingCardPosition, countAnnotationsByStatus, displayName,
@@ -36,9 +46,15 @@ type Filter = 'ALL' | AnnotationStatus;
 type SessionMode = 'demo' | 'live';
 type WorkspaceOperation = 'comment' | 'upload' | 'other';
 type SocketFactory = (token: string) => { socket: SocketLike; disconnect(): void };
+type ImportMode = NonNullable<ImportAnnotationsRequestDto['mode']>;
+type UploadMode = 'NEW_MODEL' | 'REVISION';
 type StatusConflict = { controller: AnnotationThreadPanelController; error: string };
 
 const deletedPinNotice = 'Pin đang xử lý xung đột đã bị xóa.';
+/** Short names for the filter buttons, so that all of them fit on one line. */
+const shortStatusLabels: Record<AnnotationStatus, string> = {
+  OPEN: 'Mở', IN_PROGRESS: 'Xử lý', RESOLVED: 'Xong', ARCHIVED: 'Lưu',
+};
 const sessionExpiredMessage = 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.';
 
 const demoSession: AuthSessionResponseDto = {
@@ -59,6 +75,10 @@ function policyMessage(reason?: string): string {
     case 'FORBIDDEN_OPERATION': return 'Bạn không có quyền lưu trữ pin này.';
     default: return 'Thao tác chưa hợp lệ.';
   }
+}
+
+function newestFirst(a: AnnotationDomainSnapshot, b: AnnotationDomainSnapshot): number {
+  return b.updatedAt.localeCompare(a.updatedAt);
 }
 
 function isAnnotationNotFound(error: unknown): boolean {
@@ -82,9 +102,14 @@ function Avatar({ name }: { name: string }) {
 
 const iconPaths = {
   arrow: 'M3 8h10M9 4l4 4-4 4',
+  chevron: 'm4 6 4 4 4-4',
+  comment: 'M2.5 3.5h11v8h-6l-3 2.5v-2.5h-2v-8Z',
   export: 'M8 10V2M5 5l3-3 3 3M2.5 9.5v3a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-3',
+  commit: 'M8 5.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6ZM1.5 8h3.7M10.8 8h3.7',
   focus: 'M2.5 5.5v-3h3M10.5 2.5h3v3M13.5 10.5v3h-3M5.5 13.5h-3v-3M8 6.4a1.6 1.6 0 1 0 0 3.2 1.6 1.6 0 0 0 0-3.2Z',
+  height: 'M5 6l3-3 3 3M5 10l3 3 3-3',
   import: 'M8 2v8M5 7l3 3 3-3M2.5 9.5v3a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-3',
+  layers: 'm8 2 6 3.2-6 3.2-6-3.2L8 2ZM2 8l6 3.2L14 8M2 10.8 8 14l6-3.2',
   model: 'm8 1.8 5.4 3.1v6.2L8 14.2l-5.4-3.1V4.9L8 1.8ZM2.6 4.9 8 8l5.4-3.1M8 8v6.2',
   pin: 'M8 14.2S3.2 10 3.2 6.5a4.8 4.8 0 0 1 9.6 0C12.8 10 8 14.2 8 14.2ZM8 8.1a1.6 1.6 0 1 0 0-3.2 1.6 1.6 0 0 0 0 3.2Z',
   sidebar: 'M3.5 2.5h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1ZM10 2.5v11',
@@ -121,8 +146,8 @@ function pinNumber(index: number): string {
   return String(index + 1).padStart(2, '0');
 }
 
-/** Space kept free for the viewer's top line, footer and side edges. */
-const floatingMargin = { top: 64, bottom: 68, side: 18 };
+/** Space kept free for the viewer's top line, side edges, and the footer with the 3D view's own controls above it. */
+const floatingMargin = { top: 64, bottom: 104, side: 18 };
 /** With the sidebar hidden, the floating controls take the space under the top line. */
 const floatingMarginBelowControls = { ...floatingMargin, top: 108 };
 
@@ -134,6 +159,82 @@ function CoordinateChip({ position }: { position: readonly [number, number, numb
 
 function StatusBadge({ status }: { status: AnnotationStatus }) {
   return <span className="status-badge" data-pin-status={status}>{statusLabels[status]}</span>;
+}
+
+function MeshTag({ name }: { name: string }) {
+  return <span className="mesh-tag" title={name}><Icon name="model" /><span>{name}</span></span>;
+}
+
+/** Updates of the model that concern one pin. Not part of the discussion, so they look different from comments. */
+export function RevisionHistory({ revisions }: { revisions: readonly ModelRevisionSummaryDto[] }) {
+  if (revisions.length === 0) return null;
+  return <section className="revision-history" aria-label="Lịch sử cập nhật mô hình">
+    {revisions.map((item) => <article className="revision-card" key={item.id} data-revision-scope={item.scope}>
+      <div className="revision-card__heading">
+        <span className="revision-card__scope"><Icon name={item.scope === 'GLOBAL' ? 'layers' : 'commit'} />{revisionScopeLabel(item)}</span>
+        <strong>Rev #{item.revisionNumber}</strong>
+        <time dateTime={item.createdAt}>{formatDate(item.createdAt)}</time>
+      </div>
+      <p>{item.summary}</p>
+      <span className="revision-card__author">bởi {displayName(item.authorName, item.authorId)}</span>
+    </article>)}
+  </section>;
+}
+
+/** One of several exclusive choices in a dialog. */
+function RadioCard({ name, title, hint, checked, disabled, onSelect }: {
+  name: string;
+  title: string;
+  hint: string;
+  checked: boolean;
+  disabled?: boolean;
+  onSelect: () => void;
+}) {
+  return <label className="check-field radio-card">
+    <input type="radio" name={name} checked={checked} disabled={disabled} onChange={onSelect} />
+    <span>{title}<small>{hint}</small></span>
+  </label>;
+}
+
+/** Splitter on the left or top edge of a panel. Drag it, use the keyboard, or double-click to restore the default size. */
+function ResizeHandle({ axis, label, controls, size, min, max, onResize, onReset }: {
+  axis: ResizeAxis;
+  label: string;
+  controls: string;
+  size: number;
+  min: number;
+  max: number;
+  onResize: (size: number) => void;
+  onReset: () => void;
+}) {
+  const [resizing, setResizing] = useState(false);
+  const stopRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => stopRef.current?.(), []);
+
+  function startDrag(event: React.PointerEvent<HTMLDivElement>) {
+    if (event.button !== 0 || stopRef.current) return;
+    setResizing(true);
+    stopRef.current = trackResizeDrag(event, axis, (growth) => onResize(clampSize(size + growth, min, max)), () => {
+      stopRef.current = null;
+      setResizing(false);
+    });
+    // Keeps the resize cursor, and keeps the 3D view from reacting to the pointer passing over it.
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function handleKeyDown(event: React.KeyboardEvent) {
+    const next = resizeByKey(event, axis, size, min, max);
+    if (next === undefined) return;
+    event.preventDefault();
+    if (next === 'reset') onReset();
+    else onResize(next);
+  }
+
+  return <div className={`resize-handle resize-handle--${axis}`} role="separator" tabIndex={0} data-resizing={resizing}
+    aria-orientation={axis === 'width' ? 'vertical' : 'horizontal'} aria-label={label} aria-controls={controls}
+    aria-valuenow={clampSize(size, min, max)} aria-valuemin={min} aria-valuemax={max}
+    title={`Kéo để đổi ${axis === 'width' ? 'chiều rộng' : 'chiều cao'} · Nhấp đúp để đặt lại`}
+    onPointerDown={startDrag} onDoubleClick={onReset} onKeyDown={handleKeyDown} />;
 }
 
 function Dialog({ title, onClose, children, role = 'dialog', descriptionId, restoreFocus }: {
@@ -296,6 +397,7 @@ function SignedInWorkspace({
   const activeModelId = localModel?.id ?? modelId;
   const activeModelName = localModel?.name ?? modelName ?? 'turbine_housing_v1.glb';
   const [availableModels, setAvailableModels] = useState<ModelSummaryDto[]>([]);
+  const [modelRevisions, setModelRevisions] = useState<ModelRevisionSummaryDto[]>([]);
   const [filter, setFilter] = useState<Filter>('ALL');
   const [query, setQuery] = useState('');
   const [isLoadingAnnotations, setLoadingAnnotations] = useState(true);
@@ -317,18 +419,33 @@ function SignedInWorkspace({
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploadError, setUploadError] = useState('');
+  const [uploadMode, setUploadMode] = useState<UploadMode>('NEW_MODEL');
+  const [revisionScope, setRevisionScope] = useState<ModelRevisionScope>('GLOBAL');
+  const [revisionSummary, setRevisionSummary] = useState('');
+  const [selectedRevisionPinIds, setSelectedRevisionPinIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [carryOverOpenPins, setCarryOverOpenPins] = useState(true);
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState('');
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(sidebarWidthLimits.initial);
+  const [detailsCollapsed, setDetailsCollapsed] = useState(false);
+  /** In pixels, or null for the default share of the sidebar. */
+  const [detailsHeight, setDetailsHeight] = useState<number | null>(null);
   const [viewerSize, viewerRef] = useElementSize();
   const [hoverPillSize, hoverPillRef] = useElementSize();
   const [popoverSize, popoverRef] = useElementSize();
-  const sidebarRef = useRef<HTMLElement>(null);
+  const [floatingControlsSize, floatingControlsRef] = useElementSize();
+  const [sidebarSize, measureSidebar] = useElementSize();
+  const [sidebarFixedSize, sidebarFixedRef] = useElementSize();
+  const [detailsSize, measureDetails] = useElementSize();
+  const sidebarRef = useRef<HTMLElement | null>(null);
   const sidebarToggleRef = useRef<HTMLButtonElement>(null);
-  const detailsRef = useRef<HTMLElement>(null);
+  const detailsRef = useRef<HTMLElement | null>(null);
+  const detailsScrollRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
   const importInputRef = useRef<HTMLInputElement>(null);
   const annotationListRef = useRef<HTMLDivElement>(null);
-  const filterRef = useRef<HTMLSelectElement>(null);
+  const filterRef = useRef<HTMLButtonElement>(null);
   const uploadAbortRef = useRef<AbortController | null>(null);
   /** Model whose pins are in the store. */
   const storeModelIdRef = useRef<string | null>(null);
@@ -336,6 +453,18 @@ function SignedInWorkspace({
   const conflictDescriptionId = useId();
   const deleteDescriptionId = useId();
   const statusDescriptionId = useId();
+  const carryOverHintId = useId();
+  const uploadModeName = useId();
+  const revisionScopeName = useId();
+  const revisionSummaryCountId = useId();
+  const setSidebarElement = useCallback((element: HTMLElement | null) => {
+    sidebarRef.current = element;
+    measureSidebar(element);
+  }, [measureSidebar]);
+  const setDetailsElement = useCallback((element: HTMLElement | null) => {
+    detailsRef.current = element;
+    measureDetails(element);
+  }, [measureDetails]);
 
   const working = operation !== null;
   const activeError = workspaceError || (realtimeError?.modelId === activeModelId ? realtimeError.message : '');
@@ -346,11 +475,20 @@ function SignedInWorkspace({
   const selected = store.getSelectedAnnotation();
   const commentDraft = selected ? commentDrafts[selected.id] ?? '' : '';
   const pendingPick = store.getPendingPick();
+  const selectedRevisions = selected ? filterRevisionsForAnnotation(modelRevisions, selected) : [];
+  /** Numbered like the pin list when it is not filtered. */
+  const carryOverCandidates = useMemo(() => [...annotations].sort(newestFirst)
+    .map((pin, index) => ({ pin, number: pinNumber(index) }))
+    .filter(({ pin }) => isUnfinishedPin(pin)), [annotations]);
+  // A chosen pin may be closed or deleted by someone else while the dialog is open.
+  const chosenRevisionPinIds = carryOverCandidates.map(({ pin }) => pin.id).filter((id) => selectedRevisionPinIds.has(id));
+  const revisionIncomplete = uploadMode === 'REVISION' &&
+    (!revisionSummary.trim() || (revisionScope === 'ANNOTATIONS' && chosenRevisionPinIds.length === 0));
   const matches = useMemo(() => annotations.filter((item) => matchesAnnotationQuery(item, query)), [annotations, query]);
   const statusCounts = useMemo(() => countAnnotationsByStatus(matches), [matches]);
   const visible = useMemo(() => matches
     .filter((item) => filter === 'ALL' || item.status === filter)
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)), [matches, filter]);
+    .sort(newestFirst), [matches, filter]);
   const selectedIndex = visible.findIndex((item) => item.id === selected?.id);
   const selectedIsVisible = selectedIndex >= 0;
   const listMessage = annotationListMessage(isLoadingAnnotations, annotationLoadError,
@@ -362,8 +500,15 @@ function SignedInWorkspace({
   const deleteTarget = annotations.find((item) => item.id === deleteTargetId);
   const dialogOpen = Boolean(visibleConflict || pendingImport || importErrors || showUpload || deleteTarget);
 
+  const detailsLimits = detailsHeightLimits(sidebarSize.height, sidebarFixedSize.height);
+  const detailsAreTall = isTallDetails(detailsHeight, detailsLimits);
+
   const canShowPinOverlays = viewerSize.width > 0 && !placementArmed && !pendingPick && !isDraggingPin && !dialogOpen;
-  const overlayMargin = sidebarOpen ? floatingMargin : floatingMarginBelowControls;
+  // The notices are stacked in the floating controls, so their height varies.
+  const overlayMargin = sidebarOpen ? floatingMargin : {
+    ...floatingMargin,
+    top: Math.max(floatingMarginBelowControls.top, floatingMargin.top + floatingControlsSize.height + 12),
+  };
   const popoverAnchor = canShowPinOverlays && pinPopoverOpen && selectedIsVisible && selectedPinScreenPos?.visible &&
     selectedPinScreenPos.annotationId === selected?.id ? selectedPinScreenPos : null;
   const popoverPosition = popoverAnchor &&
@@ -404,7 +549,7 @@ function SignedInWorkspace({
       try {
         await loadModelAnnotations({ api, store, modelId: activeModelId, removedIds, isCancelled });
         if (!isCancelled() && !store.getSelectedId()) {
-          const latest = store.getAnnotations().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+          const latest = store.getAnnotations().sort(newestFirst)[0];
           if (latest) store.selectAnnotation(latest.id, false);
         }
       } catch (error) {
@@ -416,6 +561,16 @@ function SignedInWorkspace({
     void load();
     return () => { cancelled = true; };
   }, [api, sessionSignal, activeModelId, store, annotationLoadAttempt]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setModelRevisions([]);
+    // The review works without the revision history, so a failure is not reported.
+    api.listModelRevisions?.(activeModelId).then(({ items }) => {
+      if (!cancelled && !sessionSignal.aborted) setModelRevisions(items);
+    }, () => {});
+    return () => { cancelled = true; };
+  }, [api, sessionSignal, activeModelId]);
 
   useEffect(() => {
     if (mode !== 'live' || !createSocket) return;
@@ -456,6 +611,7 @@ function SignedInWorkspace({
     if (!pendingPick) return;
     setPlacementArmed(false);
     setSidebarOpen(true); // the form for the new pin is in the sidebar
+    setDetailsCollapsed(false);
   }, [pendingPick]);
 
   useEffect(() => {
@@ -497,8 +653,13 @@ function SignedInWorkspace({
     try {
       const item = await api.addComment(selected.id, { content: commentDraft.trim() });
       if (sessionSignal.aborted) return;
-      store.upsertSnapshot(item);
-      setCommentDrafts((drafts) => ({ ...drafts, [selected.id]: '' }));
+      flushSync(() => {
+        store.upsertSnapshot(item);
+        setCommentDrafts((drafts) => ({ ...drafts, [selected.id]: '' }));
+      });
+      // The form stays in place under the discussion, so the new comment may be out of sight.
+      const scroller = detailsScrollRef.current;
+      if (store.getSelectedId() === selected.id) scroller?.scrollTo({ top: scroller.scrollHeight });
     } catch (error) { setWorkspaceError(errorMessage(error)); }
     finally { setOperation(null); }
   }
@@ -544,7 +705,8 @@ function SignedInWorkspace({
     } catch (error) {
       if (sessionSignal.aborted) return;
       if (isAnnotationNotFound(error)) removePin(id, 'Pin này đã bị xóa.');
-      else setDeleteError(errorMessage(error));
+      else if (findPin(deleteTarget)) setDeleteError(errorMessage(error));
+      else setWorkspaceError(errorMessage(error)); // someone else deleted the pin, which closed the dialog
     } finally { setOperation(null); }
   }
 
@@ -620,6 +782,7 @@ function SignedInWorkspace({
   function openPinDetails() {
     flushSync(() => {
       setSidebarOpen(true);
+      setDetailsCollapsed(false);
       onDismissPinPopover?.();
     });
     detailsRef.current?.scrollIntoView({ block: 'nearest' });
@@ -658,10 +821,10 @@ function SignedInWorkspace({
     finally { setOperation(null); }
   }
 
-  async function runImport(payload: ExportFileV1, force = false) {
+  async function runImport(payload: ExportFileV1, importMode: ImportMode = 'STRICT') {
     setOperation('other'); setNotice(''); setWorkspaceError('');
     try {
-      const result = await api.importAnnotations(activeModelId, { mode: force ? 'FORCE_HASH_MISMATCH' : 'STRICT', payload });
+      const result = await api.importAnnotations(activeModelId, { mode: importMode, payload });
       if (sessionSignal.aborted) return;
       store.upsertMany(result.annotations);
       if (!store.getSelectedId() && result.annotations[0]) store.selectAnnotation(result.annotations[0].id, false);
@@ -670,7 +833,7 @@ function SignedInWorkspace({
       setImportErrors(null);
       setAnnotationLoadError('');
       setAnnotationLoadAttempt((attempt) => attempt + 1);
-      setNotice(`Đã nhập ${result.importedCount} pin.`);
+      setNotice(`Đã nhập ${result.importedCount} pin${importMode === 'CLONE_AS_NEW' ? ' thành bản sao mới' : ''}.`);
     } catch (error) {
       if (error instanceof ApiClientError && error.detail.errorCode === 'IMPORT_MODEL_HASH_MISMATCH') {
         setPendingImport(payload);
@@ -741,21 +904,71 @@ function SignedInWorkspace({
     } finally { setOperation(null); }
   }
 
+  function resetUploadForm() {
+    setUploadFile(null);
+    setUploadError('');
+    setUploadProgress(0);
+    setUploadMode('NEW_MODEL');
+    setRevisionScope('GLOBAL');
+    setRevisionSummary('');
+    setSelectedRevisionPinIds(new Set());
+    setCarryOverOpenPins(true);
+    setShowUpload(false);
+  }
+
   function closeUploadDialog() {
     if (uploadAbortRef.current) {
       uploadAbortRef.current.abort();
       uploadAbortRef.current = null;
       setOperation(null);
     }
-    setUploadFile(null);
-    setUploadError('');
-    setUploadProgress(0);
-    setShowUpload(false);
+    resetUploadForm();
+  }
+
+  function toggleRevisionPin(pinId: string) {
+    setSelectedRevisionPinIds((current) => {
+      const next = new Set(current);
+      if (!next.delete(pinId)) next.add(pinId);
+      return next;
+    });
+  }
+
+  /**
+   * Links the uploaded model to the one under review: copies the unfinished pins, then records the revision.
+   * The model is already stored, so a failure is returned as text instead of failing the upload.
+   */
+  async function linkRevision(model: ModelSummaryDto, isCancelled: () => boolean): Promise<{ notice?: string; error?: string }> {
+    let importedCount = 0;
+    let idMap: ReadonlyMap<string, string> = new Map();
+    if (revisionScope === 'ANNOTATIONS' || (carryOverOpenPins && carryOverCandidates.length > 0)) {
+      try {
+        ({ importedCount, idMap } = await carryOverUnfinishedPins(api, activeModelId, model.id, isCancelled));
+      } catch (error) {
+        return { error: `Model mới đã tải lên thành công, nhưng không chuyển tiếp được các pin chưa đóng nên chưa ghi bản cập nhật: ${errorMessage(error)} Các pin vẫn còn nguyên ở model cũ.` };
+      }
+      if (isCancelled()) return {};
+    }
+    try {
+      if (!api.createModelRevision) throw new Error('API hiện tại chưa hỗ trợ lịch sử cập nhật.');
+      const link = { sourceModelId: activeModelId, summary: revisionSummary.trim() };
+      if (revisionScope === 'GLOBAL') {
+        return { notice: revisionNotice(await api.createModelRevision(model.id, { ...link, scope: 'GLOBAL' }), importedCount) };
+      }
+      const targets = buildRevisionTargetIds(chosenRevisionPinIds, idMap);
+      const skipped = chosenRevisionPinIds.length - targets.addressedAnnotationIds.length;
+      if (targets.addressedAnnotationIds.length === 0) throw new Error('Các góp ý đã chọn vừa được đóng hoặc bị xóa.');
+      const created = await api.createModelRevision(model.id, { ...link, scope: 'ANNOTATIONS', ...targets });
+      return { notice: revisionNotice(created, importedCount) +
+        (skipped > 0 ? ` ${skipped} góp ý đã chọn vừa được đóng hoặc bị xóa nên không được gắn.` : '') };
+    } catch (error) {
+      const carriedOver = importedCount > 0 ? ` và đã chuyển tiếp ${importedCount} pin chưa đóng` : '';
+      return { error: `Model mới đã tải lên thành công${carriedOver}, nhưng không ghi được bản cập nhật: ${errorMessage(error)}` };
+    }
   }
 
   async function uploadModel(event: React.FormEvent) {
     event.preventDefault();
-    if (!uploadFile || working) return;
+    if (!uploadFile || working || revisionIncomplete) return;
     const upload = new AbortController();
     const { signal } = upload;
     uploadAbortRef.current = upload;
@@ -773,10 +986,15 @@ function SignedInWorkspace({
       if (mode === 'demo') demoModelFiles.set(model.id, uploadFile);
       setAvailableModels((current) => mergeModels(current, [model]));
       if (signal.aborted) return;
+      const outcome: { notice?: string; error?: string } = uploadMode === 'REVISION'
+        ? await linkRevision(model, () => signal.aborted)
+        : { notice: 'Model đã sẵn sàng để review.' };
+      if (signal.aborted) return; // signing out aborts it too
       resetReview();
       openUploadedModel(model, uploadFile);
-      setShowUpload(false); setUploadFile(null);
-      setNotice('Model đã sẵn sàng để review.');
+      resetUploadForm();
+      setNotice(outcome.notice ?? '');
+      setWorkspaceError(outcome.error ?? '');
     } catch (error) {
       if (!signal.aborted) setUploadError(errorMessage(error));
     } finally {
@@ -837,6 +1055,7 @@ function SignedInWorkspace({
           focusedOption?.dataset.annotationId ?? store.getSelectedId(),
           shortcut === 'next' ? 1 : -1);
         if (!id) return;
+        onDismissPinPopover?.(); // or it would jump onto the new pin while the camera moves
         store.selectAnnotation(id, true);
         const option = Array.from(annotationListRef.current?.querySelectorAll<HTMLButtonElement>('[role="option"]') ?? [])
           .find((button) => button.dataset.annotationId === id);
@@ -880,7 +1099,7 @@ function SignedInWorkspace({
     <header className="topbar">
       <div className="brand"><span className="brand__mark" aria-hidden="true"><span /></span><span>spriter<span className="brand__period">.</span></span></div>
       <span className="topbar__divider" />
-      {availableModels.length > 1
+      {needsModelSwitcher(availableModels, activeModelId)
         ? <div className="project-title project-title--switcher"><span>Không gian đánh giá</span>
           <select value={activeModelId} onChange={(event) => void selectModel(event.target.value)} disabled={working} aria-label="Chọn mô hình 3D" title={activeModelName}>
             {!availableModels.some((model) => model.id === activeModelId) && <option value={activeModelId}>{activeModelName}</option>}
@@ -918,13 +1137,15 @@ function SignedInWorkspace({
         )}
         <div className="viewer__footer"><span>SPRITER / COLLABORATION UI</span><span>{annotations.length} pin trong workspace</span></div>
 
-        {!sidebarOpen && <div className="viewer__floating-controls">
+        {!sidebarOpen && <div ref={floatingControlsRef} className="viewer__floating-controls">
           <div className="viewer__floating-buttons">
             <button type="button" className="floating-pill" onClick={toggleSidebar} aria-expanded={false} aria-controls="workspace-sidebar"><Icon name="sidebar" /><span>Hiện bảng</span><span className="floating-pill__count">{annotations.length}</span></button>
             <button type="button" className="floating-pill floating-pill--primary" onClick={armPlacement} disabled={working || placementArmed || Boolean(pendingPick)}>+ Thêm pin</button>
           </div>
           {notices}
         </div>}
+
+        {placementArmed && !pendingPick && <div className="placement-banner" role="status">Đang chờ chọn bề mặt trên viewer <button type="button" onClick={cancelPlacement}>Hủy</button></div>}
 
         {/* Repeats what the sidebar row already says, so it is hidden from assistive technology. */}
         {previewPin && previewPosition && <div ref={hoverPillRef} className="pin-hover-pill" data-pin-status={previewPin.status} data-placement={previewPosition.placement} style={{ left: previewPosition.left, top: previewPosition.top }} aria-hidden="true">
@@ -972,19 +1193,27 @@ function SignedInWorkspace({
         </div>}
       </section>
 
-      <aside ref={sidebarRef} id="workspace-sidebar" className="sidebar" aria-label="Annotations" hidden={!sidebarOpen}>
-        <div className="sidebar__header">
-          <h2>Annotations <span>{annotations.length}</span></h2>
-          <button type="button" className="primary-button" onClick={armPlacement} disabled={working || placementArmed || Boolean(pendingPick)} aria-label="Thêm annotation bằng cách chọn bề mặt 3D" aria-keyshortcuts="N"><Icon name="pin" /><span>+ Thêm annotation</span><kbd aria-hidden="true">N</kbd></button>
-        </div>
-        <div className="sidebar__controls">
-          <label className="search-field"><Icon name="search" /><span className="sr-only">Tìm pin theo nội dung</span><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Tìm pin..." /></label>
-          <div className="filter-field"><select ref={filterRef} value={filter} onChange={(event) => setFilter(event.target.value as Filter)} aria-label="Lọc pin theo trạng thái"><option value="ALL">Tất cả trạng thái</option>{(Object.keys(statusLabels) as AnnotationStatus[]).map((status) => <option key={status} value={status}>{statusLabels[status]}</option>)}</select></div>
-          <div className="status-counts" role="group" aria-label="Số pin theo trạng thái">
-            {(Object.keys(statusLabels) as AnnotationStatus[]).map((status) => <button key={status} type="button" className="status-count" data-pin-status={status} aria-label={`${statusLabels[status]}: ${statusCounts[status]} pin`} aria-pressed={filter === status} onClick={() => setFilter(filter === status ? 'ALL' : status)}><span>{statusLabels[status]}</span><strong>{statusCounts[status]}</strong></button>)}
+      {sidebarOpen && <ResizeHandle axis="width" label="Thay đổi chiều rộng thanh Annotations" controls="workspace-sidebar"
+        size={sidebarSize.width || sidebarWidth} min={sidebarWidthLimits.min} max={sidebarWidthLimits.max}
+        onResize={setSidebarWidth} onReset={() => setSidebarWidth(sidebarWidthLimits.initial)} />}
+      <aside ref={setSidebarElement} id="workspace-sidebar" className="sidebar" aria-label="Annotations" hidden={!sidebarOpen} style={{ '--sidebar-width': `${sidebarWidth}px` } as CSSProperties}>
+        <div ref={sidebarFixedRef} className="sidebar__fixed">
+          <div className="sidebar__top">
+            <div className="sidebar__header">
+              <h2>Annotations <span>{annotations.length}</span></h2>
+              <button type="button" className="primary-button" onClick={armPlacement} disabled={working || placementArmed || Boolean(pendingPick)} aria-label="Thêm annotation bằng cách chọn bề mặt 3D" aria-keyshortcuts="N"><span>+ Thêm annotation</span><kbd aria-hidden="true">N</kbd></button>
+            </div>
+            <div className="search-field">
+              <label><Icon name="search" /><span className="sr-only">Tìm pin theo nội dung</span><input ref={searchRef} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Tìm nội dung, mesh, tác giả..." /></label>
+              {query && <button type="button" className="search-field__clear" aria-label="Xóa từ khóa tìm kiếm" onClick={() => { setQuery(''); searchRef.current?.focus(); }}>×</button>}
+            </div>
+            <div className="status-strip" role="group" aria-label="Lọc pin theo trạng thái">
+              <button ref={filterRef} type="button" className="filter-pill" aria-label={`Tất cả: ${matches.length} pin`} aria-pressed={filter === 'ALL'} onClick={() => setFilter('ALL')}>Tất cả <strong>{matches.length}</strong></button>
+              {(Object.keys(statusLabels) as AnnotationStatus[]).map((status) => <button key={status} type="button" className="filter-pill" data-pin-status={status} title={statusLabels[status]} aria-label={`${statusLabels[status]}: ${statusCounts[status]} pin`} aria-pressed={filter === status} onClick={() => setFilter(filter === status ? 'ALL' : status)}><span className="filter-pill__dot" />{shortStatusLabels[status]} <strong>{statusCounts[status]}</strong></button>)}
+            </div>
           </div>
+          {sidebarOpen && notices}
         </div>
-        {sidebarOpen && notices}
         <div className="list-section"><div className="section-heading"><h3>Danh sách pin</h3><span>{visible.length} pin</span></div>
           {listMessage?.kind === 'error' && <div className="list-message list-message--error">
             <p role="alert">{listMessage.text}</p>
@@ -996,61 +1225,161 @@ function SignedInWorkspace({
           </div>}
           {listMessage && listMessage.kind !== 'error' && <p className="list-message" role="status">{listMessage.text}</p>}
           <div ref={annotationListRef} className="annotation-list" role="listbox" aria-label="Danh sách pin" aria-busy={isLoadingAnnotations} aria-keyshortcuts="ArrowUp ArrowDown J K">
-            {visible.map((item, index) => <button type="button" role="option" data-annotation-id={item.id} key={item.id} className={`annotation-item${selected?.id === item.id ? ' annotation-item--selected' : ''}${hoveredPin?.annotationId === item.id ? ' annotation-item--hovered' : ''}`} aria-selected={selected?.id === item.id} tabIndex={selected?.id === item.id || (!selectedIsVisible && index === 0) ? 0 : -1} onClick={() => store.selectAnnotation(item.id, true)} onMouseEnter={() => onSidebarPinHover?.(item.id)} onMouseLeave={() => onSidebarPinHover?.(null)}>
+            {visible.map((item, index) => {
+              const targeted = latestTargetedRevision(modelRevisions, item);
+              return <button type="button" role="option" data-annotation-id={item.id} key={item.id} data-pin-status={item.status} className={`annotation-item${selected?.id === item.id ? ' annotation-item--selected' : ''}${hoveredPin?.annotationId === item.id ? ' annotation-item--hovered' : ''}`} aria-selected={selected?.id === item.id} tabIndex={selected?.id === item.id || (!selectedIsVisible && index === 0) ? 0 : -1} onClick={() => { onDismissPinPopover?.(); store.selectAnnotation(item.id, true); }} onMouseEnter={() => onSidebarPinHover?.(item.id)} onMouseLeave={() => onSidebarPinHover?.(null)}>
               <span className="pin-marker">{pinNumber(index)}</span>
-              <span className="annotation-item__body"><span className="annotation-item__title">{annotationTitle(item)}</span><span className="annotation-item__meta"><Avatar name={displayName(item.authorName, item.authorId)} /><span className="annotation-item__author">{displayName(item.authorName, item.authorId)}</span></span></span>
-              <span className="annotation-item__right"><StatusBadge status={item.status} /><span className="comment-count">{item.comments.length} bình luận</span></span>
-            </button>)}
+              <span className="annotation-item__body">
+                <span className="annotation-item__title">{annotationTitle(item)}</span>
+                <span className="annotation-item__meta">{item.meshName && <><span className="annotation-item__mesh">{item.meshName}</span><span aria-hidden="true">·</span></>}<span className="annotation-item__author">{displayName(item.authorName, item.authorId)}</span></span>
+              </span>
+              <span className="annotation-item__right"><StatusBadge status={item.status} /><span className="annotation-item__counts">
+                {targeted && <span className="revision-chip" title="Đã có bản cập nhật cho góp ý này">Rev #{targeted.revisionNumber}</span>}
+                <span className="comment-count"><Icon name="comment" />{item.comments.length}<span className="sr-only"> bình luận</span></span>
+              </span></span>
+            </button>;
+            })}
           </div>
         </div>
-        <section ref={detailsRef} className="details-section" aria-label="Chi tiết pin" tabIndex={-1}><div className="section-heading"><h3>Chi tiết pin</h3><span>{selected && selectedIsVisible ? `v${selected.version}` : '—'}</span></div>
-          {pendingPick ? <form className="details-content" onSubmit={(event) => void createAnnotation(event)}><p className="eyebrow">PIN MỚI</p><h3>Thêm góp ý tại điểm đã chọn</h3><div className="details-meta"><CoordinateChip position={pendingPick.position} /><span>{pendingPick.meshName ?? 'Bề mặt 3D'}</span></div><label className="form-field">Bình luận đầu tiên<textarea required value={initialComment} onChange={(event) => setInitialComment(event.target.value)} rows={4} placeholder="Mô tả điều cần xem lại..." /></label><div className="actions"><button type="submit" className="primary-button" disabled={working || !initialComment.trim()}>Lưu pin</button><button type="button" className="secondary-button" onClick={cancelPlacement}>Hủy</button></div></form>
-          : selected && selectedIsVisible ? <div className="details-content"><div className="details-heading"><span className="eyebrow">{selected.meshName ?? 'PIN 3D'}</span><StatusBadge status={selected.status} /></div><h3>{annotationTitle(selected)}</h3><div className="details-meta"><CoordinateChip position={selected.position} /><span>Cập nhật {formatDate(selected.updatedAt)}</span></div><div className="details-author"><Avatar name={displayName(selected.authorName, selected.authorId)} /><span><strong>{displayName(selected.authorName, selected.authorId)}</strong><small>Tạo ngày {formatDate(selected.createdAt)}</small></span>
-                {api.deleteAnnotation && <>
-                  <button type="button" className="danger-button" onClick={() => askToDelete(selected)} disabled={Boolean(selectedDeleteBlocked)}
-                    title={selectedDeleteBlocked} aria-describedby={selectedDeleteBlocked ? deleteDescriptionId : undefined}><Icon name="trash" />Xóa pin</button>
-                  {selectedDeleteBlocked && <span className="sr-only" id={deleteDescriptionId}>{selectedDeleteBlocked}</span>}
-                </>}</div>
-              <div className="status-actions"><h4>Chuyển trạng thái</h4><div className="actions">{ALLOWED_TRANSITIONS[selected.status].map((target) => {
-                const { disabled, description } = statusTransition(selected, target);
-                const descriptionId = `${statusDescriptionId}-${target}`;
-                return <div key={target}>
-                  <button type="button" className="secondary-button" disabled={disabled} aria-disabled={disabled}
-                    title={description} aria-describedby={description ? descriptionId : undefined}
-                    aria-label={`Chuyển pin sang ${statusLabels[target]}`} onClick={() => void changeStatus(target)}>
-                    {statusLabels[target]}
-                  </button>
-                  {description && <span className="sr-only" id={descriptionId}>{description}</span>}
-                </div>;
-              })}{selected.status === 'ARCHIVED' && <span className="muted-text">Pin đã lưu trữ.</span>}</div>
-              {resolutionHint(selected) && <p className="policy-hint">{resolutionHint(selected)}</p>}
+        {!detailsCollapsed && <ResizeHandle axis="height" label="Thay đổi chiều cao phần chi tiết pin" controls="pin-details-body"
+          size={detailsSize.height || detailsLimits.initial} min={detailsLimits.min} max={detailsLimits.max}
+          onResize={setDetailsHeight} onReset={() => setDetailsHeight(null)} />}
+        <section ref={setDetailsElement} className="details-section" aria-label="Chi tiết pin" tabIndex={-1} data-collapsed={detailsCollapsed}
+          style={detailsHeight === null ? undefined : { '--details-height': `${detailsHeight}px` } as CSSProperties}>
+          <div className="details-bar">
+            <div className="details-bar__title">
+              <h3>Chi tiết pin</h3><span>{pendingPick ? 'MỚI' : selected && selectedIsVisible ? `v${selected.version}` : '—'}</span>
+              {detailsCollapsed && !pendingPick && selected && selectedIsVisible && <span className="details-bar__preview">· #{pinNumber(selectedIndex)} {selected.meshName ?? annotationTitle(selected)}</span>}
+            </div>
+            <div className="details-bar__actions">
+              <button type="button" className="dock-btn dock-btn--size" hidden={detailsCollapsed} onClick={() => setDetailsHeight(detailsAreTall ? null : detailsLimits.max)} title="Đổi chiều cao phần chi tiết pin"><Icon name="height" />{detailsAreTall ? 'Cân bằng' : 'Cỡ lớn'}</button>
+              <button type="button" className="dock-btn dock-btn--toggle" aria-expanded={!detailsCollapsed} aria-controls="pin-details-body" title={detailsCollapsed ? 'Hiện chi tiết pin' : 'Ẩn chi tiết pin'} onClick={() => setDetailsCollapsed(!detailsCollapsed)}><Icon name="chevron" />{detailsCollapsed ? 'Hiện' : 'Ẩn'}</button>
+            </div>
+          </div>
+          <div id="pin-details-body" className="details-body" hidden={detailsCollapsed}>
+            {pendingPick ? <div className="details-scroll"><form className="new-pin-form" onSubmit={(event) => void createAnnotation(event)}>
+              <p className="new-pin-banner"><strong>Đã ghim tọa độ bề mặt 3D.</strong> Nhập góp ý đầu tiên để lưu pin.</p>
+              <div className="pin-tags"><MeshTag name={pendingPick.meshName ?? 'Bề mặt 3D'} /><CoordinateChip position={pendingPick.position} /></div>
+              <label className="form-field">Bình luận đầu tiên<textarea required value={initialComment} onChange={(event) => setInitialComment(event.target.value)} rows={4} placeholder="Mô tả điều cần xem lại..." /></label>
+              <div className="actions"><button type="button" className="secondary-button" onClick={cancelPlacement}>Hủy</button><button type="submit" className="primary-button" disabled={working || !initialComment.trim()}>Lưu pin</button></div>
+            </form></div>
+            : selected && selectedIsVisible ? <>
+              {/* The key makes every pin open at its top, not where the previous one was scrolled to. */}
+              <div ref={detailsScrollRef} key={selected.id} className="details-scroll">
+                <div className="pin-summary">
+                  <div className="pin-summary__top">
+                    <div className="pin-tags"><MeshTag name={selected.meshName ?? 'Pin 3D'} /><CoordinateChip position={selected.position} /></div>
+                    <div className="pin-summary__actions">
+                      <button type="button" className="focus-button" title="Bay camera tới pin" aria-label="Bay camera tới pin" onClick={() => store.selectAnnotation(selected.id, true)}><Icon name="focus" /></button>
+                      {api.deleteAnnotation && <>
+                        <button type="button" className="danger-button" onClick={() => askToDelete(selected)} disabled={Boolean(selectedDeleteBlocked)}
+                          title={selectedDeleteBlocked} aria-describedby={selectedDeleteBlocked ? deleteDescriptionId : undefined}><Icon name="trash" />Xóa pin</button>
+                        {selectedDeleteBlocked && <span className="sr-only" id={deleteDescriptionId}>{selectedDeleteBlocked}</span>}
+                      </>}
+                    </div>
+                  </div>
+                  <h4 className="pin-summary__headline">{annotationTitle(selected)}</h4>
+                  <div className="pin-summary__author">
+                    <Avatar name={displayName(selected.authorName, selected.authorId)} />
+                    <span className="pin-summary__byline"><strong>{displayName(selected.authorName, selected.authorId)}</strong> <span>Tạo ngày {formatDate(selected.createdAt)}</span></span>
+                    <StatusBadge status={selected.status} />
+                  </div>
+                </div>
+
+                <div className="workflow-bar">
+                  <h4>Chuyển trạng thái</h4>
+                  <div className="workflow-bar__buttons">{ALLOWED_TRANSITIONS[selected.status].map((target) => {
+                    const { disabled, description } = statusTransition(selected, target);
+                    const descriptionId = `${statusDescriptionId}-${target}`;
+                    return <Fragment key={target}>
+                      <button type="button" className="workflow-button" data-pin-status={target} disabled={disabled} aria-disabled={disabled}
+                        title={description} aria-describedby={description ? descriptionId : undefined}
+                        aria-label={`Chuyển pin sang ${statusLabels[target]}`} onClick={() => void changeStatus(target)}>
+                        <span className="filter-pill__dot" />{statusLabels[target]}
+                      </button>
+                      {description && <span className="sr-only" id={descriptionId}>{description}</span>}
+                    </Fragment>;
+                  })}{selected.status === 'ARCHIVED' && <span className="muted-text">Pin đã lưu trữ.</span>}</div>
+                  {resolutionHint(selected) && <p className="policy-hint">{resolutionHint(selected)}</p>}
+                </div>
+
+                <RevisionHistory revisions={selectedRevisions} />
+
+                <h4 className="thread-heading">Thảo luận <span>{selected.comments.length}<span className="sr-only"> bình luận</span></span></h4>
+                <div className="comments-list">{selected.comments.length === 0 ? <p className="empty-comments">Chưa có bình luận.</p> : selected.comments.map((comment) => <article className="comment" key={comment.id}><Avatar name={displayName(comment.authorName, comment.authorId)} /><div className="comment__body"><div className="comment__heading"><strong>{displayName(comment.authorName, comment.authorId)}</strong><time dateTime={comment.createdAt}>{formatDate(comment.createdAt)}</time></div><p>{comment.content}</p></div></article>)}</div>
               </div>
-              <div className="comments-heading"><h4>Bình luận <span>{selected.comments.length}</span></h4></div>
-              <div className="comments-list">{selected.comments.length === 0 ? <p className="empty-comments">Chưa có bình luận.</p> : selected.comments.map((comment) => <article className="comment" key={comment.id}><Avatar name={displayName(comment.authorName, comment.authorId)} /><div className="comment__body"><div className="comment__heading"><strong>{displayName(comment.authorName, comment.authorId)}</strong><time dateTime={comment.createdAt}>{formatDate(comment.createdAt)}</time></div><p>{comment.content}</p></div></article>)}</div>
-              {isSubmittingComment && <p className="comment-progress" role="status">Đang gửi bình luận…</p>}
               {selected.status !== 'ARCHIVED' && <form className="comment-form" aria-busy={isSubmittingComment} onSubmit={(event) => void addComment(event)}>
-                <label className="form-field">Thêm bình luận
-                  <textarea rows={3} readOnly={isSubmittingComment} value={commentDraft}
+                {isSubmittingComment && <p className="comment-progress" role="status">Đang gửi bình luận…</p>}
+                <label><span className="sr-only">Thêm bình luận</span>
+                  <textarea rows={2} readOnly={isSubmittingComment} value={commentDraft}
                     onChange={(event) => setCommentDrafts((drafts) => ({ ...drafts, [selected.id]: event.target.value }))}
                     placeholder="Viết phản hồi..." />
                 </label>
-                <button type="submit" className="primary-button" disabled={working || !commentDraft.trim()}>Gửi bình luận</button>
+                <button type="submit" className="primary-button" aria-label="Gửi bình luận" disabled={working || !commentDraft.trim()}>Gửi</button>
               </form>}
-            </div> : <div className="details-placeholder">{selected ? 'Pin đang chọn bị ẩn bởi bộ lọc hoặc từ khóa.' : 'Chọn một pin để xem chi tiết.'}</div>}
+            </> : <div className="details-placeholder">{selected ? 'Pin đang chọn bị ẩn bởi bộ lọc hoặc từ khóa.' : 'Chọn một pin để xem chi tiết.'}</div>}
+          </div>
         </section>
       </aside>
     </main>
 
-    {placementArmed && !pendingPick && <div className="placement-banner" role="status">Đang chờ chọn bề mặt trên viewer <button type="button" onClick={cancelPlacement}>Hủy</button></div>}
-
     {visibleConflict && activeConflict && <Dialog title="Có thay đổi mới từ người khác" role="alertdialog" descriptionId={conflictDescriptionId} restoreFocus={restoreListFocus} onClose={() => setConflictDialogId(null)}><p className="modal__intro" id={conflictDescriptionId}>Bản bạn đang sửa đã cũ. Thao tác <strong>{pendingStatus ? statusLabels[pendingStatus] : 'đổi trạng thái'}</strong> vẫn được giữ để bạn quyết định.</p><div className="conflict-summary"><div><span>Bản của bạn</span><strong>{attemptedSnapshot ? statusLabels[attemptedSnapshot.status] : '—'} · v{attemptedSnapshot?.version}</strong></div><div><span>Bản trên server</span><strong>{statusLabels[visibleConflict.status]} · v{visibleConflict.version}</strong></div></div>{activeConflict.error && <p className="form-error" role="alert">{activeConflict.error}</p>}<div className="actions"><button type="button" className="secondary-button" disabled={working} onClick={acceptServer}>Chấp nhận bản server</button><button type="button" className="primary-button" onClick={() => void retryConflict()} disabled={working}>Thử lại trên bản mới</button></div></Dialog>}
 
-    {deleteTarget && <Dialog title="Xóa pin này?" role="alertdialog" descriptionId={`${deleteDescriptionId}-dialog`} restoreFocus={restoreListFocus} onClose={() => setDeleteTargetId(null)}><p className="modal__intro" id={`${deleteDescriptionId}-dialog`}>Pin <strong>{annotationTitle(deleteTarget)}</strong> và {deleteTarget.comments.length} bình luận sẽ bị xóa với mọi người. Không thể hoàn tác.</p>{deleteError && <p className="form-error" role="alert">{deleteError}</p>}<div className="actions"><button type="button" className="secondary-button" onClick={() => setDeleteTargetId(null)}>Hủy</button><button type="button" className="danger-button" disabled={working} onClick={() => void confirmDelete()}>Xác nhận xóa</button></div></Dialog>}
+    {deleteTarget && <Dialog title="Xóa pin này?" role="alertdialog" descriptionId={`${deleteDescriptionId}-dialog`} restoreFocus={restoreListFocus} onClose={() => { if (!working) setDeleteTargetId(null); }}><p className="modal__intro" id={`${deleteDescriptionId}-dialog`}>Pin <strong>{annotationTitle(deleteTarget)}</strong> và {deleteTarget.comments.length} bình luận sẽ bị xóa với mọi người. Không thể hoàn tác.</p>{deleteError && <p className="form-error" role="alert">{deleteError}</p>}<div className="actions"><button type="button" className="secondary-button" disabled={working} onClick={() => setDeleteTargetId(null)}>Hủy</button><button type="button" className="danger-button" disabled={working} onClick={() => void confirmDelete()}>Xác nhận xóa</button></div></Dialog>}
 
-    {pendingImport && <Dialog title="Model trong file JSON không khớp" onClose={() => setPendingImport(null)}><p className="modal__intro">Mã băm file 3D khác model hiện tại. Chỉ tiếp tục nếu bạn chắc các pin vẫn thuộc đúng mô hình.</p><div className="hash-comparison"><span>Model hiện tại: {hashMismatch?.expected}</span><span>File JSON: {hashMismatch?.actual}</span></div><div className="actions"><button type="button" className="secondary-button" onClick={() => setPendingImport(null)}>Hủy import</button><button type="button" className="primary-button" disabled={working} onClick={() => void runImport(pendingImport, true)}>Nhập dù khác model</button></div></Dialog>}
+    {pendingImport && <Dialog title="Model trong file JSON không khớp" onClose={() => setPendingImport(null)}><p className="modal__intro">File JSON được xuất từ một file 3D khác, thường là bản cũ hơn của model. Nên <strong>nhập thành bản sao mới</strong>: các pin được tạo với ID mới nên không trùng ID, và model cũ giữ nguyên pin của nó. Chỉ <strong>ghi đè (giữ ID)</strong> nếu bạn chắc các pin thuộc đúng model đang mở.</p><div className="hash-comparison"><span>Model hiện tại: {hashMismatch?.expected}</span><span>File JSON: {hashMismatch?.actual}</span></div><div className="actions"><button type="button" className="secondary-button" onClick={() => setPendingImport(null)}>Hủy import</button><button type="button" className="secondary-button" disabled={working} onClick={() => void runImport(pendingImport, 'FORCE_HASH_MISMATCH')}>Ghi đè (giữ ID)</button><button type="button" className="primary-button" disabled={working} onClick={() => void runImport(pendingImport, 'CLONE_AS_NEW')}>Nhập thành bản sao mới</button></div></Dialog>}
 
-    {importErrors && <Dialog title="File JSON có lỗi" onClose={() => setImportErrors(null)}><p className="modal__intro">Chưa nhập pin nào. Hãy sửa các dòng sau rồi thử lại:</p><ul className="error-list">{importErrors.map((item) => <li key={`${item.index}-${item.annotationId}`}>{importErrorText(item)}</li>)}</ul></Dialog>}
+    {importErrors && <Dialog title="File JSON có lỗi" onClose={() => setImportErrors(null)}><p className="modal__intro">Chưa nhập pin nào. Hãy sửa các dòng sau rồi thử lại:</p><ul className="error-list">{importErrors.map((item, errorIndex) => <li key={`${errorIndex}-${item.index}-${item.annotationId}`}>{importErrorText(item)}</li>)}</ul></Dialog>}
 
-    {showUpload && <Dialog title="Tải mô hình 3D" onClose={closeUploadDialog}><form aria-busy={isUploadingModel} onSubmit={(event) => void uploadModel(event)}><p className="modal__intro">File được gửi trực tiếp tới kho lưu trữ qua URL do API cấp.</p><label className="form-field">Chọn tệp .glb hoặc .gltf<input type="file" disabled={isUploadingModel} accept=".glb,.gltf,model/gltf-binary,model/gltf+json" onChange={(event) => setUploadFile(event.target.files?.[0] ?? null)} /></label>{uploadError && <p className="form-error" role="alert">{uploadError}</p>}{isUploadingModel && <div className="upload-progress" role="progressbar" aria-label="Tiến độ tải mô hình 3D" aria-valuemin={0} aria-valuemax={100} aria-valuenow={uploadProgress}><span style={{ width: `${uploadProgress}%` }} /></div>}<div className="actions"><button type="button" className="secondary-button" onClick={closeUploadDialog}>Hủy</button><button type="submit" className="primary-button" disabled={working || !uploadFile}>{isUploadingModel ? `${uploadProgress}%` : 'Tải lên'}</button></div></form></Dialog>}
+    {showUpload && <Dialog title="Tải mô hình 3D" onClose={closeUploadDialog}><form aria-busy={isUploadingModel} onSubmit={(event) => void uploadModel(event)}>
+      <p className="modal__intro">File được gửi trực tiếp tới kho lưu trữ qua URL do API cấp.</p>
+      <label className="form-field">Chọn tệp .glb hoặc .gltf<input type="file" disabled={isUploadingModel} accept=".glb,.gltf,model/gltf-binary,model/gltf+json" onChange={(event) => setUploadFile(event.target.files?.[0] ?? null)} /></label>
+      <fieldset className="choice-group" disabled={isUploadingModel}>
+        <legend>Kiểu tải lên</legend>
+        <RadioCard name={uploadModeName} title="Mô hình mới" hint="Độc lập, chưa có pin." checked={uploadMode === 'NEW_MODEL'} onSelect={() => setUploadMode('NEW_MODEL')} />
+        <RadioCard name={uploadModeName} title="Cập nhật model hiện tại" hint={activeModelName} checked={uploadMode === 'REVISION'} onSelect={() => setUploadMode('REVISION')} />
+      </fieldset>
+      {uploadMode === 'REVISION' && <>
+        <fieldset className="choice-group" disabled={isUploadingModel}>
+          <legend>Phạm vi cập nhật</legend>
+          <RadioCard name={revisionScopeName} title="Cập nhật chung (Global)" hint="Không gắn riêng góp ý nào; hiển thị trong mọi pin chưa lưu trữ của bản mới."
+            checked={revisionScope === 'GLOBAL'} onSelect={() => setRevisionScope('GLOBAL')} />
+          <RadioCard name={revisionScopeName} title="Cập nhật theo góp ý" disabled={carryOverCandidates.length === 0}
+            hint={carryOverCandidates.length === 0 ? 'Model hiện tại không có pin Đang mở / Đang xử lý.' : 'Chọn một hoặc nhiều pin mà bản mới đã chỉnh sửa.'}
+            checked={revisionScope === 'ANNOTATIONS'} onSelect={() => setRevisionScope('ANNOTATIONS')} />
+        </fieldset>
+        {revisionScope === 'ANNOTATIONS' && <fieldset className="revision-pins" disabled={isUploadingModel}>
+          <legend className="sr-only">Góp ý được chỉnh sửa trong bản mới</legend>
+          <div className="revision-pins__bar">
+            <span role="status">Đã chọn {chosenRevisionPinIds.length}/{carryOverCandidates.length} góp ý</span>
+            <button type="button" className="text-button" onClick={() => setSelectedRevisionPinIds(new Set(carryOverCandidates.map(({ pin }) => pin.id)))}>Chọn tất cả</button>
+            <button type="button" className="text-button" onClick={() => setSelectedRevisionPinIds(new Set())}>Bỏ chọn</button>
+          </div>
+          <div className="revision-pins__list">
+            {carryOverCandidates.map(({ pin, number }) => <label key={pin.id} className="revision-pins__row" data-pin-status={pin.status}>
+              <input type="checkbox" checked={selectedRevisionPinIds.has(pin.id)} onChange={() => toggleRevisionPin(pin.id)} />
+              <span className="pin-index">#{number}</span>
+              <span className="pin-dot" title={statusLabels[pin.status]} /><span className="sr-only">{statusLabels[pin.status]}</span>
+              <span className="revision-pins__title" title={annotationTitle(pin)}>{annotationTitle(pin)}</span>
+              {pin.meshName && <span className="revision-pins__mesh" title={pin.meshName}>{pin.meshName}</span>}
+            </label>)}
+          </div>
+          <p className="revision-pins__note">Mọi pin Đang mở / Đang xử lý được chuyển sang bản mới; các pin đã chọn được gắn với bản cập nhật này.</p>
+        </fieldset>}
+        <div className="form-field">
+          <label htmlFor={`${revisionSummaryCountId}-input`}>Ghi chú thay đổi</label>
+          <textarea id={`${revisionSummaryCountId}-input`} rows={2} maxLength={MAX_MODEL_REVISION_SUMMARY_LENGTH} required disabled={isUploadingModel} aria-describedby={revisionSummaryCountId}
+            value={revisionSummary} onChange={(event) => setRevisionSummary(event.target.value)} placeholder="Mô tả ngắn chỉnh sửa trong bản 3D mới..." />
+          <span className="form-field__count" id={revisionSummaryCountId}>{revisionSummary.trim().length}/{MAX_MODEL_REVISION_SUMMARY_LENGTH}</span>
+        </div>
+        {revisionScope === 'GLOBAL' && carryOverCandidates.length > 0 && <label className="check-field">
+          <input type="checkbox" checked={carryOverOpenPins} disabled={isUploadingModel} aria-describedby={carryOverHintId} onChange={(event) => setCarryOverOpenPins(event.target.checked)} />
+          <span>{`Chuyển tiếp ${carryOverCandidates.length} pin chưa đóng sang bản mới`}<small id={carryOverHintId}>Các pin được sao chép với ID mới; model hiện tại giữ nguyên để đối chiếu.</small></span>
+        </label>}
+      </>}
+      {uploadError && <p className="form-error" role="alert">{uploadError}</p>}
+      {isUploadingModel && <div className="upload-progress" role="progressbar" aria-label="Tiến độ tải mô hình 3D" aria-valuemin={0} aria-valuemax={100} aria-valuenow={uploadProgress}><span style={{ width: `${uploadProgress}%` }} /></div>}
+      <div className="actions"><button type="button" className="secondary-button" onClick={closeUploadDialog}>Hủy</button><button type="submit" className="primary-button" disabled={working || !uploadFile || revisionIncomplete}>{isUploadingModel ? `${uploadProgress}%` : 'Tải lên'}</button></div>
+    </form></Dialog>}
   </div>;
 }

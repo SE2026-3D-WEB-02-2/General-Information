@@ -64,13 +64,15 @@ export interface AnnotationDomainSnapshot {
 | `/api/v1/auth/me` | `GET` | — | `200 OK`: `UserSummary` (không bao giờ chứa `password_hash`) | Authenticated (Bearer JWT) |
 | `/api/v1/models` | `GET` | — | `200 OK`: `ListModelsResponseDto { items }` (chỉ model `READY`, mới nhất trước, mỗi model kèm presigned `downloadUrl`) | Authenticated (Bearer JWT) |
 | `/api/v1/models/:id` | `GET` | — | `200 OK`: `ModelSummaryDto` (kèm presigned `downloadUrl` mới khi `status = 'READY'`) | Authenticated (Bearer JWT) |
+| `/api/v1/models/:modelId/revisions` | `GET` | — | `200 OK`: `ListModelRevisionsResponseDto { items }` (mới nhất trước) | Authenticated |
+| `/api/v1/models/:modelId/revisions` | `POST` | `CreateModelRevisionRequestDto { scope: 'GLOBAL' \| 'ANNOTATIONS', summary, sourceModelId?, addressedAnnotationIds?, sourceAnnotationIds? }` | `201 Created`: `ModelRevisionSummaryDto` | Authenticated (xem quy tắc và mã lỗi ở Mục 5) |
 | `/api/v1/models/:modelId/annotations` | `GET` | `ListAnnotationsQueryDto { status?, cursor?, limit=50, updatedAfter? }` | `200 OK`: `PaginatedAnnotationsResponseDto { items, nextCursor, totalCount, serverTime }` | Authenticated (`REVIEWER`, `PROJECT_LEAD`) |
 | `/api/v1/models/:modelId/annotations` | `POST` | `CreateAnnotationRequestDto { position, normal, cameraState, meshName?, initialComment }` | `201 Created`: `AnnotationDomainSnapshot` (`version = 1`, kèm comment đầu tiên) | Authenticated |
 | `/api/v1/annotations/:id/comments` | `POST` | `CreateCommentRequestDto { content }` | `201 Created`: `AnnotationDomainSnapshot` (tự động tăng `version = version + 1`) | Authenticated (trừ khi `ARCHIVED`) |
 | `/api/v1/annotations/:id` | `PATCH` | `PatchAnnotationRequestDto { expectedVersion, status?, position?, normal?, cameraState? }` | `200 OK`: `AnnotationDomainSnapshot` (`version = expectedVersion + 1`) | Authenticated (`ARCHIVED` chỉ dành cho Author hoặc `PROJECT_LEAD`) |
 | `/api/v1/annotations/:id` | `DELETE` | — | `200 OK`: `{ deletedId }` | Chỉ Author hoặc `PROJECT_LEAD` (`403 FORBIDDEN_OPERATION` nếu không có quyền) |
 | `/api/v1/models/:modelId/export` | `GET` | — | `200 OK`: `ExportFileV1` | Authenticated |
-| `/api/v1/models/:modelId/import` | `POST` | `ImportAnnotationsRequestDto { mode?: 'STRICT' \| 'FORCE_HASH_MISMATCH', payload: ExportFileV1 }` | `201 Created`: `ImportAnnotationsResponseDto { importedCount, annotations }` | Authenticated (`REVIEWER` chỉ được ghi đè pin do mình tạo và mọi comment mới được gắn `authorId`/`authorName` của actor; `PROJECT_LEAD` được phép khôi phục nguyên bản) |
+| `/api/v1/models/:modelId/import` | `POST` | `ImportAnnotationsRequestDto { mode?: 'STRICT' \| 'FORCE_HASH_MISMATCH' \| 'CLONE_AS_NEW', payload: ExportFileV1 }` | `201 Created`: `ImportAnnotationsResponseDto { importedCount, annotations }` | Authenticated (`REVIEWER` chỉ được ghi đè pin do mình tạo và mọi comment mới được gắn `authorId`/`authorName` của actor; `PROJECT_LEAD` được phép khôi phục nguyên bản; `CLONE_AS_NEW` luôn tạo bản sao mới với `id` mới và `version = 1`, xem Mục 5) |
 | `/api/v1/models/upload-url` | `POST` | `RequestModelUploadUrlDto { fileName, fileSize, fileHash, contentType? }` | `201 Created`: `PresignedUploadResponseDto` | Authenticated (`400 VALIDATION_FAILED` nếu tên/đuôi file không phải `.glb`/`.gltf`, `fileSize <= 0` hoặc `> 500 MiB`, hoặc `fileHash` không phải SHA-256 64 ký tự hex) |
 | `/api/v1/models/:modelId/confirm` | `POST` | `ConfirmModelUploadDto { fileSize, fileHash }` | `200 OK`: `ModelSummaryDto` (`status = 'READY'`) | Chủ sở hữu upload hoặc `PROJECT_LEAD` (`403 FORBIDDEN_OPERATION` nếu không có quyền) |
 | `/metrics`, `/api/v1/metrics` | `GET` | — | `200 OK`: `OperationalTelemetryDto` | **`PROJECT_LEAD`** (Bearer JWT) hoặc header `x-internal-token` khớp `INTERNAL_ADMIN_TOKEN` (`401 UNAUTHORIZED` / `403 FORBIDDEN_OPERATION`) |
@@ -169,3 +171,29 @@ Mọi phản hồi lỗi (`400`, `401`, `403`, `404`, `409`, `422`) đều tuân
      * **Mã lỗi:** `reasonCode` gồm mọi `PolicyReasonCode` (trong đó có `INVALID_POSITION_VECTOR`) và các mã riêng của Import. Riêng `position`/`normal` sai cấu trúc trong file Import được báo là `INVALID_SCHEMA`.
    * Bước 3 (Phạm vi model & trùng id): Nếu `id` của một Annotation trong file đã tồn tại nhưng thuộc **model khác**, toàn bộ Import bị hủy với `422 IMPORT_VALIDATION_FAILED`, `reasonCode: 'ANNOTATION_ID_OWNED_BY_OTHER_MODEL'`. Import không bao giờ ghi đè dữ liệu của model khác. Nếu cùng một `id` xuất hiện nhiều lần trong file, mỗi lần lặp lại (từ lần thứ 2) báo `reasonCode: 'DUPLICATE_ANNOTATION_ID'` và toàn bộ Import bị hủy. `id` của comment cũng được kiểm tra, thống nhất trên **cả hai** repository PostgreSQL và InMemory: trùng `id` comment trong cùng file báo `reasonCode: 'DUPLICATE_COMMENT_ID'`; `id` comment đã thuộc Annotation khác báo `reasonCode: 'COMMENT_ID_OWNED_BY_OTHER_ANNOTATION'`; cả hai đều hủy toàn bộ Import.
    * Bước 4 (Version đơn điệu): Import là một thao tác ghi. Annotation **đã tồn tại** trong model nhận `version = version_hiện_tại + 1` (bỏ qua `version` trong file) → client đang giữ bản cũ sẽ nhận `409` khi PATCH. Annotation **mới** giữ nguyên `version` trong file. Client sau khi Import thành công nên **tải lại danh sách** của model thay vì xoá store, vì Import chỉ thêm/ghi đè theo `id`, không xoá Annotation không có trong file.
+   * **Chuyển Annotation sang bản model mới (`mode: 'CLONE_AS_NEW'`):** Dùng khi đã tải lên một phiên bản `.glb` mới (một model khác) và muốn mang theo các pin của phiên bản cũ. Export từ model cũ rồi Import vào model mới với chế độ này:
+     * Bỏ qua kiểm tra `fileHash` (Bước 1). Vẫn kiểm tra All-or-Nothing như Bước 2 (`validateExportPayload`) và vẫn báo `DUPLICATE_ANNOTATION_ID` nếu file lặp `id` Annotation.
+     * Mọi Annotation và comment nhận **UUID mới**; Annotation có `version = 1`, `createdAt = updatedAt =` thời điểm Import. Giữ nguyên `status`, `position`, `normal`, `cameraState`, `meshName`, cùng `content` và `createdAt` của comment.
+     * Server không tra cứu hay sửa dữ liệu đang lưu theo `id` trong file, nên không phát sinh `ANNOTATION_ID_OWNED_BY_OTHER_MODEL`, `COMMENT_ID_OWNED_BY_OTHER_ANNOTATION`, `DUPLICATE_COMMENT_ID`, `ANNOTATION_ARCHIVED_IMMUTABLE`, `SPATIAL_LOCKED_WHEN_RESOLVED` hay `403`; pin của model nguồn giữ nguyên.
+     * Tác giả: `REVIEWER` trở thành tác giả của mọi pin và comment được sao chép; `PROJECT_LEAD` giữ nguyên `authorId`/`authorName` trong file. Trên PostgreSQL, tác giả không tồn tại báo `422` với `reasonCode: 'UNKNOWN_AUTHOR_ID'`. `annotationId` trong `itemErrors` luôn là `id` trong file.
+     * Mỗi bản sao phát `annotation:created` tới room của model đích và ghi audit `CREATED` (`0 → 1`).
+     * Không idempotent: Import cùng một file hai lần tạo ra hai bộ bản sao. Tọa độ không được chiếu lại lên bề mặt mới, nên cần rà lại pin nếu hình học thay đổi.
+3. **Bản sửa đổi model (Model Revision):**
+   * Mỗi revision ghi lại một lần sửa trên model `:modelId`, kèm `summary` (1–500 ký tự sau khi cắt khoảng trắng). Model có thể khai báo `sourceModelId` là model mà nó kế thừa.
+   * **Phạm vi (`scope`):**
+     * `GLOBAL`: áp dụng cho cả model. Server bỏ qua `addressedAnnotationIds`/`sourceAnnotationIds` và luôn trả `addressedAnnotationIds: []`.
+     * `ANNOTATIONS`: xử lý một hoặc nhiều pin cụ thể. `addressedAnnotationIds` bắt buộc có ít nhất 1 `id`; `id` trùng được gộp lại, giữ lần xuất hiện đầu tiên. Một pin có thể thuộc nhiều revision và ngược lại (quan hệ n-n).
+   * **`sourceAnnotationIds` (tùy chọn):** `id` các pin gốc, ghép với `addressedAnnotationIds` **theo chỉ số** nên phải cùng độ dài. Pin gốc phải tồn tại, và phải thuộc `sourceModelId` nếu có gửi trường này. Khi một pin gốc bị xóa về sau, Server bỏ hẳn trường này khỏi response vì phép ghép không còn đủ.
+   * **`ARCHIVED` là bất biến:** không thể tạo revision nhắm vào pin `ARCHIVED`, và pin `ARCHIVED` không hiển thị bất kỳ revision nào, kể cả `GLOBAL`.
+   * **Hiển thị trên từng pin:** Client bắt buộc dùng `filterRevisionsForAnnotation(revisions, annotation)` trong `@spriter/shared`, không tự viết lại quy tắc (R6).
+   * **Đánh số (`revisionNumber`):** có `sourceModelId` thì bằng `max(1, số lớn nhất của model nguồn và model đích) + 1` (bản kế thừa đầu tiên là Rev #2); không có thì bằng số lớn nhất của model đích `+ 1`. Số này để hiển thị, không phải khóa duy nhất: hai request đồng thời có thể nhận cùng một số. Luôn dùng `id` để định danh.
+   * **Thứ tự:** `addressedAnnotationIds` là một tập hợp. Thứ tự trong `GET` có thể khác lúc tạo, nhưng cặp với `sourceAnnotationIds` luôn khớp theo chỉ số.
+   * **Xóa dữ liệu (PostgreSQL):** xóa pin sẽ gỡ pin khỏi các revision nhưng giữ lại revision; xóa model sẽ xóa các revision của model đó; xóa model nguồn chỉ làm mất `sourceModelId`.
+   * **Mã lỗi:**
+
+     | Trường hợp | Phản hồi |
+     | :--- | :--- |
+     | `:modelId` hoặc `sourceModelId` không tồn tại | `404 MODEL_NOT_FOUND` |
+     | `scope` hoặc `summary` không hợp lệ; `sourceModelId` không phải chuỗi; `addressedAnnotationIds` rỗng hoặc sai kiểu; `sourceAnnotationIds` sai kiểu hoặc khác độ dài | `400 VALIDATION_FAILED` |
+     | Pin không tồn tại hoặc thuộc model khác; pin gốc không hợp lệ | `422 VALIDATION_FAILED` |
+     | Có pin đang `ARCHIVED` | `422 ANNOTATION_ARCHIVED_IMMUTABLE` |

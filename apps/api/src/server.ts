@@ -71,6 +71,7 @@ export async function createRuntimeSpriterApp(
     annotationRepo: storage.annotationRepo,
     userRepo: storage.userRepo,
     modelRepo: storage.modelRepo,
+    modelRevisionRepo: storage.modelRevisionRepo,
     recordPublishedHistory,
     internalAdminToken: options?.internalAdminToken,
     onClose: () => storage.close(),

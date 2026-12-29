@@ -6,7 +6,11 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { Raycaster, Vector3 } from 'three';
 import { createServer } from 'vite';
-import type { AnnotationDomainSnapshot, AuthSessionResponseDto, ModelSummaryDto, RoomJoinAck, RoomJoinPayload, ServerRealtimeEvent } from '@spriter/shared';
+import {
+  type AnnotationDomainSnapshot, type AuthSessionResponseDto, type CreateModelRevisionRequestDto, MAX_MODEL_REVISION_SUMMARY_LENGTH,
+  type ModelRevisionSummaryDto, type ModelSummaryDto, type RoomJoinAck, type RoomJoinPayload, type ServerRealtimeEvent,
+  filterRevisionsForAnnotation,
+} from '@spriter/shared';
 import { AnnotationWorkspaceStore } from '../src/app/annotation-store.ts';
 import { FakeWorkspaceApi } from '../src/adapters/fake-workspace-api.ts';
 import { ApiClientError, HttpAnnotationApi } from '../src/adapters/http-annotation-api.ts';
@@ -14,15 +18,20 @@ import { createModelDownloadFetch } from '../src/adapters/model-download.ts';
 import { ModelUploadService, uploadBinaryWithProgress } from '../src/adapters/model-upload.ts';
 import { SocketRealtimeAdapter, type SocketLike } from '../src/adapters/socket-realtime-adapter.ts';
 import { AnnotationThreadPanelController } from '../src/features/annotations/AnnotationThreadController.ts';
+import { buildRevisionTargetIds, carryOverUnfinishedPins } from '../src/features/annotations/carry-over-pins.ts';
 import { trappedFocusTarget } from '../src/features/annotations/focus-trap.ts';
 import { importErrorText, parseImportFile } from '../src/features/annotations/import-file.ts';
 import { fetchLatestAnnotation } from '../src/features/annotations/latest-annotation.ts';
 import { loadModelAnnotations } from '../src/features/annotations/load-annotations.ts';
-import { mergeModels } from '../src/features/annotations/model-list.ts';
+import { mergeModels, needsModelSwitcher } from '../src/features/annotations/model-list.ts';
 import {
   annotationListMessage, avatarTone, computeFloatingCardPosition, countAnnotationsByStatus, initials, matchesAnnotationQuery,
   nextVisibleAnnotationId, shortDisplayName, workspaceShortcut,
 } from '../src/features/annotations/annotation-view.ts';
+import { latestTargetedRevision, revisionNotice, revisionScopeLabel } from '../src/features/annotations/model-revisions.ts';
+import {
+  clampSize, detailsHeightLimits, isTallDetails, resizeByKey, sidebarWidthLimits,
+} from '../src/features/annotations/panel-resize.ts';
 import type { WorkspaceApiPort } from '../src/features/annotations/workspace-ports.ts';
 import { FakeViewportBridge } from '../src/viewport/FakeViewportBridge.ts';
 import { createGltfLoader } from '../src/viewport/gltf-loader.ts';
@@ -655,7 +664,7 @@ describe('Stream C — user identity display', () => {
 describe('Stream C — floating pin cards', () => {
   const container = { width: 1000, height: 700 };
   const card = { width: 320, height: 250 };
-  const margin = { top: 64, bottom: 68, side: 18 };
+  const margin = { top: 64, bottom: 104, side: 18 };
   const place = (x: number, y: number) => computeFloatingCardPosition({ x, y }, container, card, margin);
 
   it('places the card 18px to the right of the pin, centred on it', () => {
@@ -666,9 +675,9 @@ describe('Stream C — floating pin cards', () => {
     assert.deepEqual(place(900, 350), { left: 900 - 18 - 320, top: 225, placement: 'left' });
   });
 
-  it('keeps the card clear of the top bar and the footer', () => {
+  it('keeps the card clear of the top bar, the footer and the 3D controls', () => {
     assert.deepEqual(place(300, 5), { left: 318, top: 64, placement: 'right' });
-    assert.deepEqual(place(300, 695), { left: 318, top: 700 - 250 - 68, placement: 'right' });
+    assert.deepEqual(place(300, 695), { left: 318, top: 700 - 250 - 104, placement: 'right' });
   });
 
   it('goes above or below the pin in a narrow viewer, and clamps to the side edges', () => {
@@ -685,7 +694,7 @@ describe('Stream C — floating pin cards', () => {
       for (let y = 0; y <= container.height; y += 25) {
         const { left, top } = place(x, y);
         assert.ok(left >= 18 && left <= 1000 - 320 - 18, `left at ${x},${y}`);
-        assert.ok(top >= 64 && top <= 700 - 250 - 68, `top at ${x},${y}`);
+        assert.ok(top >= 64 && top <= 700 - 250 - 104, `top at ${x},${y}`);
         const covered = x > left && x < left + 320 && y > top && y < top + 250;
         assert.equal(covered, false, `pin covered at ${x},${y}`);
       }
@@ -807,6 +816,16 @@ describe('Stream C — several models', () => {
     const merged = mergeModels([model('a'), model('b')], [model('b', { name: 'new.glb' }), model('c', { status: 'UPLOAD_PENDING' })]);
     assert.deepEqual(merged.map((item) => item.name), ['a.glb', 'new.glb']);
   });
+
+  it('the switcher is shown when there is another model to open, also when the only one is not the active one', () => {
+    const [a, b] = ['a', 'b'].map((id): ModelSummaryDto => ({
+      id, name: `${id}.glb`, storageKey: id, fileSize: 1, fileHash: 'h', status: 'READY', uploadedBy: 'u', createdAt: base.updatedAt,
+    }));
+    assert.equal(needsModelSwitcher([], 'a'), false);
+    assert.equal(needsModelSwitcher([a!], 'a'), false);
+    assert.equal(needsModelSwitcher([b!], 'a'), true);
+    assert.equal(needsModelSwitcher([a!, b!], 'a'), true);
+  });
 });
 
 describe('Stream C — import and pagination of the demo API match the backend', () => {
@@ -862,6 +881,218 @@ describe('Stream C — import and pagination of the demo API match the backend',
     assert.deepEqual(second.items.map((pin) => pin.id), ['ann-demo-2']);
     const since = second.items[0]!.updatedAt;
     assert.deepEqual((await api.listAnnotations(modelId, { updatedAfter: since })).items.map((pin) => pin.id), ['ann-demo-2']);
+  });
+});
+
+describe('Stream C — copying pins to another revision of the model', () => {
+  it('CLONE_AS_NEW copies the pins with fresh IDs at version 1, and leaves the source model untouched', async () => {
+    const api = new FakeWorkspaceApi();
+    const next = await uploadDemoModel(api, 'v2.glb', '2'.repeat(64));
+    const payload = await api.exportAnnotations(modelId);
+    payload.annotations.push({ ...payload.annotations[2]!, id: 'archived', status: 'ARCHIVED' });
+    const before = await api.exportAnnotations(modelId);
+
+    // No hash mismatch, and no error about pins that belong to model A, are archived or are resolved.
+    const result = await api.importAnnotations(next.id, { mode: 'CLONE_AS_NEW', payload });
+    assert.equal(result.importedCount, 4);
+    const oldIds = new Set(payload.annotations.flatMap((pin) => [pin.id, ...pin.comments.map((comment) => comment.id)]));
+    const newIds = result.annotations.flatMap((pin) => [pin.id, ...pin.comments.map((comment) => comment.id)]);
+    assert.equal(new Set(newIds).size, oldIds.size + 1, 'the archived pin shares its comment with its original');
+    assert.ok(newIds.every((id) => !oldIds.has(id)));
+    for (const [index, copy] of result.annotations.entries()) {
+      const original = payload.annotations[index]!;
+      assert.deepEqual([copy.modelId, copy.version, copy.createdAt], [next.id, 1, copy.updatedAt]);
+      assert.ok(copy.createdAt! > original.updatedAt);
+      for (const key of ['status', 'position', 'normal', 'cameraState', 'meshName', 'authorId'] as const) assert.deepEqual(copy[key], original[key]);
+      assert.deepEqual(copy.comments.map((comment) => [comment.content, comment.createdAt, comment.annotationId]),
+        original.comments.map((comment) => [comment.content, comment.createdAt, copy.id]));
+    }
+    assert.equal((await api.listAnnotations(next.id)).totalCount, 4);
+    assert.deepEqual((await api.exportAnnotations(modelId)).annotations, before.annotations);
+
+    await api.importAnnotations(modelId, { mode: 'CLONE_AS_NEW', payload: before });
+    assert.equal((await api.listAnnotations(modelId)).totalCount, 6, 'on its own model it adds copies too');
+  });
+
+  it('CLONE_AS_NEW writes nothing when one pin is invalid or appears twice', async () => {
+    const api = new FakeWorkspaceApi();
+    const next = await uploadDemoModel(api, 'v2.glb', '2'.repeat(64));
+    const payload = await api.exportAnnotations(modelId);
+    const [first] = payload.annotations;
+    const clone = (annotations: AnnotationDomainSnapshot[]) =>
+      api.importAnnotations(next.id, { mode: 'CLONE_AS_NEW', payload: { ...payload, annotations } });
+    await assert.rejects(clone([first!, first!]), importReasons('DUPLICATE_ANNOTATION_ID'));
+    await assert.rejects(clone([first!, { ...base, id: 'bad', normal: [0, 5, 0] }]), importReasons('INVALID_UNIT_NORMAL_VECTOR'));
+    await assert.rejects(clone([first!, { ...base, id: 'bad', status: 'RESOLVED', comments: [] }]), importReasons('MISSING_RESOLUTION_COMMENT'));
+    assert.equal((await api.listAnnotations(next.id)).totalCount, 0);
+  });
+
+  it('carries over only the open and in-progress pins, and calls no import when there are none or it is cancelled', async () => {
+    const api = new FakeWorkspaceApi();
+    const next = await uploadDemoModel(api, 'v2.glb', '2'.repeat(64));
+    const nothing = { importedCount: 0, idMap: new Map() };
+    assert.deepEqual(await carryOverUnfinishedPins(api, modelId, next.id, () => true), nothing);
+    assert.equal((await api.listAnnotations(next.id)).totalCount, 0);
+
+    const { importedCount, idMap } = await carryOverUnfinishedPins(api, modelId, next.id);
+    assert.equal(importedCount, 2);
+    const { items } = await api.listAnnotations(next.id);
+    assert.deepEqual(items.map((pin) => pin.status).sort(), ['IN_PROGRESS', 'OPEN']);
+    assert.equal((await api.listAnnotations(modelId)).totalCount, 3);
+
+    // Each source pin is mapped to its own copy, and closed pins are not mapped.
+    assert.deepEqual([...idMap.keys()].sort(), ['ann-demo-1', 'ann-demo-2']);
+    const meshById = new Map(items.map((pin) => [pin.id, pin.meshName]));
+    assert.equal(meshById.get(idMap.get('ann-demo-1')!), 'Body_Tower');
+    assert.equal(meshById.get(idMap.get('ann-demo-2')!), 'Roof_Wing');
+
+    const empty = await uploadDemoModel(api, 'empty.glb', '3'.repeat(64));
+    const importAnnotations = async () => assert.fail('nothing to import');
+    assert.deepEqual(await carryOverUnfinishedPins({
+      exportAnnotations: (id) => api.exportAnnotations(id), importAnnotations,
+    }, empty.id, next.id), nothing);
+  });
+
+  it('pairs the chosen source pins with their copies, and leaves out pins that were not carried over', () => {
+    const idMap = new Map([['old-1', 'new-1'], ['old-2', 'new-2'], ['old-3', 'new-3']]);
+    assert.deepEqual(buildRevisionTargetIds(new Set(['old-3', 'closed-meanwhile', 'old-1']), idMap), {
+      addressedAnnotationIds: ['new-3', 'new-1'], sourceAnnotationIds: ['old-3', 'old-1'],
+    });
+    assert.deepEqual(buildRevisionTargetIds(['gone'], idMap), { addressedAnnotationIds: [], sourceAnnotationIds: [] });
+  });
+});
+
+const revision = (over: Partial<ModelRevisionSummaryDto> = {}): ModelRevisionSummaryDto => ({
+  id: 'rev', modelId, revisionNumber: 2, scope: 'GLOBAL', summary: 'Làm lại lưới.', authorId: 'user-3d-huy',
+  authorName: 'Hoàng Đức Huy', addressedAnnotationIds: [], createdAt: '2026-10-25T00:00:00.000Z', ...over,
+});
+
+describe('Stream C — model revisions', () => {
+  it('the HTTP adapter reads and creates revisions of the encoded model', async () => {
+    const calls: Array<{ url: string; method: string; body: unknown; auth: string | null }> = [];
+    const api = new HttpAnnotationApi('http://api.local', async (url, init) => {
+      calls.push({
+        url: String(url), method: init?.method ?? 'GET', body: init?.body && JSON.parse(String(init.body)),
+        auth: new Headers(init?.headers).get('Authorization'),
+      });
+      return init?.method === 'POST' ? Response.json(revision(), { status: 201 }) : Response.json({ items: [revision()] });
+    });
+    api.setAccessToken('token');
+    const body: CreateModelRevisionRequestDto = { sourceModelId: 'old', scope: 'GLOBAL', summary: 'Làm lại lưới.' };
+    assert.deepEqual(await api.listModelRevisions('model/1'), { items: [revision()] });
+    assert.deepEqual(await api.createModelRevision('model/1', body), revision());
+    const url = 'http://api.local/api/v1/models/model%2F1/revisions';
+    assert.deepEqual(calls, [
+      { url, method: 'GET', body: undefined, auth: 'Bearer token' },
+      { url, method: 'POST', body, auth: 'Bearer token' },
+    ]);
+  });
+
+  it('the demo API creates GLOBAL, one-pin and many-pin revisions, numbers them and lists the newest first', async () => {
+    const api = new FakeWorkspaceApi();
+    const next = await uploadDemoModel(api, 'v2.glb', '2'.repeat(64));
+    assert.deepEqual(await api.listModelRevisions(next.id), { items: [] });
+    const { idMap } = await carryOverUnfinishedPins(api, modelId, next.id);
+
+    const global = await api.createModelRevision(next.id, {
+      sourceModelId: modelId, scope: 'GLOBAL', summary: '  Làm lại lưới.  ', addressedAnnotationIds: ['ignored'],
+    });
+    assert.deepEqual([global.modelId, global.sourceModelId, global.revisionNumber, global.summary, global.authorName, global.addressedAnnotationIds],
+      [next.id, modelId, 2, 'Làm lại lưới.', 'Hồ Trọng Hiếu', []], 'a derived model starts at Rev #2');
+    assert.ok(!('sourceAnnotationIds' in global));
+
+    const onePin = buildRevisionTargetIds(['ann-demo-1'], idMap);
+    const single = await api.createModelRevision(next.id, { sourceModelId: modelId, scope: 'ANNOTATIONS', summary: 'Sửa khe.', ...onePin });
+    assert.deepEqual([single.revisionNumber, single.addressedAnnotationIds, single.sourceAnnotationIds], [3, [idMap.get('ann-demo-1')], ['ann-demo-1']]);
+
+    // Repeated pins count once, and the pairs still match by index.
+    const many = buildRevisionTargetIds(['ann-demo-2', 'ann-demo-2', 'ann-demo-1'], idMap);
+    const multi = await api.createModelRevision(next.id, { scope: 'ANNOTATIONS', summary: 'Sửa cả hai.', ...many });
+    assert.equal(multi.revisionNumber, 4);
+    assert.deepEqual(multi.addressedAnnotationIds, [idMap.get('ann-demo-2'), idMap.get('ann-demo-1')]);
+    assert.deepEqual(multi.sourceAnnotationIds, ['ann-demo-2', 'ann-demo-1']);
+
+    assert.deepEqual((await api.listModelRevisions(next.id)).items, [multi, single, global]);
+    assert.deepEqual((await api.listModelRevisions(modelId)).items, []);
+    const third = await uploadDemoModel(api, 'v3.glb', '3'.repeat(64));
+    assert.equal((await api.createModelRevision(third.id, { sourceModelId: next.id, scope: 'GLOBAL', summary: 'v3' })).revisionNumber, 5);
+    assert.equal((await api.createModelRevision(modelId, { scope: 'GLOBAL', summary: 'v1' })).revisionNumber, 1);
+  });
+
+  it('the demo API refuses the revisions that the backend refuses, and stores none of them', async () => {
+    const api = new FakeWorkspaceApi();
+    const create = (over: Partial<CreateModelRevisionRequestDto>, id = modelId) =>
+      api.createModelRevision(id, { scope: 'ANNOTATIONS', summary: 'Sửa khe.', addressedAnnotationIds: ['ann-demo-1'], ...over });
+    await api.patchAnnotation('ann-demo-3', { expectedVersion: 3, status: 'ARCHIVED' });
+    const other = await uploadDemoModel(api, 'other.glb', '4'.repeat(64));
+
+    await assert.rejects(api.listModelRevisions('nope'), apiError(404, 'MODEL_NOT_FOUND'));
+    await assert.rejects(create({}, 'nope'), apiError(404, 'MODEL_NOT_FOUND'));
+    await assert.rejects(create({ sourceModelId: 'nope' }), apiError(404, 'MODEL_NOT_FOUND'));
+    for (const invalid of [
+      { summary: '   ' }, { summary: 'x'.repeat(MAX_MODEL_REVISION_SUMMARY_LENGTH + 1) }, { scope: 'PIN' as 'GLOBAL' },
+      { addressedAnnotationIds: [] }, { addressedAnnotationIds: undefined }, { sourceAnnotationIds: ['ann-demo-1', 'ann-demo-2'] },
+    ]) await assert.rejects(create(invalid), apiError(400, 'VALIDATION_FAILED'), JSON.stringify(invalid));
+    await assert.rejects(create({ addressedAnnotationIds: ['ann-demo-1', 'gone'] }), apiError(422, 'VALIDATION_FAILED'));
+    await assert.rejects(create({}, other.id), apiError(422, 'VALIDATION_FAILED'), 'a pin of another model');
+    await assert.rejects(create({ sourceAnnotationIds: ['gone'] }), apiError(422, 'VALIDATION_FAILED'));
+    await assert.rejects(create({ addressedAnnotationIds: ['ann-demo-1', 'ann-demo-3'] }), apiError(422, 'ANNOTATION_ARCHIVED_IMMUTABLE'));
+    assert.deepEqual(await api.listModelRevisions(modelId), { items: [] });
+
+    const longest = 'x'.repeat(MAX_MODEL_REVISION_SUMMARY_LENGTH);
+    assert.equal((await create({ summary: ` ${longest} ` })).summary, longest);
+  });
+
+  it('the pin list marks the newest targeted revision, never a GLOBAL one or an archived pin', () => {
+    const revisions = [
+      revision({ id: 'global', revisionNumber: 4 }),
+      revision({ id: 'new', revisionNumber: 3, scope: 'ANNOTATIONS', addressedAnnotationIds: [base.id, 'x'] }),
+      revision({ id: 'old', revisionNumber: 2, scope: 'ANNOTATIONS', addressedAnnotationIds: [base.id] }),
+    ];
+    assert.equal(latestTargetedRevision(revisions, base)?.id, 'new');
+    assert.equal(latestTargetedRevision(revisions, { ...base, id: 'other' }), undefined);
+    assert.equal(latestTargetedRevision(revisions, { ...base, status: 'ARCHIVED' }), undefined);
+    assert.deepEqual(revisions.map(revisionScopeLabel), ['Cập nhật chung', 'Cập nhật cho 2 góp ý', 'Cập nhật cho góp ý này']);
+  });
+
+  it('the notice after an upload names the revision, its scope and the carried-over pins', () => {
+    const targeted = (count: number) => revision({ scope: 'ANNOTATIONS', addressedAnnotationIds: Array.from({ length: count }, (_, i) => `p${i}`) });
+    assert.equal(revisionNotice(revision(), 0), 'Rev #2 đã sẵn sàng: cập nhật chung (Global).');
+    assert.equal(revisionNotice(revision(), 5), 'Rev #2 đã sẵn sàng: cập nhật chung (Global). Đã chuyển tiếp 5 pin chưa đóng.');
+    assert.equal(revisionNotice(targeted(1), 5), 'Rev #2 đã sẵn sàng: cập nhật cho 1 góp ý. Đã chuyển tiếp 5 pin chưa đóng.');
+    assert.equal(revisionNotice(targeted(3), 5), 'Rev #2 đã sẵn sàng: cập nhật cho 3 góp ý. Đã chuyển tiếp 5 pin chưa đóng.');
+  });
+});
+
+describe('Stream C — resizing the sidebar and the pin details', () => {
+  const { min, max, initial } = sidebarWidthLimits;
+
+  it('keeps the sidebar width between its limits', () => {
+    assert.deepEqual([min, max, initial], [340, 680, 448]);
+    assert.deepEqual([100, 500.4, 900].map((width) => clampSize(width, min, max)), [340, 500, 680]);
+  });
+
+  it('keeps 120px for the pin list, and at least 180px for the details even without room', () => {
+    assert.deepEqual(detailsHeightLimits(1000, 130), { min: 180, max: 750, initial: 560 });
+    assert.deepEqual(detailsHeightLimits(600, 130), { min: 180, max: 350, initial: 336 });
+    assert.deepEqual(detailsHeightLimits(300, 130), { min: 180, max: 180, initial: 180 });
+    assert.deepEqual(detailsHeightLimits(0, 0), { min: 180, max: 180, initial: 180 });
+  });
+
+  it('the size button knows whether the details are already tall', () => {
+    const limits = detailsHeightLimits(1000, 130);
+    assert.deepEqual([null, 300, 560, limits.max].map((height) => isTallDetails(height, limits)), [false, false, false, true]);
+  });
+
+  it('arrows move the splitter by 24px in the direction they point, Home/End go to the limits, Enter and 0 reset', () => {
+    const press = (key: string, axis: 'width' | 'height', size = 448, modifiers = {}) =>
+      resizeByKey({ key, altKey: false, ctrlKey: false, metaKey: false, ...modifiers }, axis, size, min, max);
+    assert.deepEqual(['ArrowLeft', 'ArrowRight', 'Home', 'End', 'Enter', '0'].map((key) => press(key, 'width')), [472, 424, 340, 680, 'reset', 'reset']);
+    assert.deepEqual(['ArrowUp', 'ArrowDown'].map((key) => press(key, 'height')), [472, 424]);
+    assert.deepEqual([press('ArrowLeft', 'width', 670), press('ArrowRight', 'width', 350)], [680, 340]);
+    for (const key of ['ArrowUp', 'ArrowDown', 'b', 'Tab']) assert.equal(press(key, 'width'), undefined);
+    assert.equal(press('ArrowLeft', 'height'), undefined);
+    assert.equal(press('0', 'width', 448, { ctrlKey: true }), undefined, 'browser zoom');
   });
 });
 
@@ -1067,7 +1298,7 @@ describe('Stream C — workspace markup', async () => {
     server: { middlewareMode: true, hmr: false, ws: false, watch: null }, optimizeDeps: { noDiscovery: true },
   });
   after(() => vite.close());
-  const { CollaborationWorkspace } = await vite.ssrLoadModule('/src/features/annotations/CollaborationWorkspace.tsx');
+  const { CollaborationWorkspace, RevisionHistory } = await vite.ssrLoadModule('/src/features/annotations/CollaborationWorkspace.tsx');
 
   function render(authorId: string, api: WorkspaceApiPort = new FakeWorkspaceApi()): string {
     const bridge = new FakeViewportBridge();
@@ -1098,6 +1329,69 @@ describe('Stream C — workspace markup', async () => {
     assert.equal(deleteButton(html), '');
     assert.doesNotMatch(html, /Chọn mô hình 3D/);
     assert.match(html, /<strong>turbine_housing_v1\.glb<\/strong>/);
+  });
+
+  it('the details heading shows the version of the selected pin, and MỚI while a new pin is being written', () => {
+    const bridge = new FakeViewportBridge();
+    const store = new AnnotationWorkspaceStore(bridge);
+    store.upsertSnapshot(base);
+    store.selectAnnotation(base.id, false);
+    const heading = () => renderToStaticMarkup(createElement(CollaborationWorkspace, {
+      api: new FakeWorkspaceApi(), store, bridge, modelId, mode: 'demo',
+    })).match(/<h3>Chi tiết pin<\/h3><span>(.*?)<\/span>/)?.[1];
+    assert.equal(heading(), 'v4');
+    bridge.emitSurfacePick({ position: [2, 0, 1], normal: [0, 1, 0], cameraState: base.cameraState });
+    assert.equal(heading(), 'MỚI');
+    store.clearPendingPick();
+    assert.equal(heading(), 'v4');
+    store.selectAnnotation(null, false);
+    assert.equal(heading(), '—');
+  });
+
+  it('both splitters are focusable separators with a name, a value and limits', () => {
+    const html = render('user-ui-hieu');
+    const handles = html.match(/<div[^>]*role="separator"[^>]*>/g) ?? [];
+    assert.equal(handles.length, 2);
+    const [width, height] = handles;
+    for (const part of ['aria-orientation="vertical"', 'aria-label="Thay đổi chiều rộng thanh Annotations"', 'aria-valuenow="448"', 'aria-valuemin="340"', 'aria-valuemax="680"', 'tabindex="0"']) {
+      assert.ok(width!.includes(part), part);
+    }
+    for (const part of ['aria-orientation="horizontal"', 'aria-label="Thay đổi chiều cao phần chi tiết pin"', 'aria-valuenow=', 'aria-valuemin="180"', 'aria-valuemax=', 'tabindex="0"']) {
+      assert.ok(height!.includes(part), part);
+    }
+  });
+
+  it('the details start open, with a button that hides them', () => {
+    const html = render('user-ui-hieu');
+    const toggle = html.match(/<button[^>]*aria-controls="pin-details-body"[^>]*>.*?<\/button>/)![0];
+    assert.match(toggle, /aria-expanded="true".*Ẩn<\/button>/);
+    assert.match(html, /<div id="pin-details-body" class="details-body">/, 'not hidden');
+    assert.match(html, /<div class="details-scroll">.*<\/div><form class="comment-form"/, 'the comment form is outside the scrolled part');
+  });
+
+  it('the revision history of a pin shows GLOBAL and its own revisions, and nothing for other or archived pins', () => {
+    const revisions = [
+      revision({ id: 'global', revisionNumber: 4 }),
+      revision({ id: 'own', revisionNumber: 3, scope: 'ANNOTATIONS', addressedAnnotationIds: [base.id], summary: '<b>Sửa khe</b>' }),
+      revision({ id: 'other', revisionNumber: 2, scope: 'ANNOTATIONS', addressedAnnotationIds: ['other'] }),
+    ];
+    const history = (pin: AnnotationDomainSnapshot) =>
+      renderToStaticMarkup(createElement(RevisionHistory, { revisions: filterRevisionsForAnnotation(revisions, pin) }));
+    const html = history(base);
+    assert.match(html, /^<section class="revision-history" aria-label="Lịch sử cập nhật mô hình">/);
+    assert.deepEqual([...html.matchAll(/data-revision-scope="(\w+)"/g)].map((match) => match[1]), ['GLOBAL', 'ANNOTATIONS']);
+    assert.match(html, /Cập nhật chung.*Rev #4.*Cập nhật cho góp ý này.*Rev #3.*&lt;b&gt;Sửa khe.*bởi Hoàng Đức Huy/s);
+    assert.equal(history({ ...base, status: 'ARCHIVED' }), '');
+    assert.doesNotMatch(render('user-ui-hieu'), /revision-history|revision-chip/, 'nothing before revisions are loaded');
+  });
+
+  it('the status filter is one row of buttons, with every status count and "Tất cả" pressed first', () => {
+    const html = render('user-ui-hieu');
+    assert.doesNotMatch(html, /<select/);
+    const pills = html.match(/<button[^>]*class="filter-pill"[^>]*>/g)!;
+    assert.deepEqual(pills.map((pill) => [pill.match(/aria-label="([^"]*)"/)![1], pill.includes('aria-pressed="true"')]), [
+      ['Tất cả: 1 pin', true], ['Đang mở: 0 pin', false], ['Đang xử lý: 1 pin', false], ['Đã giải quyết: 0 pin', false], ['Lưu trữ: 0 pin', false],
+    ]);
   });
 });
 

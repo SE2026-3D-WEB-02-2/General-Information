@@ -77,12 +77,13 @@ jobs:
       - name: Install workspace dependencies (lockfile-locked)
         run: npm ci
 
-      - name: Apply PostgreSQL migrations (0000_init.sql & 0001_audit_deleted_outcome.sql) on PostgreSQL 16
+      - name: Apply PostgreSQL migrations (0000_init.sql, 0001_audit_deleted_outcome.sql & 0002_model_revisions.sql) on PostgreSQL 16
         env:
           PGPASSWORD: spriter_dev_password
         run: |
           psql -h localhost -U spriter -d spriter_test -v ON_ERROR_STOP=1 -f apps/api/src/db/migrations/0000_init.sql
           psql -h localhost -U spriter -d spriter_test -v ON_ERROR_STOP=1 -f apps/api/src/db/migrations/0001_audit_deleted_outcome.sql
+          psql -h localhost -U spriter -d spriter_test -v ON_ERROR_STOP=1 -f apps/api/src/db/migrations/0002_model_revisions.sql
 
       - name: Run Live PostgreSQL 16 Repository & Concurrent OCC Integration Suite
         env:

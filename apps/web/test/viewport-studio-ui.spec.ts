@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { describe, it } from 'node:test';
 import { GridHelper, Matrix4, PerspectiveCamera } from 'three';
+import { CameraPoseTracker } from '../src/viewport/camera-pose-tracker.ts';
 import { type PinScreenPos, PinScreenReporter, projectPinToScreen } from '../src/viewport/pin-projection.ts';
 import { retainDisposable } from '../src/viewport/retain-disposable.ts';
 
@@ -168,6 +169,26 @@ describe('Pin hover and canvas signals (wiring that needs WebGL to run)', () => 
     assert.match(scene, /controls\.update\(delta\);\s*\}, -1\);/);
   });
 
+  it('HOVER-6 the pose tracker reports a move or a turn of the camera once, and nothing while it rests', () => {
+    const camera = new PerspectiveCamera();
+    const tracker = new CameraPoseTracker();
+    assert.equal(tracker.update(camera), false, 'nothing to compare the first pose with');
+    assert.equal(tracker.update(camera), false, 'at rest');
+    camera.position.z = 3;
+    assert.equal(tracker.update(camera), true, 'zoom');
+    assert.equal(tracker.update(camera), false, 'at rest again');
+    camera.rotateY(0.1);
+    assert.equal(tracker.update(camera), true, 'turn in place');
+    assert.equal(tracker.update(camera), false);
+  });
+
+  it('HOVER-7 a camera move under a still pointer clears the hover; the pose is tracked in every frame, also without a hover', () => {
+    const update = pinLayer.indexOf('const cameraMoved = cameraPose.update(camera);');
+    const bailOut = pinLayer.indexOf('if (hoveredPin.current === null) return;', update);
+    assert.ok(update >= 0 && bailOut > update);
+    assert.match(pinLayer.slice(bailOut), /^[^\n]*\n\s*if \(cameraMoved\) return setHover\(null\);/);
+  });
+
   it('SIGNAL-1 a click on the model body is reported once, never when a pin was hit or after an orbit', () => {
     const start = scene.indexOf('const onModelClick');
     const handler = scene.slice(start, scene.indexOf('handlePlacementClick(', start));
@@ -187,6 +208,17 @@ describe('Pin hover and canvas signals (wiring that needs WebGL to run)', () => 
     assert.match(pinLayer, /setDrag\(\{ index, moved: false,/);
     // Set only after session.move() accepted the travel.
     assert.match(pinLayer, /if \(!decision\) return;[\s\S]*moved: true, preview:/);
+  });
+
+  it('SIGNAL-4 a drag released near where it started is not a click on the pin; the next press is judged anew', () => {
+    assert.match(pinLayer, /const onUp = \(\) => \{[^}]*if \(drag\.session\.hasStarted\) pressCancelled\.current = true;\s*const end = drag\.session\.release\(\);/);
+    assert.match(pinLayer, /if \(pressCancelled\.current\) return;[\s\S]*bridge\.emitPinClick\(id\);/);
+    assert.match(pinLayer, /onPointerDown=\{\(e\) => \{\s*pressCancelled\.current = false;/);
+  });
+
+  it('SIGNAL-5 outside the canvas there is no surface to drop a pin on, even where the model goes on past its edge', () => {
+    assert.match(pinLayer, /const overCanvas = Math\.abs\(ndc\.x\) <= 1 && Math\.abs\(ndc\.y\) <= 1;/);
+    assert.match(pinLayer, /const hit = overCanvas \? raycaster\.intersectObject\(model, true\)\[0\] : undefined;/);
   });
 });
 
@@ -306,6 +338,10 @@ describe('main.tsx connects the canvas and the workspace', () => {
   it('WIRE-2 placing a pin closes the popover, and a pin clicked meanwhile does not open it for the new pin', () => {
     assert.match(main, /if \(!bridge\.getSnapshot\(\)\.placementMode\) return;\s*setPinPopoverOpen\(false\);\s*setCanvasHoveredPin\(null\);/);
     assert.match(main, /if \(bridge\.getSnapshot\(\)\.placementMode \|\| store\.getPendingPick\(\)\) return;\s*setPinPopoverOpen\(true\);/);
+  });
+
+  it('WIRE-5 losing the selection (deleted by someone else, filter, Escape) closes the popover, so the next pin does not open it', () => {
+    assert.match(main, /useEffect\(\(\) => store\.subscribe\(\(\) => \{\s*if \(!store\.getSelectedId\(\)\) setPinPopoverOpen\(false\);\s*\}\), \[\]\);/);
   });
 
   it('WIRE-3 logout and a new model start without overlays of the previous one', () => {

@@ -166,10 +166,10 @@ describe('[B7] Dragging a pin on the canvas goes through evaluateAnnotationMutat
       onUp: () => calls.push('up'),
       onCancel: () => calls.push('cancel'),
     });
-    element.dispatchEvent(new Event('pointermove'));
+    win.dispatchEvent(new Event('pointermove'));
     element.dispatchEvent(new Event('pointercancel'));
     win.dispatchEvent(new Event('pointerup')); // next click elsewhere
-    element.dispatchEvent(new Event('pointermove'));
+    win.dispatchEvent(new Event('pointermove'));
     assert.deepEqual(calls, ['move', 'cancel']);
   });
 
@@ -199,13 +199,31 @@ describe('[B7] Dragging a pin on the canvas goes through evaluateAnnotationMutat
       onCancel: () => calls.push('cancel'),
     }, 1);
     const from = (type: string, pointerId: number) => Object.assign(new Event(type), { pointerId });
-    element.dispatchEvent(from('pointermove', 2));
+    win.dispatchEvent(from('pointermove', 2));
     win.dispatchEvent(from('pointerup', 2));
     element.dispatchEvent(from('pointercancel', 2));
     assert.deepEqual(calls, [], 'the other finger is ignored');
-    element.dispatchEvent(from('pointermove', 1));
+    win.dispatchEvent(from('pointermove', 1));
     win.dispatchEvent(from('pointerup', 1));
     assert.deepEqual(calls, ['move', 'up']);
+  });
+
+  it('B7-31 the drag goes on when the pointer leaves the canvas (over the popover or the sidebar), and stops listening once it ends', () => {
+    const element = new EventTarget();
+    const win = new EventTarget(); // no DOM tree here: an event on `win` is one the canvas never sees
+    const session = new PinDragSession(pin('RESOLVED'));
+    const cursors: string[] = [];
+    attachDragPointerListeners(element, win, {
+      onMove: () => cursors.push(session.moveOffSurface(DRAG_PX)?.cursor ?? 'none'),
+      onUp: () => cursors.push('up'),
+      onCancel: () => cursors.push('cancel'),
+    }, 1);
+    const from = (type: string) => Object.assign(new Event(type), { pointerId: 1 });
+    win.dispatchEvent(from('pointermove'));
+    win.dispatchEvent(from('pointerup'));
+    win.dispatchEvent(from('pointermove'));
+    assert.deepEqual(cursors, ['not-allowed', 'up']);
+    assert.ok(describeDragEnd(session.release(), true), 'the lock message is shown');
   });
 
   it('B7-15 a realtime update that moves the pin and locks it (RESOLVED) mid-drag shows the new server position right away', () => {
@@ -230,8 +248,8 @@ describe('[B7] Dragging a pin on the canvas goes through evaluateAnnotationMutat
   });
 
   it('B7-18 Escape during a drag cancels it, never reaches the workspace (the pin stays selected), and the later pointerup saves nothing (#50)', () => {
-    const { element, win, calls } = dragWithWorkspaceShortcuts();
-    element.dispatchEvent(Object.assign(new Event('pointermove'), { pointerId: 1 }));
+    const { win, calls } = dragWithWorkspaceShortcuts();
+    win.dispatchEvent(Object.assign(new Event('pointermove'), { pointerId: 1 }));
     const escape = win.key('keydown', 'Escape');
     win.dispatchEvent(Object.assign(new Event('pointerup'), { pointerId: 1 }));
     assert.deepEqual(calls, ['move', 'cancel']);

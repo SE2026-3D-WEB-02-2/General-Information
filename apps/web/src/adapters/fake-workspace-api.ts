@@ -5,12 +5,15 @@ import {
   type ConfirmModelUploadDto,
   type CreateAnnotationRequestDto,
   type CreateCommentRequestDto,
+  type CreateModelRevisionRequestDto,
   type ExportFileV1,
   type ImportAnnotationsRequestDto,
   type ImportAnnotationsResponseDto,
   type ImportItemError,
   type ListAnnotationsQueryDto,
+  type ListModelRevisionsResponseDto,
   type LoginRequestDto,
+  type ModelRevisionSummaryDto,
   type ModelSummaryDto,
   type PaginatedAnnotationsResponseDto,
   type PatchAnnotationRequestDto,
@@ -19,6 +22,7 @@ import {
   type RequestModelUploadUrlDto,
   type UserSummary,
   type Vec3,
+  MAX_MODEL_REVISION_SUMMARY_LENGTH,
   canActorModifyAnnotation,
   evaluateAnnotationMutation,
   validateExportPayload,
@@ -81,6 +85,9 @@ export class FakeWorkspaceApi implements WorkspaceApiPort {
 
   private readonly models = new Map<string, ModelSummaryDto>([[MODEL_ID, this.initialModel]]);
 
+  /** Newest first. */
+  private readonly revisions: ModelRevisionSummaryDto[] = [];
+
   private findModel(modelId: string): ModelSummaryDto {
     const model = this.models.get(modelId);
     if (!model) throw clientError(404, 'MODEL_NOT_FOUND', 'Không tìm thấy model.');
@@ -95,6 +102,63 @@ export class FakeWorkspaceApi implements WorkspaceApiPort {
 
   async listModels(): Promise<{ items: ModelSummaryDto[] }> {
     return { items: Array.from(this.models.values(), (model) => ({ ...model })) };
+  }
+
+  async listModelRevisions(modelId: string): Promise<ListModelRevisionsResponseDto> {
+    this.findModel(modelId);
+    return { items: structuredClone(this.revisions.filter((item) => item.modelId === modelId)) };
+  }
+
+  async createModelRevision(modelId: string, body: CreateModelRevisionRequestDto): Promise<ModelRevisionSummaryDto> {
+    this.findModel(modelId);
+    const { scope, sourceModelId } = body;
+    if (scope !== 'GLOBAL' && scope !== 'ANNOTATIONS') throw clientError(400, 'VALIDATION_FAILED', 'Phạm vi cập nhật không hợp lệ.');
+    const summary = body.summary.trim();
+    if (summary.length === 0 || summary.length > MAX_MODEL_REVISION_SUMMARY_LENGTH) {
+      throw clientError(400, 'VALIDATION_FAILED', `Ghi chú thay đổi cần từ 1 đến ${MAX_MODEL_REVISION_SUMMARY_LENGTH} ký tự.`);
+    }
+    if (sourceModelId !== undefined) this.findModel(sourceModelId);
+    const links = scope === 'ANNOTATIONS' ? this.revisionLinks(modelId, body) : { addressedAnnotationIds: [] };
+
+    const latestNumber = (modelIds: string[]) =>
+      Math.max(0, ...this.revisions.filter((item) => modelIds.includes(item.modelId)).map((item) => item.revisionNumber));
+    const created: ModelRevisionSummaryDto = {
+      id: crypto.randomUUID(), modelId, ...(sourceModelId !== undefined ? { sourceModelId } : {}),
+      // Like the server, a model derived from another starts at Rev #2.
+      revisionNumber: sourceModelId === undefined ? latestNumber([modelId]) + 1 : Math.max(1, latestNumber([sourceModelId, modelId])) + 1,
+      scope, summary, authorId: this.user.id, authorName: this.user.name, ...links, createdAt: new Date().toISOString(),
+    };
+    this.revisions.unshift(created);
+    return structuredClone(created);
+  }
+
+  /** Checks the pins that a revision addresses. A pin listed twice counts once, and keeps its first source pin. */
+  private revisionLinks(
+    modelId: string, { sourceModelId, addressedAnnotationIds, sourceAnnotationIds }: CreateModelRevisionRequestDto,
+  ): Pick<ModelRevisionSummaryDto, 'addressedAnnotationIds' | 'sourceAnnotationIds'> {
+    if (!addressedAnnotationIds?.length) throw clientError(400, 'VALIDATION_FAILED', 'Cần chọn ít nhất một góp ý.');
+    if (sourceAnnotationIds && sourceAnnotationIds.length !== addressedAnnotationIds.length) {
+      throw clientError(400, 'VALIDATION_FAILED', 'Mỗi góp ý cần đúng một pin gốc.');
+    }
+    const sourceByAddressed = new Map<string, string | undefined>();
+    for (const [index, id] of addressedAnnotationIds.entries()) {
+      const pin = this.annotations.get(id);
+      if (!pin || pin.modelId !== modelId) throw clientError(422, 'VALIDATION_FAILED', `Pin "${id}" không thuộc model này.`);
+      if (pin.status === 'ARCHIVED') throw clientError(422, 'ANNOTATION_ARCHIVED_IMMUTABLE', `Pin "${id}" đã lưu trữ, không thể gắn bản cập nhật.`);
+      if (sourceByAddressed.has(id)) continue;
+      const sourceId = sourceAnnotationIds?.[index];
+      if (sourceId !== undefined) {
+        const source = this.annotations.get(sourceId);
+        if (!source || (sourceModelId !== undefined && source.modelId !== sourceModelId)) {
+          throw clientError(422, 'VALIDATION_FAILED', `Pin gốc "${sourceId}" không thuộc model nguồn.`);
+        }
+      }
+      sourceByAddressed.set(id, sourceId);
+    }
+    return {
+      addressedAnnotationIds: [...sourceByAddressed.keys()],
+      ...(sourceAnnotationIds ? { sourceAnnotationIds: [...sourceByAddressed.values()] as string[] } : {}),
+    };
   }
 
   async listAnnotations(modelId: string, query: ListAnnotationsQueryDto = {}): Promise<PaginatedAnnotationsResponseDto> {
@@ -191,16 +255,25 @@ export class FakeWorkspaceApi implements WorkspaceApiPort {
     if (!check.valid && check.itemErrors.some((item) => item.index < 0)) throw reject(check.itemErrors);
     // The payload comes from a user file: modelMeta may be missing whatever its type says.
     const actualFileHash = body.payload.modelMeta?.fileHash ?? '';
-    if (body.mode !== 'FORCE_HASH_MISMATCH' && actualFileHash !== model.fileHash) {
+    if ((body.mode ?? 'STRICT') === 'STRICT' && actualFileHash !== model.fileHash) {
       throw clientError(409, 'IMPORT_MODEL_HASH_MISMATCH', 'Mã băm model không khớp.', { expectedFileHash: model.fileHash, actualFileHash });
     }
     if (!check.valid) throw reject(check.itemErrors);
 
-    const itemErrors = this.importConflicts(modelId, body.payload.annotations);
+    const cloneAsNew = body.mode === 'CLONE_AS_NEW';
+    const itemErrors = this.importConflicts(modelId, body.payload.annotations, cloneAsNew);
     if (itemErrors.length > 0) throw reject(itemErrors);
 
     const updatedAt = new Date().toISOString();
-    const annotations = body.payload.annotations.map((item) => {
+    const annotations = body.payload.annotations.map((item): AnnotationDomainSnapshot => {
+      if (cloneAsNew) {
+        const id = crypto.randomUUID();
+        return {
+          ...structuredClone(item), id, modelId, version: 1, createdAt: updatedAt, updatedAt,
+          // Like the server, the discussion keeps its own dates.
+          comments: item.comments.map((comment) => ({ ...comment, id: crypto.randomUUID(), annotationId: id })),
+        };
+      }
       const current = this.annotations.get(item.id);
       return { ...structuredClone(item), modelId, version: current ? current.version + 1 : item.version, updatedAt };
     });
@@ -208,8 +281,8 @@ export class FakeWorkspaceApi implements WorkspaceApiPort {
     return { importedCount: annotations.length, annotations };
   }
 
-  /** Reasons why the pins of a valid file cannot be written over the pins already stored. */
-  private importConflicts(modelId: string, items: readonly AnnotationDomainSnapshot[]): ImportItemError[] {
+  /** Reasons why the pins of a valid file cannot be written over the pins already stored. Clones overwrite nothing. */
+  private importConflicts(modelId: string, items: readonly AnnotationDomainSnapshot[], cloneAsNew: boolean): ImportItemError[] {
     const errors: ImportItemError[] = [];
     const seen = new Set<string>();
     for (const [index, item] of items.entries()) {
@@ -220,6 +293,7 @@ export class FakeWorkspaceApi implements WorkspaceApiPort {
         continue;
       }
       seen.add(item.id);
+      if (cloneAsNew) continue;
       const current = this.annotations.get(item.id);
       if (!current) continue;
       if (current.modelId !== modelId) {

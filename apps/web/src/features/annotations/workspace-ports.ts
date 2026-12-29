@@ -4,11 +4,14 @@ import type {
   ConfirmModelUploadDto,
   CreateAnnotationRequestDto,
   CreateCommentRequestDto,
+  CreateModelRevisionRequestDto,
   ExportFileV1,
   ImportAnnotationsRequestDto,
   ImportAnnotationsResponseDto,
   ListAnnotationsQueryDto,
+  ListModelRevisionsResponseDto,
   LoginRequestDto,
+  ModelRevisionSummaryDto,
   ModelSummaryDto,
   PaginatedAnnotationsResponseDto,
   PresignedUploadResponseDto,
@@ -20,6 +23,8 @@ import type { AnnotationApiPort } from './AnnotationThreadController.ts';
 export interface WorkspaceApiPort extends AnnotationApiPort {
   getModel?(modelId: string): Promise<ModelSummaryDto>;
   listModels?(): Promise<{ items: ModelSummaryDto[] }>;
+  listModelRevisions?(modelId: string): Promise<ListModelRevisionsResponseDto>;
+  createModelRevision?(modelId: string, body: CreateModelRevisionRequestDto): Promise<ModelRevisionSummaryDto>;
   listAnnotations(modelId: string, query?: ListAnnotationsQueryDto): Promise<PaginatedAnnotationsResponseDto>;
   createAnnotation(modelId: string, body: CreateAnnotationRequestDto): Promise<AnnotationDomainSnapshot>;
   addComment(annotationId: string, body: CreateCommentRequestDto): Promise<AnnotationDomainSnapshot>;
