@@ -10,7 +10,13 @@ import {
   POSTGRES_SEED_LEAD_ID,
 } from '../../../db/seed-constants.ts';
 import { hashPasswordScryptSync } from '../domain/password.ts';
-import { type InternalDbUserRecord, type UserRepositoryPort } from '../domain/ports.ts';
+import {
+  DuplicateUserEmailError,
+  type InternalDbUserRecord,
+  type UserRepositoryPort,
+} from '../domain/ports.ts';
+
+export { DuplicateUserEmailError };
 
 interface RawPgUserRow {
   id: string;
@@ -20,23 +26,6 @@ interface RawPgUserRow {
   role: UserRole;
   password_hash: string;
   created_at: Date | string;
-}
-
-/**
- * Typed persistence error raised when PostgreSQL enforces UNIQUE (`23505`) on `users.email`.
- * Exposes both domain-friendly `code` (`EMAIL_ALREADY_EXISTS`) and `pgCode` (`23505`) so
- * AuthService can convert concurrent duplicate-registration races into HTTP 409 cleanly.
- */
-export class DuplicateUserEmailError extends Error {
-  public readonly code = 'EMAIL_ALREADY_EXISTS' as const;
-  public readonly pgCode = '23505' as const;
-  public readonly email: string;
-
-  constructor(email: string, cause?: unknown) {
-    super(`Email "${email}" is already registered.`, { cause });
-    this.name = 'DuplicateUserEmailError';
-    this.email = email;
-  }
 }
 
 let cachedDefaultSeedUsers: ReadonlyArray<InternalDbUserRecord> | null = null;

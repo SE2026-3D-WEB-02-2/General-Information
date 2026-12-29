@@ -18,6 +18,11 @@ import {
   type ModelMetadataRecord,
   type OperationalAuditLogEntry,
 } from '../domain/ports.ts';
+import {
+  findDuplicateCommentErrors,
+  findForeignCommentErrors,
+  foreignCommentError,
+} from './import-comment-checks.ts';
 
 export type { SqlExecutorPort };
 
@@ -77,15 +82,6 @@ interface RawPgTelemetryRow {
   updated_count: number | string;
   conflict_count: number | string;
   invariant_violation_count: number | string;
-}
-
-function foreignCommentError(index: number, annotationId: string, commentId: string): ImportItemError {
-  return {
-    index,
-    annotationId,
-    reasonCode: 'COMMENT_ID_OWNED_BY_OTHER_ANNOTATION',
-    message: `Comment id "${commentId}" already belongs to another annotation and cannot be imported here.`,
-  };
 }
 
 const EMPTY_AUDIT_LOGS: ReadonlyArray<OperationalAuditLogEntry> = Object.freeze([]);
@@ -535,26 +531,11 @@ export class PostgresAnnotationRepository implements AnnotationRepositoryPort {
 
     // Each comment id maps to one row, so a repeated id would silently drop or overwrite a comment that
     // domain validation already counted (e.g. the >= 10 char one a RESOLVED annotation relies on).
-    // PostgreSQL UUIDs are case-insensitive, hence the lowercase comparison.
-    const batchCommentIds = new Set<string>();
-    const duplicateCommentErrors: ImportItemError[] = [];
-    for (const [index, r] of records.entries()) {
-      for (const c of r.comments) {
-        const commentId = c.id.toLowerCase();
-        if (batchCommentIds.has(commentId)) {
-          duplicateCommentErrors.push({
-            index,
-            annotationId: r.id,
-            reasonCode: 'DUPLICATE_COMMENT_ID',
-            message: `Comment id "${c.id}" appears more than once in the import file.`,
-          });
-        }
-        batchCommentIds.add(commentId);
-      }
-    }
+    const duplicateCommentErrors = findDuplicateCommentErrors(records);
     if (duplicateCommentErrors.length > 0) {
       throw new ImportPersistenceValidationError(duplicateCommentErrors);
     }
+    const batchCommentIds = records.flatMap((r) => r.comments.map((c) => c.id.toLowerCase()));
 
     let currentIndex = -1;
     let currentAnnotationId = '';
@@ -605,23 +586,15 @@ export class PostgresAnnotationRepository implements AnnotationRepositoryPort {
         }
 
         // 3. A comment id stored under another annotation must fail the batch, never be skipped or moved.
-        if (batchCommentIds.size > 0) {
+        if (batchCommentIds.length > 0) {
           const ownersRes = await tx.query<{ id: string; annotation_id: string }>(
             `SELECT id, annotation_id FROM comments WHERE id = ANY($1::uuid[])`,
-            [Array.from(batchCommentIds)],
+            [batchCommentIds],
           );
           const ownerByCommentId = new Map(
             ownersRes.rows.map((row) => [row.id.toLowerCase(), row.annotation_id.toLowerCase()] as const),
           );
-          const foreignCommentErrors: ImportItemError[] = [];
-          for (const [index, r] of records.entries()) {
-            for (const c of r.comments) {
-              const owner = ownerByCommentId.get(c.id.toLowerCase());
-              if (owner !== undefined && owner !== r.id.toLowerCase()) {
-                foreignCommentErrors.push(foreignCommentError(index, r.id, c.id));
-              }
-            }
-          }
+          const foreignCommentErrors = findForeignCommentErrors(records, ownerByCommentId);
           if (foreignCommentErrors.length > 0) {
             throw new ImportPersistenceValidationError(foreignCommentErrors);
           }
@@ -665,6 +638,14 @@ export class PostgresAnnotationRepository implements AnnotationRepositoryPort {
               `Import aborted: annotation "${r.id}" belongs to another model or was modified concurrently (version guard).`,
             );
           }
+
+          // `r.comments` is the full thread the service authorized (it re-adds other users' comments a
+          // REVIEWER left out), so anything else stored here is stale. The upsert above holds the row
+          // lock and passed the version guard, so no concurrently added comment can be lost.
+          await tx.query(
+            `DELETE FROM comments WHERE annotation_id = $1::uuid AND NOT (id = ANY($2::uuid[]))`,
+            [r.id, r.comments.map((c) => c.id)],
+          );
 
           for (const c of r.comments) {
             const commentUpsertRes = await tx.query(

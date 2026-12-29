@@ -87,6 +87,11 @@ export interface ModelSummaryDto {
   createdAt: string;
 }
 
+/** `GET /api/v1/models`: READY models only, newest first, each with a fresh presigned `downloadUrl`. */
+export interface ListModelsResponseDto {
+  items: ModelSummaryDto[];
+}
+
 export interface RequestModelUploadUrlDto {
   fileName: string;
   fileSize: number;
@@ -253,9 +258,22 @@ export interface OperationalTelemetryDto {
 
 const VALID_ANNOTATION_STATUSES = new Set<string>(['OPEN', 'IN_PROGRESS', 'RESOLVED', 'ARCHIVED']);
 
+const ISO_TIMESTAMP_REGEX =
+  /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+
+/**
+ * Checks for an ISO-8601 date/time string. `Date.parse` alone is not enough: engines also accept
+ * free text such as "foo 1", which PostgreSQL then rejects.
+ */
+export function isValidIsoTimestamp(value: unknown): value is string {
+  return (
+    typeof value === 'string' && ISO_TIMESTAMP_REGEX.test(value) && !Number.isNaN(Date.parse(value))
+  );
+}
+
 /**
  * Validates an untrusted ExportFileV1 payload and returns per-item errors if any annotation violates
- * schema or domain invariants (e.g. RESOLVED without >=10 char comment, non-unit normal vector).
+ * schema or domain invariants (e.g. RESOLVED/ARCHIVED without >=10 char comment, non-unit normal vector).
  * Never throws on malformed/null/primitive input.
  */
 export function validateExportPayload(
@@ -389,6 +407,19 @@ export function validateExportPayload(
       continue;
     }
 
+    if (
+      (item.createdAt !== undefined && !isValidIsoTimestamp(item.createdAt)) ||
+      (item.updatedAt !== undefined && !isValidIsoTimestamp(item.updatedAt))
+    ) {
+      itemErrors.push({
+        index: idx,
+        annotationId,
+        reasonCode: 'INVALID_SCHEMA',
+        message: 'Annotation createdAt and updatedAt must be valid ISO-8601 timestamps.',
+      });
+      continue;
+    }
+
     const rawComments = item.comments;
     if (!Array.isArray(rawComments)) {
       itemErrors.push({
@@ -414,7 +445,8 @@ export function validateExportPayload(
         typeof c.authorId !== 'string' ||
         c.authorId.trim().length === 0 ||
         typeof c.content !== 'string' ||
-        typeof c.createdAt !== 'string'
+        c.content.trim().length === 0 ||
+        !isValidIsoTimestamp(c.createdAt)
       ) {
         commentsValid = false;
         break;
@@ -433,13 +465,14 @@ export function validateExportPayload(
         index: idx,
         annotationId,
         reasonCode: 'INVALID_SCHEMA',
-        message: 'Each comment must be an object with string id, authorId, content, and createdAt.',
+        message:
+          'Each comment must be an object with non-empty string id, authorId and content, and an ISO-8601 createdAt.',
       });
       continue;
     }
 
-    if (item.status === 'RESOLVED') {
-      // Check resolution invariant by evaluating transition from OPEN -> RESOLVED
+    if (item.status === 'RESOLVED' || item.status === 'ARCHIVED') {
+      // ARCHIVED is only reachable through RESOLVED, so both must satisfy the OPEN -> RESOLVED rule.
       const check = evaluateAnnotationMutation(
         {
           status: 'OPEN',
@@ -454,7 +487,7 @@ export function validateExportPayload(
           index: idx,
           annotationId,
           reasonCode: check.reasonCode,
-          message: check.message ?? 'Invalid RESOLVED state in import payload.',
+          message: check.message ?? `Invalid ${item.status} state in import payload.`,
         });
       }
     }

@@ -7,6 +7,7 @@ import {
   type ListAnnotationsQueryDto,
   type UserRole,
   type Vec3,
+  isValidIsoTimestamp,
 } from '@spriter/shared';
 import { AnnotationService } from '../domain/annotation.service.ts';
 
@@ -21,6 +22,16 @@ export class AnnotationController {
     params: { modelId: string };
     query?: ListAnnotationsQueryDto;
   }) {
+    const updatedAfter = req.query?.updatedAfter;
+    if (updatedAfter !== undefined && !isValidIsoTimestamp(updatedAfter)) {
+      return {
+        statusCode: 400 as const,
+        body: {
+          errorCode: 'VALIDATION_FAILED' as const,
+          message: 'updatedAfter must be a valid ISO-8601 timestamp.',
+        },
+      };
+    }
     const page = await this.annotationService.listAnnotations(req.params.modelId, req.query);
     return { statusCode: 200 as const, body: page };
   }
@@ -130,6 +141,11 @@ export class AnnotationController {
         return {
           statusCode: 403 as const,
           body: { errorCode: 'FORBIDDEN_OPERATION', message: result.message },
+        };
+      case 'INVALID_INPUT':
+        return {
+          statusCode: 400 as const,
+          body: { errorCode: result.errorCode, message: result.message },
         };
       case 'CONCURRENCY_CONFLICT':
         return {

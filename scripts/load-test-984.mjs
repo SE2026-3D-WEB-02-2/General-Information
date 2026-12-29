@@ -89,6 +89,11 @@ async function main() {
 
   assert.equal(ok200, annotationIds.length, 'Exactly 1 concurrent update per pin should win v1 -> v2');
   assert.equal(ok200 + conflict409, CONCURRENT_TASKS, 'All 984 tasks must be accounted for');
+  assert.equal(
+    metricsRes.body.updatedCount,
+    ok200,
+    'Telemetry updatedCount must match the number of committed (200) updates',
+  );
   assert.ok(p95 <= P95_TARGET_MS, `p95 latency (${p95}ms) must be <= ${P95_TARGET_MS}ms`);
 }
 

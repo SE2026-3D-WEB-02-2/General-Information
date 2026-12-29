@@ -1,5 +1,9 @@
 import { hashPasswordScryptSync } from '../domain/password.ts';
-import { type InternalDbUserRecord, type UserRepositoryPort } from '../domain/ports.ts';
+import {
+  DuplicateUserEmailError,
+  type InternalDbUserRecord,
+  type UserRepositoryPort,
+} from '../domain/ports.ts';
 
 const DEFAULT_TEAM_USERS: InternalDbUserRecord[] = [
   {
@@ -49,8 +53,15 @@ export class InMemoryUserRepository implements UserRepositoryPort {
   }
 
   public async insert(user: InternalDbUserRecord): Promise<void> {
+    const normalizedEmail = user.email.trim().toLowerCase();
+    // Enforced here, not only in AuthService: two registrations can both pass its pre-check while
+    // their passwords are being hashed.
+    const owner = this.byEmail.get(normalizedEmail);
+    if (owner && owner.id !== user.id) {
+      throw new DuplicateUserEmailError(normalizedEmail);
+    }
     const clone = structuredClone(user);
     this.byId.set(clone.id, clone);
-    this.byEmail.set(clone.email.toLowerCase(), clone);
+    this.byEmail.set(normalizedEmail, clone);
   }
 }

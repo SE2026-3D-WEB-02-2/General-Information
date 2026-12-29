@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   type ConfirmModelUploadDto,
+  type ListModelsResponseDto,
   MAX_API_JSON_BODY_BYTES,
   type ModelSummaryDto,
   type PresignedUploadResponseDto,
@@ -15,6 +16,7 @@ import {
 
 export const PRESIGNED_URL_TTL_SECONDS = 900; // 15 minutes
 export const MAX_MODEL_FILE_BYTES = 500 * 1024 * 1024; // 500 MiB
+const MAX_FILE_NAME_LENGTH = 255; // models.name is VARCHAR(255)
 const GLB_MAGIC_HEX = '676c5446'; // ASCII "glTF"
 const SHA256_HEX_REGEX = /^[a-f0-9]{64}$/i;
 
@@ -73,6 +75,19 @@ export class ModelService {
       return {
         status: 'INVALID_INPUT',
         message: 'fileName must have a .glb or .gltf extension.',
+      };
+    }
+    if (fileName.length > MAX_FILE_NAME_LENGTH) {
+      return {
+        status: 'INVALID_INPUT',
+        message: `fileName must not exceed ${MAX_FILE_NAME_LENGTH} characters.`,
+      };
+    }
+    const baseName = fileName.split(/[\\/]/).pop()!.replace(/\.(glb|gltf)$/i, '');
+    if (baseName.trim().length === 0) {
+      return {
+        status: 'INVALID_INPUT',
+        message: 'fileName must have a name before the .glb or .gltf extension.',
       };
     }
     if (
@@ -209,6 +224,13 @@ export class ModelService {
       status: 'OK',
       model: await this.toModelSummary(updated),
     };
+  }
+
+  public async listModels(): Promise<ListModelsResponseDto> {
+    const ready = (await this.repo.listAll())
+      .filter((record) => record.status === 'READY')
+      .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+    return { items: await Promise.all(ready.map((record) => this.toModelSummary(record))) };
   }
 
   public async getModelById(

@@ -17,6 +17,8 @@ import { type InternalDbUserRecord, type UserRepositoryPort } from './ports.ts';
 export { MAX_PASSWORD_LENGTH, hashPasswordScrypt, hashPasswordScryptSync, verifyPasswordScrypt };
 
 export const ACCESS_TOKEN_TTL_SECONDS = 86_400; // 24 hours
+const MAX_NAME_OR_EMAIL_LENGTH = 255; // users.email / users.name are VARCHAR(255)
+const MAX_AVATAR_URL_LENGTH = 2048;
 const DEFAULT_DEV_JWT_SECRET = 'spriter-dev-hmac-secret-2026';
 
 export type RegisterOutcome =
@@ -27,6 +29,15 @@ export type RegisterOutcome =
 export type LoginOutcome =
   | { status: 'OK'; session: AuthSessionResponseDto }
   | { status: 'UNAUTHORIZED'; message: string };
+
+function isHttpUrl(value: string): boolean {
+  try {
+    const { protocol } = new URL(value);
+    return protocol === 'http:' || protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Pure duck-typed check for duplicate-email uniqueness errors from persistence adapters
@@ -193,8 +204,32 @@ export class AuthService {
     if (!email || !email.includes('@')) {
       return { status: 'INVALID_INPUT', message: 'A valid email address is required.' };
     }
+    if (email.length > MAX_NAME_OR_EMAIL_LENGTH) {
+      return {
+        status: 'INVALID_INPUT',
+        message: `Email must not exceed ${MAX_NAME_OR_EMAIL_LENGTH} characters.`,
+      };
+    }
     if (!name || name.length < 2) {
       return { status: 'INVALID_INPUT', message: 'Display name must be at least 2 characters.' };
+    }
+    if (name.length > MAX_NAME_OR_EMAIL_LENGTH) {
+      return {
+        status: 'INVALID_INPUT',
+        message: `Display name must not exceed ${MAX_NAME_OR_EMAIL_LENGTH} characters.`,
+      };
+    }
+    const avatarUrl: unknown = dto.avatarUrl;
+    if (
+      avatarUrl !== undefined &&
+      (typeof avatarUrl !== 'string' ||
+        avatarUrl.length > MAX_AVATAR_URL_LENGTH ||
+        !isHttpUrl(avatarUrl))
+    ) {
+      return {
+        status: 'INVALID_INPUT',
+        message: `avatarUrl must be an http(s) URL of at most ${MAX_AVATAR_URL_LENGTH} characters.`,
+      };
     }
     if (password.length < 8) {
       return { status: 'INVALID_INPUT', message: 'Password must be at least 8 characters long.' };
@@ -216,7 +251,7 @@ export class AuthService {
       id: randomUUID(),
       email,
       name,
-      avatar_url: dto.avatarUrl,
+      avatar_url: avatarUrl,
       // Security (#33): self-registration must never trust a client-supplied role.
       role: 'REVIEWER',
       password_hash: await hashPasswordScrypt(password),

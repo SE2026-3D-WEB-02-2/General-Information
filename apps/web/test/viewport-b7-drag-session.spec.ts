@@ -266,3 +266,38 @@ describe('[B7] Dragging a pin on the canvas goes through evaluateAnnotationMutat
     assert.deepEqual(calls, ['workspace:a', 'workspace:Escape']);
   });
 });
+
+describe('[B7] Dragging a pin past the edge of the model', () => {
+  const REASONS = { RESOLVED: 'SPATIAL_LOCKED_WHEN_RESOLVED', ARCHIVED: 'ANNOTATION_ARCHIVED_IMMUTABLE' } as const;
+
+  for (const status of ['RESOLVED', 'ARCHIVED'] as const) {
+    it(`B7-28 ${status}: blocked like on the model, with the same message on release; up to 5 px it is still a click`, () => {
+      const session = new PinDragSession(pin(status));
+      assert.equal(session.moveOffSurface(5), null);
+      assert.deepEqual(session.release(), { outcome: 'NO_MOVE' });
+      const decision = session.moveOffSurface(DRAG_PX);
+      assert.equal(decision?.cursor, 'not-allowed');
+      assert.deepEqual(decision?.position, [0, 0, 0]);
+      const end = session.release();
+      assert.deepEqual(end, { outcome: 'BLOCKED', reasonCode: REASONS[status] });
+      assert.ok(describeDragEnd(end, true));
+    });
+  }
+
+  it('B7-29 an open pin waits at its last place on the model and is dropped there', () => {
+    const session = new PinDragSession(pin('OPEN'));
+    assert.equal(session.moveOffSurface(DRAG_PX), null);
+    assert.equal(session.hasStarted, false);
+    session.move({ position: [2, 0, 0], normal: [0, 1, 0] }, DRAG_PX);
+    assert.equal(session.moveOffSurface(DRAG_PX), null);
+    assert.deepEqual(session.release(), { outcome: 'MOVED', position: [2, 0, 0], normal: [0, 1, 0] });
+  });
+
+  it('B7-30 a pin resolved by someone else during the drag is locked off the model too; a deleted one reports nothing', () => {
+    const session = new PinDragSession(pin('OPEN'));
+    session.revalidate(pin('RESOLVED'));
+    assert.equal(session.moveOffSurface(DRAG_PX)?.reasonCode, 'SPATIAL_LOCKED_WHEN_RESOLVED');
+    session.revalidate(undefined);
+    assert.equal(session.moveOffSurface(DRAG_PX), null);
+  });
+});

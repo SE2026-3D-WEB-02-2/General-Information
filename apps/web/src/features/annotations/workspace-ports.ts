@@ -19,9 +19,11 @@ import type { AnnotationApiPort } from './AnnotationThreadController.ts';
 
 export interface WorkspaceApiPort extends AnnotationApiPort {
   getModel?(modelId: string): Promise<ModelSummaryDto>;
+  listModels?(): Promise<{ items: ModelSummaryDto[] }>;
   listAnnotations(modelId: string, query?: ListAnnotationsQueryDto): Promise<PaginatedAnnotationsResponseDto>;
   createAnnotation(modelId: string, body: CreateAnnotationRequestDto): Promise<AnnotationDomainSnapshot>;
   addComment(annotationId: string, body: CreateCommentRequestDto): Promise<AnnotationDomainSnapshot>;
+  deleteAnnotation?(annotationId: string): Promise<{ deletedId: string }>;
   exportAnnotations(modelId: string): Promise<ExportFileV1>;
   importAnnotations(modelId: string, body: ImportAnnotationsRequestDto): Promise<ImportAnnotationsResponseDto>;
   login(body: LoginRequestDto): Promise<AuthSessionResponseDto>;
@@ -29,4 +31,6 @@ export interface WorkspaceApiPort extends AnnotationApiPort {
   requestUploadUrl(body: RequestModelUploadUrlDto): Promise<PresignedUploadResponseDto>;
   confirmUpload(modelId: string, body: ConfirmModelUploadDto): Promise<ModelSummaryDto>;
   setAccessToken(token: string | null): void;
+  /** Set by the signed-in workspace. Called when the server refuses the access token of the current session. */
+  onUnauthorized?: () => void;
 }

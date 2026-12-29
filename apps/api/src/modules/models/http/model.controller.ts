@@ -109,6 +109,10 @@ export class ModelController {
     }
   }
 
+  public async listModels() {
+    return { statusCode: 200 as const, body: await this.modelService.listModels() };
+  }
+
   public async getModel(req: { params: { id: string } }) {
     const result = await this.modelService.getModelById(req.params.id);
     if (result.status === 'NOT_FOUND') {

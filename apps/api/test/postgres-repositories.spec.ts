@@ -1387,6 +1387,17 @@ describe('@spriter/api — PostgreSQL Persistence Unit Suite (Part A: Driver & S
       /ON CONFLICT \(id\) DO UPDATE SET .*content = EXCLUDED\.content.* WHERE comments\.annotation_id = EXCLUDED\.annotation_id$/,
     );
     assert.equal(executed('COMMIT').length, 1);
+    // Stale comments go only after the version guard passed, scoped to this annotation and the final thread
+    const order = ['INSERT INTO annotations', 'DELETE FROM comments', 'INSERT INTO comments'].map((prefix) =>
+      mock.queries.findIndex((q) => q.sql.startsWith(prefix)),
+    );
+    assert.ok(order[0]! >= 0 && order[0]! < order[1]! && order[1]! < order[2]!, String(order));
+    const staleDelete = mock.queries[order[1]!]!;
+    assert.equal(
+      staleDelete.sql,
+      'DELETE FROM comments WHERE annotation_id = $1::uuid AND NOT (id = ANY($2::uuid[]))',
+    );
+    assert.deepEqual(staleDelete.params, [annA, [cmtId]]);
 
     // 10e. Ownership race after the pre-check: the guarded upsert touches 0 rows -> rolled back
     storedOwner = null;
@@ -2197,6 +2208,46 @@ describe(
       assert.deepEqual(
         untouched?.comments.map((c) => [c.authorId, c.content]),
         [[POSTGRES_SEED_LEAD_ID, 'short']],
+      );
+
+      // 5c-2. Comment sync: a REVIEWER drops their own omitted comment, never another user's; a PROJECT_LEAD
+      // replaces the thread. The response must equal what a later GET returns (joined names, order, ids).
+      const syncPin = await seedPin(POSTGRES_SEED_HIEU_ID, POSTGRES_SEED_HIEU_ID, 'Own comment to drop.');
+      const leadCommentId = randomUUID();
+      await storage.executor.query(
+        `INSERT INTO comments (id, annotation_id, author_id, content, created_at) VALUES ($1, $2, $3, $4, $5)`,
+        [leadCommentId, syncPin.id, POSTGRES_SEED_LEAD_ID, 'Lead comment to keep.', createdAt],
+      );
+      const listSyncPin = async () => {
+        const res = await app.handleRequest({
+          method: 'GET',
+          path: `/api/v1/models/${modelId}/annotations`,
+          headers: { authorization: leadBearer },
+          query: { limit: '200' },
+        });
+        return (res.body as any).items.find((a: any) => a.id === syncPin.id);
+      };
+      const newCommentId = randomUUID();
+      const syncRes = await importPins(hieuBearer, [
+        // Upper-case ids: PostgreSQL stores them lowercased and the response must say so.
+        { id: syncPin.id.toUpperCase(), status: 'OPEN', comments: [{ id: newCommentId.toUpperCase(), content: long }] },
+      ]);
+      assert.equal(syncRes.statusCode, 201);
+      const afterReviewer = await listSyncPin();
+      assert.deepEqual(
+        new Set(afterReviewer.comments.map((c: any) => c.id)),
+        new Set([leadCommentId, newCommentId]),
+      );
+      assert.deepEqual((syncRes.body as any).annotations[0], afterReviewer);
+      assert.deepEqual((app.publishedEvents.at(-1) as any).annotation, afterReviewer);
+
+      const replaceRes = await importPins(leadBearer, [{ id: syncPin.id, status: 'OPEN', comments: [] }]);
+      assert.equal(replaceRes.statusCode, 201);
+      assert.deepEqual((await listSyncPin()).comments, []);
+      assert.equal(
+        (await storage.annotationRepo.findById(owner.id))?.comments.length,
+        1,
+        'other annotations keep their comments',
       );
 
       // 5d. Race: another transaction commits the same comment ID after the ownership pre-check passed

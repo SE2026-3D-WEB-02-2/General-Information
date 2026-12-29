@@ -191,6 +191,9 @@ export class S3CompatiblePresignerAdapter implements ObjectStoragePresignerPort 
 
     let magicHex: string | undefined = undefined;
     if (storageKey.toLowerCase().endsWith('.glb')) {
+      // Fail closed: an unreadable header stays '' and never matches the glTF magic, so confirm is
+      // rejected (and can be retried) instead of skipping the check.
+      magicHex = '';
       const getUrl = this.createSigV4PresignedUrl('GET', storageKey, 60);
       try {
         const rangeRes = await this.fetchImpl(getUrl, {
@@ -202,7 +205,7 @@ export class S3CompatiblePresignerAdapter implements ObjectStoragePresignerPort 
           magicHex = buf.subarray(0, 4).toString('hex');
         }
       } catch {
-        // Leave magicHex undefined if range fetch fails transiently
+        // Keep magicHex = '' (see above).
       }
     }
 

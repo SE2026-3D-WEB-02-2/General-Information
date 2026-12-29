@@ -14,6 +14,7 @@ export interface ModelUrlResolverPort {
 export interface LiveModelSessionState {
   activeModelId: string;
   modelName: string;
+  /** Empty while a `live` session has no model yet (before the first load, after logout). */
   modelUrl: string;
   isRefreshingUrl: boolean;
   urlError: string | null;
@@ -77,6 +78,8 @@ export class LiveModelSessionController {
   private readonly defaultModelId: string;
   private readonly defaultModelName: string;
   private readonly fallbackModelUrl: string;
+  /** `modelUrl` while no model is loaded: empty in `live` mode, so the demo model never flashes before the real one. */
+  private readonly idleModelUrl: string;
   private readonly resolver: ModelUrlResolverPort | undefined;
   private readonly store: LiveModelSessionStorePort | undefined;
   private readonly bridge: Pick<ViewportBridge, 'setPlacementMode'> | undefined;
@@ -93,6 +96,7 @@ export class LiveModelSessionController {
     this.defaultModelId = options.initialModelId;
     this.defaultModelName = options.initialModelName?.trim() || DEFAULT_MODEL_NAME;
     this.fallbackModelUrl = options.fallbackModelUrl;
+    this.idleModelUrl = this.mode === 'live' ? '' : this.fallbackModelUrl;
     this.resolver = options.resolver;
     this.store = options.store;
     this.bridge = options.bridge;
@@ -101,7 +105,7 @@ export class LiveModelSessionController {
     this.state = Object.freeze({
       activeModelId: this.defaultModelId,
       modelName: this.defaultModelName,
-      modelUrl: this.fallbackModelUrl,
+      modelUrl: this.idleModelUrl,
       isRefreshingUrl: false,
       urlError: null,
       viewportNotice: null,
@@ -378,7 +382,7 @@ export class LiveModelSessionController {
     this.setState({
       activeModelId: this.defaultModelId,
       modelName: this.defaultModelName,
-      modelUrl: this.fallbackModelUrl,
+      modelUrl: this.idleModelUrl,
       isRefreshingUrl: false,
       urlError: null,
       viewportNotice: null,
@@ -397,7 +401,7 @@ export class LiveModelSessionController {
 
     if (revokedUrl !== null && this.state.modelUrl === revokedUrl) {
       this.setState({
-        modelUrl: this.fallbackModelUrl,
+        modelUrl: this.idleModelUrl,
         isRefreshingUrl: false,
       });
     } else if (this.state.isRefreshingUrl) {

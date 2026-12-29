@@ -49,6 +49,37 @@ describe('[B7] Saving a dragged pin: PATCH with expectedVersion, server stays th
     assert.deepEqual(h.applied, [server]);
   });
 
+  it('B7-S17 409: onConflict gets the server snapshot and the attempted place, after the store was updated', async () => {
+    const server = snap({ version: 9, position: [5, 0, 0] });
+    const h = harness({ ok: false, statusCode: 409, errorCode: 'CONCURRENCY_CONFLICT', serverSnapshot: server });
+    const conflicts: unknown[] = [];
+    const saver = createPinMoveSaver({
+      ...h.deps,
+      onConflict: (snapshot, attempted) => conflicts.push({ snapshot, attempted, appliedBefore: h.applied.length }),
+    });
+    saver.beginDrag('a1');
+    assert.equal(await saver.save({ ...move, cameraState: { position: [1, 1, 1], target: [0, 0, 0] } }), 'Pin vừa được người khác cập nhật; đã tải lại bản mới nhất.');
+    assert.deepEqual(conflicts, [{ snapshot: server, attempted: { position: [2, 0, 0], normal: [0, 1, 0] }, appliedBefore: 1 }]);
+  });
+
+  it('B7-S18 onConflict is not called for a saved move, a 422, a 409 without a snapshot, or a pin that is gone', async () => {
+    const onConflict = () => assert.fail('no conflict to show');
+    const results: PinMovePatchResult[] = [
+      { ok: true, data: snap({ version: 8 }) },
+      { ok: false, statusCode: 422, errorCode: 'SPATIAL_LOCKED_WHEN_RESOLVED', serverSnapshot: snap({ version: 9 }) },
+      { ok: false, statusCode: 409, errorCode: 'CONCURRENCY_CONFLICT' },
+    ];
+    for (const result of results) await savePinMove({ ...harness(result).deps, onConflict }, move);
+
+    const annotations = [snap()];
+    const gone = harness({ ok: true, data: snap() }, annotations);
+    gone.deps.api.patchAnnotation = async () => {
+      annotations.length = 0; // deleted while the request was running
+      return { ok: false, statusCode: 409, errorCode: 'CONCURRENCY_CONFLICT', serverSnapshot: snap({ version: 9 }) };
+    };
+    assert.equal(await savePinMove({ ...gone.deps, onConflict }, move), null);
+  });
+
   it('B7-S3 422 from the server: nothing applied, the lock reason is shown', async () => {
     const h = harness({ ok: false, statusCode: 422, errorCode: 'SPATIAL_LOCKED_WHEN_RESOLVED' });
     assert.equal(await savePinMove(h.deps, move), 'Pin đã RESOLVED nên vị trí bị khóa.');

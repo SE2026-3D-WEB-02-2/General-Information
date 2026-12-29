@@ -1,7 +1,9 @@
 import type { ModelSummaryDto } from '@spriter/shared';
 import type { WorkspaceApiPort } from '../features/annotations/workspace-ports.ts';
 
-export type BinaryUploader = (url: string, file: File, onProgress: (percent: number) => void) => Promise<void>;
+export type BinaryUploader = (
+  url: string, file: File, onProgress: (percent: number) => void, signal?: AbortSignal,
+) => Promise<void>;
 export type FileHasher = (file: File) => Promise<string>;
 
 function modelContentType(fileName: string): string {
@@ -17,7 +19,8 @@ export async function sha256File(file: File): Promise<string> {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-export const uploadBinaryWithProgress: BinaryUploader = (url, file, onProgress) => new Promise((resolve, reject) => {
+export const uploadBinaryWithProgress: BinaryUploader = (url, file, onProgress, signal) => new Promise((resolve, reject) => {
+  if (signal?.aborted) { reject(signal.reason); return; }
   const xhr = new XMLHttpRequest();
   xhr.open('PUT', url);
   xhr.setRequestHeader('Content-Type', modelContentType(file.name));
@@ -33,6 +36,12 @@ export const uploadBinaryWithProgress: BinaryUploader = (url, file, onProgress) 
       reject(new Error(`Tải file thất bại (HTTP ${xhr.status}).`));
     }
   };
+  const abort = () => {
+    xhr.abort();
+    reject(signal?.reason);
+  };
+  signal?.addEventListener('abort', abort, { once: true });
+  xhr.onloadend = () => signal?.removeEventListener('abort', abort);
   xhr.send(file);
 });
 
@@ -60,7 +69,7 @@ export class ModelUploadService {
     const request = { fileName: file.name, fileSize: file.size, fileHash, contentType };
     const presigned = await this.api.requestUploadUrl(request);
     signal?.throwIfAborted();
-    await this.uploadBinary(presigned.uploadUrl, file, onProgress);
+    await this.uploadBinary(presigned.uploadUrl, file, onProgress, signal);
     signal?.throwIfAborted();
     return this.api.confirmUpload(presigned.modelId, { fileSize: file.size, fileHash });
   }

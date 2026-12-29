@@ -5,7 +5,10 @@ interface ActiveModelDownload {
   urlRefreshCount: number;
 }
 
-/** Refresh once if the current model download returns 403. A successful download rearms recovery. */
+/**
+ * Refresh once if the current model download returns 403. A successful download, another model or a
+ * new session (`urlRefreshCount` back to 0 on logout) rearms recovery.
+ */
 export function createModelDownloadFetch(
   getActiveModel: () => ActiveModelDownload,
   requestNewUrl: () => Promise<string | null>,
@@ -14,6 +17,7 @@ export function createModelDownloadFetch(
   let refreshedModelId: string | null = null;
   return async (input, init) => {
     const started = getActiveModel();
+    if (started.activeModelId !== refreshedModelId || started.urlRefreshCount === 0) refreshedModelId = null;
     const response = await fetchModel(input, { ...init, cache: 'no-store' });
     const { activeModelId, modelUrl, isRefreshingUrl, urlRefreshCount } = getActiveModel();
     if (

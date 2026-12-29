@@ -1,7 +1,9 @@
 import { AnnotationService } from '../domain/annotation.service.ts';
+import { OPERATIONAL_LOG_TTL_DAYS } from '../domain/ports.ts';
 
 export interface PurgeRunSummary {
   purgedCount: number;
+  retentionDays: number;
   totalPurgedLifetime: number;
   executedAt: string;
 }
@@ -14,6 +16,7 @@ export class OperationalLogPurgeWorker {
   private readonly annotationService: AnnotationService;
   private readonly nowFn: () => Date;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private running = false;
   private totalPurgedLifetime = 0;
   private lastRunSummary: PurgeRunSummary | null = null;
 
@@ -27,6 +30,7 @@ export class OperationalLogPurgeWorker {
     this.totalPurgedLifetime += purgedCount;
     const summary: PurgeRunSummary = {
       purgedCount,
+      retentionDays: OPERATIONAL_LOG_TTL_DAYS,
       totalPurgedLifetime: this.totalPurgedLifetime,
       executedAt: this.nowFn().toISOString(),
     };
@@ -37,7 +41,17 @@ export class OperationalLogPurgeWorker {
   public start(intervalMs = 60 * 60 * 1000): void {
     if (this.timer) return;
     this.timer = setInterval(() => {
-      void this.runOnce();
+      // Skip the tick if the previous purge is still running, and never let a transient DB error
+      // surface as an unhandled rejection (it would crash the API process).
+      if (this.running) return;
+      this.running = true;
+      void this.runOnce()
+        .catch((err) => {
+          console.error('OperationalLogPurgeWorker purge error:', err);
+        })
+        .finally(() => {
+          this.running = false;
+        });
     }, intervalMs);
     this.timer.unref?.();
   }
